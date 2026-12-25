@@ -218,7 +218,7 @@ Für den Bau der zweiten Stufe:
 | Datum 21.11.2026 | stimmt für das Original | „Cross-posted from the Fields Institute AI Safety blog, where it was published on 21 November 2026.“ Der Linkpost trägt den 10.12.2026. |
 | Die ursprüngliche J-Lens von Anthropic steht unter transformer-circuits.pub/2026/workspace | stimmt | Dort: „Verbalizable Representations Form a Global Workspace in Language Models“ (6.7.2026), „a new interpretability technique called the Jacobian lens (J-lens)“. |
 | Kein veröffentlichter Code für die zentrierte Variante | stimmt (als Fehlen) | Kein Link im Beitrag, im Fields-Original oder im zugehörigen Betrachter; der Beitrag sagt dazu nichts. Eine GitHub-Suche war von hier aus nicht möglich. |
-| Keine Tests an kleinen Modellen | stimmt | „experiments on three open models (Llama-3.3-70B-Instruct, Qwen3.5-4B, OLMo-3 32B base)“. |
+| Keine Tests an kleinen Modellen | stimmt für die zentrierte Variante | „experiments on three open models (Llama-3.3-70B-Instruct, Qwen3.5-4B, OLMo-3 32B base)“. Für die unzentrierte J-Lens gibt es inzwischen Arbeiten an kleinen Modellen, auch an Pythia (siehe unten). |
 
 Für den Selbstbau: Die zentrierte Variante zieht pro Schicht das Korpus-Mittel des Residuums ab,
 zentriert die Unembedding-Zeilen über das Vokabular und ordnet Tokens nach Kosinus. Die Kurzfassung des
@@ -229,6 +229,34 @@ Stichprobe für das Mittel und die Behandlung des Starttokens. Anthropics Refere
 Lens (`anthropics/jacobian-lens`) kennt das GPT-NeoX-Layout. Der Beitrag hat keinen Abschnitt zu
 Grenzen der Methode. Das alles wird in der zweiten Stufe als Annahme geführt und zuerst an einem Test
 mit bekannter Antwort geprüft.
+
+**Unzentrierte J-Lens an Pythia (aus der Gegenprüfung, von mir nachgeschlagen).** Der Auftrag sagt,
+für die zentrierte Variante gebe es weder Code noch Tests an kleinen Modellen. Das stimmt weiterhin.
+Für die unzentrierte Lens gibt es aber fertige Schätzungen genau für unser Modell:
+
+- arXiv 2612.06539v1, „Verbalizable Representations Emerge Before Workspace Functions in Language
+  Models“ (Dabir u. a., Dezember 2026): „we study six Pythia model sizes spanning 70M to 6.9B
+  parameters across 14 checkpoints“, „averaging Jacobians over 1,000 128-token sequences sampled from
+  WikiText-103“, „We retain FP32 precision throughout fitting, saving, and loading to avoid numerical
+  errors that we observed during experimentation on Pythia-70M under FP16.“
+- Die Schätzungen liegen auf Hugging Face unter `jspace-emergence-paper/pythia-jlens-fits`
+  (Revision `af58da49be99d97feec8fa9156c3a1638bfa55e5`, Apache-2.0). Für `EleutherAI/pythia-410m` sind
+  es 14 Dateien, eine je Checkpoint, darunter `step143000` (96 476 985 Bytes). Die Dateiliste habe ich
+  selbst abgerufen; geöffnet habe ich die Dateien nicht. Es sind Pickle-Dateien eines Dritten und
+  dürfen nur mit `weights_only=True` geladen werden.
+- Zur Lesbarkeit kleiner Modelle sagt die Arbeit: „70M reaches the threshold in none of the three
+  measuring evaluations, 160M in two, and every model from 410M up in all three.“ Als Grenze nennt sie
+  selbst: „the workspace band is imposed by depth fraction from the reference model rather than fit
+  per model. Of our band diagnostics, only excess kurtosis localized cleanly on Pythia“.
+- Eine Nachprüfung an GPT-2 small („Even GPT-2 passes most functional global workspace tests“, Cairns,
+  Hao, Roe, 21.10.2026) zentriert die Lens-Vektoren ebenfalls und hält zur Schlussnormierung fest:
+  „Like the released reference code, they leave out the final LayerNorm's gain, except for the
+  statistics computed on the vectors themselves [...] where we fold the LayerNorm gain. In GPT-2 this
+  changes neither conclusion (G) but it does matter in Gemma (C.3).“
+
+Folge für die zweite Stufe: Die Jacobi-Matrizen müssen nicht blind neu geschätzt werden. Unsere eigene
+Schätzung wird gegen die veröffentlichte Datei für `step143000` geprüft, und die Zentrierung kommt
+obendrauf (docs/stufe2_plan.md, Teil B).
 
 ## 5 Sun u. a., „Dense SAE Latents Are Features, Not Bugs“
 
@@ -331,7 +359,8 @@ Verbindung und allen Definitionen aus 2.3; Initialisierung, K-Pinning, Optimiere
 bei VPD der Satz zur Dichte 96,7 % und 99,8 %, das Trainingskorpus, die beteiligten Heads und der
 Datensatzname am Tag `vpd-paper`; Titel, Autoren und Daten von SPD, Sun u. a. und der Centered J-Lens;
 die Schwelle 0,1 bei Sun u. a.; die Konfiguration von Pythia-410m und Qwen3-1.7B; die Bias-Normen aus
-Abschnitt 6; alle Token- und Dokumentzahlen aus Abschnitt 7.
+Abschnitt 6; alle Token- und Dokumentzahlen aus Abschnitt 7; die Dateiliste der veröffentlichten
+J-Lens-Schätzungen für Pythia-410m und die dazu zitierten Sätze aus Abschnitt 4.
 
 **Nur von Prüfern gemessen, von mir nicht wiederholt:** der Anteil wortgleicher Dubletten von rund
 1,6 % (von zwei Prüfern unabhängig gemessen, aber nur an drei von dreißig Trainingsdateien und ohne

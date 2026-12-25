@@ -66,17 +66,30 @@ einzelnes starkes Query-Key-Paar abgeschaltet wird?
   Pythia-Layout passt nur zu älteren `transformers`-Versionen; mit der hier verwendeten muss das Layout
   ausdrücklich angegeben werden. Die Voreinstellung dort hängt ein `<|endoftext|>` vor jeden Text;
   Pythia wurde ohne Starttoken trainiert.
+- Für die unzentrierte Lens gibt es fertige Schätzungen für `EleutherAI/pythia-410m` an 14
+  Checkpoints (Hugging Face `jspace-emergence-paper/pythia-jlens-fits`, zu arXiv 2612.06539v1;
+  1 000 Texte zu 128 Tokens aus WikiText-103, float32, mit vorangestelltem `<|endoftext|>` nach der
+  Voreinstellung des Referenzcodes). Sie sind unzentriert, auf anderem Text geschätzt und Pickle-Dateien
+  eines Dritten (nur mit `weights_only=True` laden). Einzelheiten in docs/quellenpruefung.md,
+  Abschnitt 4.
 - Getestet ist die zentrierte Variante nur an Modellen ab 4 Mrd. Parametern. Anthropic selbst lässt
   offen, ob kleinere Modelle überhaupt lens-lesbare Zustände haben, und nennt das erste Drittel der
   Schichten „noisy and largely uninterpretable“.
 - Nicht festgelegt sind: der Umgang mit Pythias Schlussnormierung (LayerNorm mit Skala und
   Verschiebung; ein Kosinus lässt die Verschiebung fallen), die Stichprobe für die Mittelwerte, das
-  Starttoken, die Rechengenauigkeit. Das sind Annahmen, die vor dem Lauf festgeschrieben werden.
+  Starttoken, die Rechengenauigkeit. Das sind Annahmen, die vor dem Lauf festgeschrieben werden. Zur
+  Skala der Schlussnormierung gibt es einen Hinweis aus einer Nachprüfung an GPT-2: Für Maße auf den
+  Lens-Vektoren selbst (und der Kosinus ist eines) wird sie dort eingerechnet, und bei einem der
+  geprüften Modelle ändert das die Aussage. Beide Varianten werden deshalb gerechnet.
 
 **Schritte.**
 
 1. Jacobi-Matrizen für die Ausgänge aller Blöcke von Pythia-410m schätzen (Ziel: Ausgang des letzten
    Blocks), in float32, ohne Starttoken, auf Dokumenten aus dem zurückgehaltenen Strom.
+   Gegenprobe: Mit den Einstellungen der veröffentlichten Schätzung (WikiText-103, 128 Tokens,
+   vorangestelltes `<|endoftext|>`) muss unsere Schätzung für `step143000` die veröffentlichte Datei
+   bis auf Stichprobenrauschen treffen. Erst danach zählt die Schätzung ohne Starttoken auf unserem
+   Text.
 2. Verdrahtung prüfen: Am letzten Block muss die Lens die tatsächlichen Top-Tokens des Modells exakt
    wiedergeben. Sonst ist das Unembedding falsch angeschlossen.
 3. Liest sie Sinnvolles? Drei Maße pro Schicht, jeweils zentriert und unzentriert und neben der
