@@ -47,8 +47,10 @@ data:
   # ASSUMPTION: Pythia has not seen this text. It is not guaranteed, because The Pile holds
   # duplicates (docs/entscheidungen.md, section "Daten"). What has to hold is that the neurons are not
   # measured on text they were trained on: prepare-data passes over every held-out document that is
-  # an exact copy of a document of the training pool and lists it in the manifest (text_separation).
-  # Near-duplicates are not found.
+  # an exact copy of a document of the training pool (or of an evaluation or stream document selected
+  # before it) and lists it in the manifest (text_separation). Shared passages of at least 50 tokens
+  # between an evaluation document and the training pool are recorded (eval_train_overlap), not
+  # excluded: 15 of the 200 evaluation documents, the longest 394 tokens (test document 390, GitHub).
   #
   # Training pool. VERIFIED: 338,045,152 bytes, 179,996 documents,
   # sha256 db5e5d1532bf8dc33a6589b50ecba1a8c96f7b4b9cb343d168e603c393007c26.
@@ -56,23 +58,28 @@ data:
   train_files: [val.jsonl.zst]
   # Evaluation documents and held-out stream. VERIFIED: 337,771,483 bytes, 180,378 documents,
   # sha256 a6cafe820e9c350af95b57ec75d35d7c8b479de2eb87caabe6fb6b567e639c3a. The 200 evaluation
-  # documents are found among the first 1,385 documents, the held-out stream is the 149 documents
-  # after them. Two of these 1,534 documents are exact copies of a document of the training pool
-  # (documents 32 and 597, both far shorter than 2,048 tokens) and are passed over.
+  # documents are found among the first 1,385 documents; the held-out stream is the next 256
+  # documents with at least 2,048 tokens, documents 1,386 to 3,490 (2,106 documents read after the
+  # last evaluation document). Five of the 3,491 documents read are exact copies of a document of
+  # the training pool and are passed over: 32, 597, 1,960, 3,175 and 3,178 (426, 1, 43, 1 and 3,092
+  # tokens; 3,178 would otherwise have been a stream document). From the manifest of the pool built
+  # on 2026-12-25 (format 2).
   # Counted on 2026-12-25 for docs/quellenpruefung.md, section "Daten", not recounted for this file:
   # 254,282,338 Pythia tokens, 23,578 documents with at least 2,048 tokens.
   eval_files: [test.jsonl.zst]
   text_column: text
   # null = the EOS token of the tokenizer. VERIFIED for Pythia: <|endoftext|>, id 0.
-  # Documents are tokenised without special tokens (no BOS) and each is followed by one separator.
+  # Documents are tokenised without special tokens (no BOS). In the training stream each document is
+  # followed by one separator; evaluation and stream documents are stored from their first token.
   separator_token: null
   streaming: false  # download both files once into the Hugging Face cache
   allow_short: false  # a source that runs out is an error
   seq_len: 1024
   train_tokens: 100000000  # SOURCE: 100 M training tokens. 97,656 sequences; one pass is one run
-  stream_val_seqs: 256  # held-out packed stream for everything fitted after training (budgets, means, regressions)
+  stream_val_seqs: 256  # held-out stream: the first 1,024 tokens of each of the next 256 documents with at
+  #                       least eval_min_tokens tokens; for everything fitted after training (budgets, means, regressions)
   eval_docs: 200  # the source evaluates on 24 documents; a bootstrap over documents needs more
-  eval_min_tokens: 2048  # documents are stored from their first token; long enough for the windows below
+  eval_min_tokens: 2048  # selects the evaluation and stream documents; long enough for the windows below
   eval_offsets: [0, 512, 1024]  # window starts inside a document; 0 is the primary window
   tag: ""  # name of the pool directory; empty = derived from dataset, model, seq_len and train_tokens
 

@@ -4,11 +4,20 @@ Three disjoint parts, all tokenised once by ``data.py``:
 
 ``train``       packed token stream cut into sequences of ``seq_len`` (documents separated by
                 the separator token); one pass over it is one training run.
-``stream_val``  held-out sequences of the same packed form.  Used for everything that is
-                *fitted* after training (budgets, means, regressions, layer-input statistics).
+``stream_val``  held-out sequences, one per document: the first ``seq_len`` tokens of each
+                of the next held-out documents after the evaluation documents that are at
+                least ``eval_len`` tokens long (the selection rule of ``eval_docs``), not
+                packed.  Used for everything that is *fitted* after training (budgets, means,
+                regressions, layer-input statistics).
 ``eval_docs``   held-out documents, each at least ``eval_len`` tokens long, stored from
                 their first token.  Everything that is *reported* is measured here, with
                 windows starting at several offsets inside the document.
+
+``data.py`` builds the parts, records in the manifest where every document came from, and
+refuses a stored pool built by other settings or by another version of the build
+(``data.POOL_FORMAT_VERSION``, part of the fingerprint).  ``TokenPool.load`` reads whatever
+pool a directory holds and checks nothing: a reader that serves a config loads its pool with
+``data.load_pool``.
 """
 
 from __future__ import annotations

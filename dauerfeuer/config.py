@@ -106,15 +106,17 @@ class DataCfg:
     eval_files: list[str] = field(default_factory=list)  # files with held-out documents
     revision: str | None = None  # dataset revision (commit hash) the file listing was verified at
     text_column: str = "text"
-    separator_token: str | None = None  # token placed between documents of a packed stream
+    separator_token: str | None = None  # token placed between documents of the training stream
     #                                     (default: the tokenizer's EOS token)
     streaming: bool = False  # read the files over HTTP instead of downloading them (smoke test)
     allow_short: bool = False  # accept a smaller pool if the source runs out (smoke test only)
     seq_len: int = 1024
     train_tokens: int = 100_000_000  # tokens in the training pool (one pass = one run)
-    stream_val_seqs: int = 256  # held-out packed-stream sequences (rates/budget, regressions)
+    stream_val_seqs: int = 256  # held-out documents after the evaluation documents, the first seq_len
+    #                             tokens of each, one sequence per document (rates/budget, regressions)
     eval_docs: int = 200  # held-out documents for KL, credit and bootstrap
-    eval_min_tokens: int = 2048  # documents must be at least this long (allows shifted windows)
+    eval_min_tokens: int = 2048  # evaluation and stream_val documents must be at least this long
+    #                              (allows shifted windows); at least seq_len
     eval_offsets: list[int] = field(default_factory=lambda: [0, 512, 1024])  # window starts in a document
     tag: str = ""  # sub-directory name for the prepared pool (default: derived)
 

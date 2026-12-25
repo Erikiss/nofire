@@ -9,7 +9,7 @@ Tokenising
     ``tokenizer(texts, add_special_tokens=False)`` on batches of whole documents: nothing is
     truncated and no BOS token is added.
 
-Packing
+The three parts
     A *packed stream* is the concatenation of ``document tokens + [separator]`` over
     consecutive documents, cut into consecutive sequences of ``seq_len`` tokens.  Sequences
     therefore start anywhere inside a document, and a document without tokens contributes
@@ -20,25 +20,40 @@ Packing
     ``eval_docs``   the first ``data.eval_docs`` documents of ``data.eval_files`` (file order)
                     that have at least ``eval_min_tokens`` tokens; of each, the first
                     ``eval_min_tokens`` tokens are stored (no separator, no BOS);
-    ``stream_val``  packed stream of ALL documents that follow the last evaluation document
-                    in the same files, until ``stream_val_seqs`` sequences are full.  It is
-                    disjoint from the evaluation documents and not biased to short documents.
+    ``stream_val``  the next ``data.stream_val_seqs`` documents of the same files after the
+                    last evaluation document that have at least ``eval_min_tokens`` tokens
+                    (the same selection rule); of each, the first ``seq_len`` tokens are
+                    stored, one sequence per document (no separator, no BOS, no packing).
+                    Every stream document therefore has the same weight, and every sequence
+                    starts at a document start, like the primary window of the evaluation
+                    documents.  (``eval_min_tokens >= seq_len`` is required.)
 
 Separation
     The text the neurons are trained on must not be the text they are measured on.  The file
     lists of the two must not share a file, and a held-out document is not used at all (neither
     as evaluation document nor in ``stream_val``) if its token sequence is identical to that
-    of a document of the training pool or of an evaluation document selected before it.
-    Documents without tokens are exempt (they have no text).  Only exact copies of whole
-    documents are found; near-duplicates and shared passages are not.
+    of a document of the training pool, of an evaluation document selected before it or of a
+    ``stream_val`` document selected before it.  Documents without tokens are exempt (they
+    have no text).  Only exact copies of whole documents are passed over; near-duplicates and
+    shared passages are not, nor a document that only begins like an earlier one (so two
+    stored rows can be equal).  Which evaluation documents share a run of tokens with the
+    training stream is recorded, not acted on (:func:`eval_train_overlap`).
 
-The manifest stored with the pool says exactly which documents went where and which were
-left out as copies (``text_separation``).
+The manifest stored with the pool says exactly which documents went where, which were left out
+as copies (``text_separation``) and which evaluation documents share a run of at least 50 tokens
+with the training stream (``eval_train_overlap``).
+
+Format version
+    ``POOL_FORMAT_VERSION`` is part of the fingerprint and of the manifest, so that a pool whose
+    parts were built by another version of this module is refused like a pool of other data
+    settings.
 
 Using a stored pool
-    The pool directory (``session.data_tag``) does not encode every data setting, so a reader
-    must not take whatever pool sits there: :func:`load_pool` (or :func:`check_pool`) refuses a
-    pool whose fingerprint is not that of the config.
+    The pool directory (``session.data_tag``) encodes neither every data setting nor the pool
+    format, so a pool of other data settings, or one that an older version of this module left
+    there, can sit where a config looks for its pool.  A reader must not take whatever pool sits
+    there: :func:`load_pool` (or :func:`check_pool`) refuses a pool whose fingerprint is not that
+    of the config; ``TokenPool.load`` checks nothing.
 """
 
 from __future__ import annotations
@@ -67,6 +82,14 @@ TOKENIZE_BATCH_DOCS = 256  # documents per tokenizer call
 READ_BYTES = 1 << 18  # bytes requested from a (compressed) file per read
 LOG_EVERY_TOKENS = 5_000_000  # progress line of the training stream
 TRAIN_PARTIAL_FILE = TRAIN_FILE + ".partial"  # the training stream while it is being written
+# How the parts are built from the source; part of the fingerprint (key "format") and stored in
+# the manifest (format_version).  1: stream_val packed from ALL documents after the last
+# evaluation document.  2: stream_val = the first seq_len tokens of each of the next
+# stream_val_seqs documents with at least eval_min_tokens tokens (module docstring); the manifest
+# also records the stream documents and eval_train_overlap.
+POOL_FORMAT_VERSION = 2
+OVERLAP_NGRAM = 50  # run length (tokens) of the overlap record of the manifest
+OVERLAP_CHUNK_TOKENS = 1 << 22  # training tokens hashed at once by eval_train_overlap
 
 
 class DataError(RuntimeError):
@@ -341,7 +364,8 @@ def separator(data: DataCfg, tokenizer: Any) -> tuple[int, str | None]:
 
 
 class _PackedStream:
-    """``document tokens + [separator]`` per document, cut off after ``limit`` tokens.
+    """``document tokens + [separator]`` per document, cut off after ``limit`` tokens (the
+    training stream; ``stream_val`` is not packed).
 
     ``sink`` receives the int32 pieces in order."""
 
@@ -392,11 +416,112 @@ class _PackedStream:
                 "first_doc": self.first_doc, "last_doc": self.last_doc}
 
 
+# ---------------------------------------------------------------------------- overlap record
+def _ngram_multipliers(n: int) -> np.ndarray:
+    """The ``n`` odd 64-bit multipliers of the n-gram hash, always the same
+    (``np.random.default_rng(0)``)."""
+    return np.random.default_rng(0).integers(0, 2**64, size=n, dtype=np.uint64) | np.uint64(1)
+
+
+def _ngram_hashes(tokens: np.ndarray, mult: np.ndarray) -> np.ndarray:
+    """``h[i] = sum_j tokens[i + j] * mult[j] mod 2**64`` for every start ``i`` of a complete
+    n-gram (``n = len(mult)``); empty if there are fewer than ``n`` tokens."""
+    n = mult.size
+    m = tokens.size - n + 1
+    if m <= 0:
+        return np.empty(0, dtype=np.uint64)
+    x = np.asarray(tokens).astype(np.uint64)  # uint64 arithmetic of arrays wraps around modulo 2**64
+    h = x[:m] * mult[0]
+    term = np.empty(m, dtype=np.uint64)
+    for j in range(1, n):
+        np.multiply(x[j:j + m], mult[j], out=term)
+        h += term
+    return h
+
+
+def _flat_tokens(train: np.ndarray, start: int, stop: int) -> np.ndarray:
+    """Tokens ``start:stop`` of the flat stream of ``train`` (``[n_seqs, seq_len]`` or flat),
+    read from the rows that hold them only."""
+    if train.ndim == 1:
+        return np.asarray(train[start:stop])
+    width = int(train.shape[1])
+    first, last = start // width, -(-stop // width)
+    rows = np.asarray(train[first:last]).reshape(-1)
+    return rows[start - first * width: stop - first * width]
+
+
+def _longest_true_run(mask: np.ndarray) -> int:
+    edges = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    return int((ends - starts).max()) if starts.size else 0
+
+
+def eval_train_overlap(train: np.ndarray, eval_docs: np.ndarray, n: int = OVERLAP_NGRAM,
+                       chunk_tokens: int = OVERLAP_CHUNK_TOKENS) -> dict:
+    """Which evaluation documents share a run of at least ``n`` consecutive tokens with the
+    training stream.  A record only: nothing is passed over because of it.
+
+    ``train`` is the training stream, a ``[n_train, seq_len]`` int32 array or memmap whose rows
+    are consecutive pieces of one packed stream (a run may cross a row border).  It is read in
+    chunks of ``chunk_tokens`` tokens with ``n - 1`` tokens of overlap between consecutive
+    chunks, so a run across a chunk border is found; only one chunk at a time is held as
+    uint64.  ``eval_docs`` is ``[n_docs, eval_len]``; every row is a document of its own (no run
+    crosses rows).
+
+    Method: every n-gram ``t[i:i+n]`` gets the 64-bit hash ``h = sum_j t[i+j] * mult[j] mod
+    2**64`` with odd random multipliers ``mult`` from ``np.random.default_rng(0)``.  The n-grams
+    of every training chunk are looked up (``np.searchsorted``) among the sorted unique hashes of
+    the n-grams of the evaluation documents.  A start position of an evaluation document is
+    *shared* if the hash of its n-gram occurs in the training stream.  Equal n-grams have equal
+    hashes, so no shared n-gram is missed, and a hash collision can only add a hit.  For two
+    different n-grams the hashes agree with probability at most ``2**-(63 - v)`` over the
+    multipliers, ``2**v`` the largest power of two that divides all their token differences
+    (``v = 0`` for almost every pair): at these sizes (about 4e5 evaluation n-grams against 1e8
+    training n-grams) the expected number of false hits is below 1e-5, far below one.
+
+    Per document with at least one shared start: ``{"doc": row index, "longest_run": L,
+    "shared_starts": k}``, ``k`` the number of shared start positions and ``L`` = (longest
+    stretch of consecutive shared start positions) + ``n`` - 1.  Consecutive shared n-grams may
+    come from different places of the training stream, so ``L`` is the longest stretch of the
+    document covered by shared n-grams, not necessarily one passage of the training stream; two
+    stretches of shared starts that are fewer than ``n`` positions apart are not joined.
+    Documents without a shared n-gram are not listed.
+
+    Returns ``{"ngram": n, "n_docs": n_docs, "n_docs_with_shared_run": number of listed
+    documents, "docs": [...]}`` with ``docs`` in row order."""
+    if n < 1 or chunk_tokens < 1:
+        raise ValueError(f"eval_train_overlap: n ({n}) and chunk_tokens ({chunk_tokens}) must be >= 1")
+    eval_docs = np.asarray(eval_docs)
+    if eval_docs.ndim != 2 or train.ndim not in (1, 2):
+        raise ValueError(f"eval_train_overlap: expected eval_docs [n_docs, eval_len] and train [n_train, seq_len], "
+                         f"got shapes {eval_docs.shape} and {train.shape}")
+    mult = _ngram_multipliers(n)
+    doc_hashes = [_ngram_hashes(row, mult) for row in eval_docs]
+    targets = np.unique(np.concatenate(doc_hashes)) if doc_hashes else np.empty(0, dtype=np.uint64)
+    in_train = np.zeros(targets.size, dtype=bool)  # per target hash: occurs in the training stream
+    total = int(train.size)
+    if targets.size:
+        for start in range(0, total - n + 1, chunk_tokens):  # n-grams starting at start ... start + chunk_tokens - 1
+            hashes = _ngram_hashes(_flat_tokens(train, start, min(start + chunk_tokens + n - 1, total)), mult)
+            where = np.searchsorted(targets, hashes)
+            where[where == targets.size] = 0  # larger than every target: no match, any valid index
+            found = targets[where] == hashes
+            in_train[where[found]] = True
+    docs = []
+    for row, hashes in enumerate(doc_hashes):
+        shared = in_train[np.searchsorted(targets, hashes)]
+        if shared.any():
+            docs.append({"doc": row, "longest_run": _longest_true_run(shared) + n - 1,
+                         "shared_starts": int(shared.sum())})
+    return {"ngram": n, "n_docs": int(eval_docs.shape[0]), "n_docs_with_shared_run": len(docs), "docs": docs}
+
+
 # ---------------------------------------------------------------------------- pool
 def pool_fingerprint(cfg: ExperimentCfg) -> str:
-    """sha256 of the JSON of all ``DataCfg`` fields plus the tokenizer name (``cfg.model.name``,
-    the id the tokenizer is loaded by).  The model revision is not part of it."""
-    payload = {"data": dataclasses.asdict(cfg.data), "tokenizer": cfg.model.name}
+    """sha256 of the JSON of all ``DataCfg`` fields, the tokenizer name (``cfg.model.name``, the
+    id the tokenizer is loaded by) and ``POOL_FORMAT_VERSION`` (key ``format``), so that a pool
+    built by another version of this module is refused.  The model revision is not part of it."""
+    payload = {"data": dataclasses.asdict(cfg.data), "tokenizer": cfg.model.name, "format": POOL_FORMAT_VERSION}
     return sha256_text(json.dumps(payload, sort_keys=True))
 
 
@@ -417,29 +542,35 @@ def _check_data_cfg(data: DataCfg) -> None:
         raise ConfigError("data: seq_len must be >= 1 and train_tokens at least one sequence")
     if data.stream_val_seqs < 1 or data.eval_docs < 1 or data.eval_min_tokens < 1:
         raise ConfigError("data: stream_val_seqs, eval_docs and eval_min_tokens must be >= 1")
+    if data.eval_min_tokens < data.seq_len:
+        raise ConfigError(f"data: eval_min_tokens ({data.eval_min_tokens}) must be >= seq_len ({data.seq_len}): "
+                          "stream_val stores the first seq_len tokens of documents selected by eval_min_tokens")
 
 
 def check_pool(cfg: ExperimentCfg, pool_dir: str | Path) -> None:
     """Raise unless ``pool_dir`` holds a complete token pool built from the data settings and
-    the tokenizer of ``cfg`` (same :func:`pool_fingerprint`): ``FileNotFoundError`` if it holds
-    no complete pool, ``RuntimeError`` (its message contains "another fingerprint") if the pool
-    was built from other settings or has no fingerprint.  Reads only the manifest.
+    the tokenizer of ``cfg`` by this version of the build (same :func:`pool_fingerprint`):
+    ``FileNotFoundError`` if it holds no complete pool, ``RuntimeError`` (its message contains
+    "another fingerprint") if the pool was built from other settings, by another version of the
+    build (``POOL_FORMAT_VERSION``) or has no fingerprint.  Reads only the manifest.
 
     ``session.data_tag`` names the pool directory by dataset, model name, ``seq_len`` and
     ``train_tokens`` only (or by ``data.tag``), so configs that differ in any other data
     setting (evaluation documents, held-out stream, separator, files, dataset revision) meet in
-    the same directory.  Every reader of a stored pool must therefore check it first, with this
-    function or with :func:`load_pool`."""
+    the same directory, and so do pools of different formats.  Every reader of a stored pool
+    must therefore check it first, with this function or with :func:`load_pool`."""
     pool_dir = Path(pool_dir)
     if not TokenPool.exists(pool_dir):
         raise FileNotFoundError(f"no prepared token pool in {pool_dir} (run `dauerfeuer prepare-data` first)")
-    stored = read_json(pool_dir / MANIFEST_FILE).get("fingerprint")
+    manifest = read_json(pool_dir / MANIFEST_FILE)
+    stored = manifest.get("fingerprint")
     wanted = pool_fingerprint(cfg)
     if stored != wanted:
         raise RuntimeError(
             f"{pool_dir} holds a token pool with another fingerprint (stored {str(stored)[:12]}, "
-            f"this config {wanted[:12]}): data settings or tokenizer differ. Use another data.tag "
-            "or data root, or rebuild the pool with force=True (--force on the command line).")
+            f"this config {wanted[:12]}): data settings, tokenizer or pool format differ (pool format "
+            f"{manifest.get('format_version', 'not recorded')}, this code {POOL_FORMAT_VERSION}). Use another "
+            "data.tag or data root, or rebuild the pool with force=True (--force on the command line).")
 
 
 def load_pool(cfg: ExperimentCfg, pool_dir: str | Path) -> TokenPool:
@@ -525,70 +656,99 @@ def _write_train(data: DataCfg, tokenizer: Any, vocab_size: int, separator_id: i
     return stream.counts(seq_len, n_seqs), digest.hexdigest(), keys
 
 
-def _read_heldout(data: DataCfg, tokenizer: Any, vocab_size: int, separator_id: int,
-                  file_info: dict[str, dict], train_keys: set[bytes],
-                  ) -> tuple[np.ndarray, list[dict], np.ndarray, dict, dict, dict]:
-    """One pass over ``data.eval_files``: evaluation documents first, then the held-out stream
-    from everything that follows the last evaluation document.
+class _Selection:
+    """The held-out documents chosen for one part: the first ``keep`` tokens of each of up to
+    ``wanted`` documents, and what was read for the part (copies included)."""
+
+    def __init__(self, wanted: int, keep: int) -> None:
+        self.wanted, self.keep = wanted, keep
+        self.rows: list[np.ndarray] = []
+        self.meta: list[dict] = []
+        self.docs_scanned = self.tokens_scanned = self.copies = 0
+
+    @property
+    def full(self) -> bool:
+        return len(self.rows) >= self.wanted
+
+    def scan(self, doc: _Doc) -> None:
+        self.docs_scanned += 1
+        self.tokens_scanned += int(doc.ids.size)
+
+    def add(self, doc: _Doc) -> None:
+        assert doc.ids.size >= self.keep and not self.full
+        self.rows.append(doc.ids[: self.keep].copy())  # a copy: do not keep the whole document alive
+        self.meta.append({"file": doc.file, "index": doc.index, "subset": doc.subset, "n_tokens": int(doc.ids.size)})
+
+
+def _read_heldout(data: DataCfg, tokenizer: Any, vocab_size: int, file_info: dict[str, dict],
+                  train_keys: set[bytes]) -> tuple[np.ndarray, list[dict], np.ndarray, list[dict], dict, dict, dict]:
+    """One pass over ``data.eval_files`` (module docstring, "The three parts"): the evaluation
+    documents, then the ``stream_val`` documents.  Reading stops at the last stream document.
 
     A document is passed over (and listed in the separation record) if its ``_token_key`` is
     in ``train_keys``, the keys of the training-pool documents, or is the key of an evaluation
-    document selected before it.
+    or stream document selected before it.  Of the other documents, every one with at least
+    ``eval_min_tokens`` tokens is selected (for the evaluation documents until there are
+    ``eval_docs``, then for the stream); shorter ones are skipped.
 
     Returns ``(eval_docs [n_docs, eval_min_tokens], eval_doc_meta, stream_val [n_seqs, seq_len],
-    counts of the evaluation part, counts of the stream, separation record)``."""
+    stream_val_doc_meta, counts of the evaluation part, counts of the stream, separation
+    record)``."""
     seq_len, min_tokens = data.seq_len, data.eval_min_tokens
-    rows: list[np.ndarray] = []
-    meta: list[dict] = []
-    eval_keys: set[bytes] = set()
+    assert min_tokens >= seq_len, "checked by _check_data_cfg"
+    evals, stream = _Selection(data.eval_docs, min_tokens), _Selection(data.stream_val_seqs, seq_len)
+    selected: dict[bytes, str] = {}  # _token_key of every selected document -> its part
     ignored: list[dict] = []
-    docs_checked = scanned_docs = scanned_tokens = 0
-    pieces: list[np.ndarray] = []
-    stream = _PackedStream(data.stream_val_seqs * seq_len, separator_id, pieces.append)
+    docs_checked = 0
     with contextlib.closing(_tokenized_documents(data, tokenizer, data.eval_files, vocab_size,
                                                  file_info)) as documents:
         for doc in documents:
             docs_checked += 1
-            selecting = len(rows) < data.eval_docs  # still looking for evaluation documents
-            if selecting:
-                scanned_docs += 1
-                scanned_tokens += int(doc.ids.size)
-            key = _token_key(doc.ids)
-            copy_of = "train" if key in train_keys else "eval_docs" if key in eval_keys else None
+            name, part = ("eval_docs", evals) if not evals.full else ("stream_val", stream)
+            part.scan(doc)
+            key = _token_key(doc.ids)  # None (no tokens) is neither in train_keys nor in selected
+            copy_of = "train" if key in train_keys else selected.get(key) if key is not None else None
             if copy_of is not None:
+                part.copies += 1
                 ignored.append({"file": doc.file, "index": doc.index, "n_tokens": int(doc.ids.size),
                                 "copy_of": copy_of})
                 continue
-            if selecting:
-                if doc.ids.size >= min_tokens:
-                    rows.append(doc.ids[:min_tokens].copy())  # a copy: do not keep the whole document alive
-                    meta.append({"file": doc.file, "index": doc.index, "subset": doc.subset,
-                                 "n_tokens": int(doc.ids.size)})
-                    eval_keys.add(key)
+            if doc.ids.size < min_tokens:
                 continue
-            stream.add(doc)
+            part.add(doc)
+            selected[key] = name
             if stream.full:
                 break
-    if len(rows) < data.eval_docs:
-        # no fallback: the documents after the last long one are all short, so a held-out
-        # stream built from them would be biased
-        raise DataError(f"eval_docs: only {len(rows)} of {data.eval_docs} documents with at least "
-                        f"{min_tokens} tokens in {data.eval_files} ({scanned_docs} documents scanned, "
-                        f"{len(ignored)} of them passed over as copies)")
-    n_seqs = stream.n_sequences(seq_len, data.allow_short, "stream_val")
-    eval_docs = np.stack(rows)
-    stream_val = np.concatenate(pieces)[: n_seqs * seq_len].reshape(n_seqs, seq_len)
-    eval_counts = {"docs": len(rows), "tokens": int(eval_docs.size), "docs_scanned": scanned_docs,
-                   "tokens_scanned": scanned_tokens}
+    if not evals.full:
+        # no fallback: the evaluation documents must be the long ones
+        raise DataError(f"eval_docs: only {len(evals.rows)} of {data.eval_docs} documents with at least "
+                        f"{min_tokens} tokens in {data.eval_files} ({evals.docs_scanned} documents scanned, "
+                        f"{evals.copies} of them passed over as copies)")
+    if not stream.full and not (data.allow_short and stream.rows):
+        hint = ("data.allow_short accepts fewer documents, but not none" if data.allow_short else
+                "use more files or a smaller stream_val_seqs; data.allow_short accepts fewer documents")
+        raise DataError(f"stream_val: the source is exhausted with only {len(stream.rows)} of {data.stream_val_seqs} "
+                        f"documents with at least {min_tokens} tokens among the {stream.docs_scanned} documents "
+                        f"read after the last evaluation document ({stream.copies} of them passed over as "
+                        f"copies; {hint})")
+    eval_docs, stream_val = np.stack(evals.rows), np.stack(stream.rows)
+    eval_counts = {"docs": len(evals.rows), "tokens": int(eval_docs.size), "docs_scanned": evals.docs_scanned,
+                   "tokens_scanned": evals.tokens_scanned}
+    val_counts = {"docs": len(stream.rows), "tokens": int(stream_val.size), "seqs": len(stream.rows),
+                  "seqs_requested": data.stream_val_seqs, "short": not stream.full,
+                  "docs_scanned": stream.docs_scanned, "tokens_scanned": stream.tokens_scanned,
+                  "first_doc": {"file": stream.meta[0]["file"], "index": stream.meta[0]["index"]},
+                  "last_doc": {"file": stream.meta[-1]["file"], "index": stream.meta[-1]["index"]}}
     separation = {
         "rule": "a held-out document is not used if its token sequence is identical to that of a document "
-                "of the training pool (copy_of: train) or of an evaluation document selected before it "
-                "(copy_of: eval_docs); documents without tokens are exempt",
+                "of the training pool (copy_of: train), of an evaluation document selected before it "
+                "(copy_of: eval_docs) or of a stream_val document selected before it (copy_of: stream_val); "
+                "documents without tokens are exempt",
         "train_token_sequences": len(train_keys),  # distinct non-empty documents of the training pool
         "heldout_docs_checked": docs_checked,
         "ignored": ignored,
     }
-    return eval_docs, meta, stream_val, eval_counts, stream.counts(seq_len, n_seqs), separation
+    return eval_docs, evals.meta, stream_val, stream.meta, eval_counts, val_counts, separation
 
 
 def prepare_pool(cfg: ExperimentCfg, tokenizer: Any, pool_dir: Path, force: bool = False) -> TokenPool:
@@ -601,17 +761,19 @@ def prepare_pool(cfg: ExperimentCfg, tokenizer: Any, pool_dir: Path, force: bool
     been read completely).
 
     Held-out documents that are exact copies of a training-pool document or of an earlier
-    evaluation document are not used (module docstring, "Separation"); the manifest lists them
-    under ``text_separation``.
+    evaluation or ``stream_val`` document are not used (module docstring, "Separation"); the
+    manifest lists them under ``text_separation``.  After the training stream is written, the
+    evaluation documents that share a run of at least ``OVERLAP_NGRAM`` tokens with it are
+    recorded under ``eval_train_overlap`` (:func:`eval_train_overlap`).
 
     The stored pool is checked against the tokens that were produced: the training file by its
     sha256, the two small arrays value by value.  A mismatch (unreliable disk, or two processes
     building the same pool at once) raises ``DataError`` and leaves no pool behind.
 
-    If a source runs out: the two packed streams (``train``, ``stream_val``) raise
-    ``DataError`` unless ``data.allow_short``, which keeps the complete sequences that are
-    there (at least one) and records ``short: true`` in the manifest.  Fewer evaluation
-    documents than ``data.eval_docs`` are always an error."""
+    If a source runs out: ``train`` and ``stream_val`` raise ``DataError`` unless
+    ``data.allow_short``, which keeps what is there if it is at least one sequence (``train``:
+    the complete sequences; ``stream_val``: the documents found) and records ``short: true`` in
+    the manifest.  Fewer evaluation documents than ``data.eval_docs`` are always an error."""
     pool_dir = Path(pool_dir)
     data = cfg.data
     _check_data_cfg(data)
@@ -631,8 +793,8 @@ def prepare_pool(cfg: ExperimentCfg, tokenizer: Any, pool_dir: Path, force: bool
     try:
         train_counts, train_sha256, train_keys = _write_train(data, tokenizer, vocab_size, separator_id,
                                                               file_info, partial)
-        eval_docs, eval_meta, stream_val, eval_counts, val_counts, separation = _read_heldout(
-            data, tokenizer, vocab_size, separator_id, file_info, train_keys)
+        eval_docs, eval_meta, stream_val, val_meta, eval_counts, val_counts, separation = _read_heldout(
+            data, tokenizer, vocab_size, file_info, train_keys)
         del train_keys
 
         n_train = train_counts["seqs"]
@@ -641,7 +803,12 @@ def prepare_pool(cfg: ExperimentCfg, tokenizer: Any, pool_dir: Path, force: bool
         assert stream_val.shape == (val_counts["seqs"], seq_len) and stream_val.dtype == np.int32
         assert 0 <= min(eval_docs.min(), stream_val.min()) and max(eval_docs.max(), stream_val.max()) < vocab_size
 
+        train = np.memmap(partial, dtype=np.int32, mode="r", shape=(n_train, seq_len))
+        overlap = eval_train_overlap(train, eval_docs)
+        log(f"eval_train_overlap: {overlap['n_docs_with_shared_run']} of {overlap['n_docs']} evaluation documents "
+            f"share a run of at least {overlap['ngram']} tokens with the training stream")
         manifest: dict[str, Any] = {
+            "format_version": POOL_FORMAT_VERSION,
             "dataset": data.dataset,
             "revision": data.revision,
             "train_files": list(data.train_files),
@@ -654,14 +821,16 @@ def prepare_pool(cfg: ExperimentCfg, tokenizer: Any, pool_dir: Path, force: bool
             "counts": {"train": train_counts, "eval_docs": eval_counts, "stream_val": val_counts},
             "eval_doc_meta": eval_meta,
             "eval_subset_histogram": dict(sorted(Counter(m["subset"] for m in eval_meta).items())),
+            "stream_val_doc_meta": val_meta,
+            "stream_val_subset_histogram": dict(sorted(Counter(m["subset"] for m in val_meta).items())),
             "text_separation": separation,
+            "eval_train_overlap": overlap,
             "fingerprint": pool_fingerprint(cfg),
             "provenance": provenance(),
         }
         if not data.streaming:
             manifest["files"] = file_info  # sha256 and size of every downloaded file that was read
 
-        train = np.memmap(partial, dtype=np.int32, mode="r", shape=(n_train, seq_len))
         pool = TokenPool(seq_len=seq_len, train=train, stream_val=stream_val, eval_docs=eval_docs,
                          manifest=manifest)
         (pool_dir / MANIFEST_FILE).unlink(missing_ok=True)  # a pool that is being replaced is no pool
@@ -692,10 +861,11 @@ def prepare_pool(cfg: ExperimentCfg, tokenizer: Any, pool_dir: Path, force: bool
     assert loaded is not None and loaded.train.shape == (n_train, seq_len)
     log(f"token pool written to {pool_dir}: train {n_train} x {seq_len} tokens from {train_counts['docs']} "
         f"documents; {eval_counts['docs']} evaluation documents (>= {data.eval_min_tokens} tokens) among the "
-        f"first {eval_counts['docs_scanned']} documents; stream_val {val_counts['seqs']} x {seq_len} tokens "
-        f"from {val_counts['docs']} documents after them; {len(separation['ignored'])} of the "
+        f"first {eval_counts['docs_scanned']} documents; stream_val {val_counts['seqs']} x {seq_len} tokens, the "
+        f"start of each of the next {val_counts['docs']} documents (>= {data.eval_min_tokens} tokens) among the "
+        f"{val_counts['docs_scanned']} documents after them; {len(separation['ignored'])} of the "
         f"{separation['heldout_docs_checked']} held-out documents read were passed over as exact copies of a "
-        "training or evaluation document")
+        "training, evaluation or stream document")
     return loaded
 
 
@@ -712,9 +882,11 @@ def run_prepare_data(cfg: ExperimentCfg, out_root: str | Path, force: bool = Fal
     The tokenizer is that of ``cfg.model.name`` at ``cfg.model.revision``; it is loaded only
     if the pool has to be built.  Returns a summary: ``pool_dir``, ``built`` (False if an
     existing pool was reused), ``fingerprint``, the pool sizes, the manifest's ``counts`` of
-    documents and tokens per part, the subset histogram of the evaluation documents, the
-    manifest's record of held-out documents passed over as copies (``text_separation``) and
-    the wall-clock ``seconds`` of this call."""
+    documents and tokens per part, the subset histograms of the evaluation documents and of the
+    ``stream_val`` documents, the manifest's record of held-out documents passed over as copies
+    (``text_separation``), its overlap record without the per-document list
+    (``eval_train_overlap``: ``ngram``, ``n_docs``, ``n_docs_with_shared_run``) and the
+    wall-clock ``seconds`` of this call."""
     started = time.time()
     pool_dir = RunPaths.make(out_root, cfg.name).data_root / data_tag(cfg)
     pool = None if force else _existing_pool(cfg, pool_dir)
@@ -734,6 +906,8 @@ def run_prepare_data(cfg: ExperimentCfg, out_root: str | Path, force: bool = Fal
         "eval_len": pool.eval_len,
         "counts": manifest["counts"],
         "eval_subset_histogram": manifest["eval_subset_histogram"],
+        "stream_val_subset_histogram": manifest["stream_val_subset_histogram"],
         "text_separation": manifest["text_separation"],
+        "eval_train_overlap": {k: v for k, v in manifest["eval_train_overlap"].items() if k != "docs"},
         "seconds": round(time.time() - started, 2),
     }
