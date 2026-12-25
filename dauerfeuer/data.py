@@ -595,8 +595,9 @@ def prepare_pool(cfg: ExperimentCfg, tokenizer: Any, pool_dir: Path, force: bool
     """Build the token pool of ``cfg.data`` with ``tokenizer`` in ``pool_dir`` and return it.
 
     A pool that is already there is returned without reading the source if its fingerprint
-    (:func:`pool_fingerprint`) matches; a pool with another fingerprint is an error.
-    ``force=True`` rebuilds in both cases (the old pool is replaced only after the new one has
+    (:func:`pool_fingerprint`) matches and its arrays have the shapes of ``cfg.data``
+    (:func:`load_pool`); a pool with another fingerprint or other shapes is an error.
+    ``force=True`` rebuilds in all cases (the old pool is replaced only after the new one has
     been read completely).
 
     Held-out documents that are exact copies of a training-pool document or of an earlier

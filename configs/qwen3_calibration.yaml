@@ -77,8 +77,9 @@ train:
   # (docs/entscheidungen.md, section "Messung"). Every measurement runs in float32.
   prefix_autocast: bfloat16
 
-# The three A1 arms differ only in the learning rate; the report picks one by the preregistered
-# pilot rule. No arm has a role in the confirmatory analysis.
+# The three A1 arms differ only in the learning rate. No code reads design.pilot_groups yet: the
+# choice by the pilot rule (implemented in dauerfeuer/gates.py) is not wired into any stage. No arm
+# has a role in the confirmatory analysis.
 design:
   pilot_groups:
     cap: [A1_lr0.3, A1_lr1, A1_lr3]

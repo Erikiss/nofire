@@ -80,8 +80,9 @@ train:
   log_every: 50
   prefix_autocast: float16  # frozen prefix on GPU while training, as in the main grid (docs/entscheidungen.md, section "Messung")
 
-# The arms of a group differ only in the two settings the pilot is to choose; the report picks one
-# arm per group by the preregistered rule. No arm has a role in the confirmatory analysis.
+# The arms of a group differ only in the two settings the pilot is to choose. No code reads
+# design.pilot_groups yet: the choice by the rules (implemented in dauerfeuer/gates.py) is not
+# wired into any stage. No arm has a role in the confirmatory analysis.
 design:
   pilot_groups:
     cap: [P_lr0.3_c1, P_lr0.3_c10, P_lr0.3_c100, P_lr1_c1, P_lr1_c10, P_lr1_c100, P_lr3_c1, P_lr3_c10, P_lr3_c100]

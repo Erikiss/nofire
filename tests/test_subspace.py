@@ -3,9 +3,9 @@ neuron matching and the stage."""
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import itertools
+import math
 import shutil
 from collections import Counter
 
@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from conftest import make_arm_weights, make_session
+from conftest import make_arm_weights, make_session, tiny_arms, tiny_cfg
 from dauerfeuer import measure
 from dauerfeuer import subspace as sp
 from dauerfeuer.neurons import FoldedQK, load_folded, save_folded
@@ -56,37 +56,67 @@ def cca_reference(A1, A2, cov) -> float:
 
 
 def reference_sim(A1, A2, cov) -> np.ndarray:
-    """Head-by-head matrix of :func:`cca_reference`; NaN for heads whose set is all zero."""
+    """Head-by-head matrix of :func:`cca_reference`; 0 where either set is all zero (the
+    specification: "0 if either set is empty")."""
     A1, A2 = np.asarray(A1, dtype=np.float64), np.asarray(A2, dtype=np.float64)
-    out = np.full((len(A1), len(A2)), np.nan)
+    out = np.zeros((len(A1), len(A2)))
     for h, g in itertools.product(range(len(A1)), range(len(A2))):
         if A1[h].any() and A2[g].any():
             out[h, g] = cca_reference(A1[h], A2[g], cov)
     return out
 
 
-def adapter64(ad):
-    out = copy.copy(ad)
-    out._rope_cache = {}
-    for name in ("Wq", "bq", "Wk", "bk", "Wv", "bv", "Wo", "bo", "q_norm_weight", "k_norm_weight"):
-        t = getattr(ad, name, None)
-        if t is not None:
-            setattr(out, name, t.double())
-    return out
+class LibraryPost:
+    """Normalisation and rotary embedding of raw queries / keys of one layer, written out from
+    the Hugging Face modules in float64 (nothing from ``dauerfeuer.adapters``): per-head RMSNorm
+    (Qwen3) at given denominators, rotate-half rotation of the first ``rot`` dimensions, query
+    head h reading key head ``key_head[h]``."""
+
+    def __init__(self, model, layer: int) -> None:
+        cfg = model.config
+        self.base = float(cfg.rope_parameters["rope_theta"])
+        if cfg.model_type == "gpt_neox":
+            H = Hk = cfg.num_attention_heads
+            d = cfg.hidden_size // H
+            self.rot, self.norm = int(d * cfg.rope_parameters.get("partial_rotary_factor", 1.0)), None
+        else:
+            att = model.model.layers[layer].self_attn
+            H, Hk, d = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+            self.rot = d
+            self.norm = {"q": (att.q_norm.weight.detach().double(), att.q_norm.variance_epsilon),
+                         "k": (att.k_norm.weight.detach().double(), att.k_norm.variance_epsilon)}
+        self.d, self.key_head = d, torch.arange(H) // (H // Hk)
+
+    def denom(self, side: str, raw: torch.Tensor) -> torch.Tensor | None:
+        return None if self.norm is None else (raw.square().mean(-1, keepdim=True) + self.norm[side][1]).sqrt()
+
+    def post(self, side: str, raw: torch.Tensor, den: torch.Tensor | None) -> torch.Tensor:
+        if self.norm is not None:
+            raw = raw / den * self.norm[side][0]
+        T, rot = raw.shape[1], self.rot
+        inv = 1.0 / self.base ** (torch.arange(0, rot, 2, dtype=torch.float64) / rot)
+        angle = torch.arange(T, dtype=torch.float64)[:, None] * inv[None, :]
+        cos, sin = torch.cat([angle, angle], -1).cos()[:, None, :], torch.cat([angle, angle], -1).sin()[:, None, :]
+        head, tail = raw[..., :rot], raw[..., rot:]
+        turned = torch.cat([-head[..., rot // 2:], head[..., :rot // 2]], -1)
+        return torch.cat([head * cos + turned * sin, tail], -1)
+
+    def scores(self, q_t: torch.Tensor, k_t: torch.Tensor) -> torch.Tensor:
+        return torch.einsum("nthd,nshd->nhts", q_t, k_t[:, :, self.key_head]) / math.sqrt(self.d)
 
 
 def fold64(folded: FoldedQK) -> FoldedQK:
     return FoldedQK.from_state({k: v.double() for k, v in folded.state().items()}, activation=folded.activation)
 
 
-def reference_parts(ad, folded, x, dense_q=None, dense_k=None):
+def reference_parts(lib: LibraryPost, folded, x, dense_q=None, dense_k=None):
     """``(full, dense part)`` score maps in float64 from the explicit bilinear split.
 
     Raw query ``q = qS + qD`` and key ``k = kS + kD`` (D = the dense part: the dense neurons
     given by the masks, or the dense path without masks; S = the rest).  With the denominators
     of the full forward pass held fixed the scores are bilinear, so the dense part is
     ``S(qD, kS) + S(qS, kD) + S(qD, kD)``."""
-    a64, f64 = adapter64(ad), fold64(folded)
+    f64 = fold64(folded)
     rest, dense = {}, {}
     for side, mask in (("q", dense_q), ("k", dense_k)):
         fs = f64.side(side)
@@ -96,15 +126,29 @@ def reference_parts(ad, folded, x, dense_q=None, dense_k=None):
         else:
             dense[side] = torch.einsum("bthm,hmd->bthd", z * mask.double(), fs.dec)
             rest[side] = neuron - dense[side] + (0.0 if path is None else path)
-    q_den = a64.post("q", rest["q"] + dense["q"])[1]
-    k_den = a64.post("k", rest["k"] + dense["k"])[1]
+    q_den = lib.denom("q", rest["q"] + dense["q"])
+    k_den = lib.denom("k", rest["k"] + dense["k"])
 
     def scores(q, k):
-        return a64.scores(a64.post("q", q, denom=q_den)[0], a64.post("k", k, denom=k_den)[0])
+        return lib.scores(lib.post("q", q, q_den), lib.post("k", k, k_den))
 
     full = scores(rest["q"] + dense["q"], rest["k"] + dense["k"])
     part = scores(dense["q"], rest["k"]) + scores(rest["q"], dense["k"]) + scores(dense["q"], dense["k"])
     return full, part
+
+
+def cosine_reference(ca: torch.Tensor, cb: torch.Tensor) -> np.ndarray:
+    """Head-by-head cosine of two centred maps ``[N, H, T, T]``; 0 where exactly one of the two
+    heads has an identically zero map (a dense part against none), NaN where both have."""
+    gram = torch.einsum("nhts,ngts->hg", ca, cb)
+    na, nb = ca.square().sum((0, 2, 3)).sqrt(), cb.square().sum((0, 2, 3)).sqrt()
+    out = np.zeros((len(na), len(nb)))
+    for h, g in itertools.product(range(len(na)), range(len(nb))):
+        if na[h] > 0 and nb[g] > 0:
+            out[h, g] = float(gram[h, g] / (na[h] * nb[g]))
+        elif na[h] == 0 and nb[g] == 0:
+            out[h, g] = np.nan
+    return out
 
 
 def centre_by_hand(scores: torch.Tensor, mq: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -185,44 +229,46 @@ def floats(values) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------- tiny runs
-def block_arrays(cfg, g, gen: torch.Generator, empty_head0: bool = False) -> dict:
+def block_arrays(cfg, g, gen: torch.Generator, empty_heads: int = 0) -> dict:
     """A synthetic decomposition file with the documented keys (random content).  The masks
-    differ between the thresholds, so reading the wrong threshold is detected."""
+    differ between the thresholds, so reading the wrong threshold is detected.  The first
+    ``empty_heads`` query and key heads have no dense neuron (and zero directions)."""
     arrays = {}
     for side, H in (("q", g.n_q_heads), ("k", g.n_k_heads)):
         mask = torch.rand(len(cfg.eval.dense_thresholds), H, 2 * g.d_head, generator=gen) < 0.2
-        if empty_head0:
-            mask[:, 0] = False
+        mask[:, :empty_heads] = False
         arrays[f"dense_mask_{side}"] = mask.numpy()
         arrays[f"mu_{side}"] = torch.randn(H, g.d_head, generator=gen).numpy()
         for r in cfg.eval.rrr_ranks:
             A = torch.randn(H, r, g.d_model, generator=gen)
             V = torch.randn(H, g.d_head, r, generator=gen)
-            if empty_head0:
-                A[0], V[0] = 0.0, 0.0
+            A[:empty_heads], V[:empty_heads] = 0.0, 0.0
             arrays[f"rrr_A_{side}_r{r}"], arrays[f"rrr_V_{side}_r{r}"] = A.numpy(), V.numpy()
     return arrays
 
 
-def build_run(root, arch: str):
+def build_run(root, arch: str, cfg=None, empty: dict | None = None):
     """A tiny session with the weights the comparison reads (dense paths made non-zero) and
-    decomposition files for both seeds.  The block of A2 in seed 1 has no dense neuron in query
-    head 0 and key head 0."""
-    sess = make_session(root, arch=arch)
+    decomposition files for every seed.  ``empty`` = ``{(arm, seed): number of leading heads
+    without a dense neuron}``; by default the block of A2 in seed 1 has no dense neuron in
+    query head 0 and key head 0."""
+    sess = make_session(root, arch=arch, cfg=cfg)
     cfg, g = sess.cfg, sess.adapter.geometry
+    empty = {("A2", 1): 1} if empty is None else empty
+    names = [name for name in ARMS if name in {spec.name for spec in cfg.arms}]
     gen = torch.Generator().manual_seed(11)
     for seed in cfg.seeds:
-        for name in ARMS:
-            folded = make_arm_weights(sess, seed, cfg.arm(name), save=False)
+        for spec in map(cfg.arm, names):
+            folded = make_arm_weights(sess, seed, spec, save=False)
             for side in (folded.q, folded.k):  # an untrained dense path is exactly zero
                 if side.dp_bias is not None:
                     side.dp_bias.copy_(0.5 * torch.randn(side.dp_bias.shape, generator=gen))
                 if side.dp_B is not None:
                     side.dp_B.copy_(0.3 * torch.randn(side.dp_B.shape, generator=gen))
-            save_folded(str(sess.paths.weights(seed, name)), folded, {"arm": name, "seed": str(seed)})
-            if cfg.arm(name).budget_from:
-                atomic_save_npz(sess.paths.decompose_npz(seed, name),
-                                **block_arrays(cfg, g, gen, empty_head0=(name == "A2" and seed == 1)))
+            save_folded(str(sess.paths.weights(seed, spec.name)), folded, {"arm": spec.name, "seed": str(seed)})
+            if spec.budget_from:
+                atomic_save_npz(sess.paths.decompose_npz(seed, spec.name),
+                                **block_arrays(cfg, g, gen, empty_heads=empty.get((spec.name, seed), 0)))
     return sess
 
 
@@ -325,10 +371,32 @@ def test_read_similarity_degenerate_sets():
     assert sp.read_similarity(torch.cat([e[:1], zero]), e[:1], cov) == pytest.approx(1.0, abs=1e-7)
     assert sp.read_similarity(torch.cat([e[:1], zero]), e[:2], cov) == pytest.approx(0.5, abs=1e-7)
     assert sp.read_similarity(torch.cat([e[:1], e[:1]]), e[:2], cov) == pytest.approx(0.5, abs=1e-7)
-    # a direction whose variance is far below the ridge is not blown up into a full direction ...
-    assert sp.read_similarity(torch.cat([e[:1], 1e-9 * e[1:2]]), e[:2], cov) == pytest.approx(0.5, abs=1e-6)
-    # ... while ordinary differences in scale leave the value alone
-    assert sp.read_similarity(torch.cat([e[:1], 1e-2 * e[1:2]]), e[:2], cov) == pytest.approx(1.0, abs=1e-4)
+    assert sp.read_similarity(torch.cat([e[:1], (1 + 1e-12) * e[:1]]), e[:2], cov) == pytest.approx(0.5, abs=1e-6)
+    # the scale of a row is irrelevant, however small: a weak direction is still a direction
+    for scale in (1e-2, 1e-4, 1e-5, 1e-9, 1e-30):
+        assert sp.read_similarity(torch.cat([e[:1], scale * e[1:2]]), e[:2], cov) == pytest.approx(1.0, abs=1e-7)
+        assert sp.read_similarity(torch.cat([scale * e[:1], e[1:2]]), e[:2], cov) == pytest.approx(1.0, abs=1e-7)
+    # reading directions of a reduced-rank fit: uncorrelated features whose variances span 1e-12 .. 1
+    rrr = torch.logspace(0, -6, 4, dtype=torch.float64)[:, None] * e[:4]
+    assert sp.read_similarity(rrr, e[:4], cov) == pytest.approx(1.0, abs=1e-7)
+    assert sp.read_similarity(rrr, e[2:6], cov) == pytest.approx(0.5, abs=1e-7)  # shares the two weakest
+    # the empty sets: no row, only zero rows, or rows in which the input does not vary
+    g = torch.Generator().manual_seed(8)
+    v = torch.nn.functional.normalize(torch.randn(m, generator=g, dtype=torch.float64), dim=0)
+    X = torch.randn(4 * m, m, generator=g, dtype=torch.float64) @ (torch.eye(m, dtype=torch.float64) - torch.outer(v, v))
+    singular = X.T @ X / (4 * m)  # x . v is constant: the direction v reads nothing
+    w = torch.nn.functional.normalize((torch.randn(m, generator=g, dtype=torch.float64) @ (
+        torch.eye(m, dtype=torch.float64) - torch.outer(v, v)))[None], dim=1)  # orthogonal to v
+    sets = torch.stack([torch.cat([e[:1], e[1:2]]), torch.zeros(2, m, dtype=torch.float64),
+                        torch.cat([v[None], 3.0 * v[None]]), torch.cat([v[None] + 1e-3 * w, zero])])
+    assert sp.empty_sets(sets, singular).tolist() == [False, True, True, False]
+    assert sp.empty_sets(sets, torch.eye(m, dtype=torch.float64)).tolist() == [False, True, False, False]
+    assert sp.empty_sets(torch.zeros(2, 0, m), cov).tolist() == [True, True]
+    sim = sp.read_similarity_matrix(sets, sets, singular)
+    assert sim[1].tolist() == [0.0] * 4 and sim[:, 2].tolist() == [0.0] * 4  # 0 if either set is empty ...
+    assert sim[1, 1] == 0.0 and sim[2, 1] == 0.0  # ... also if both are
+    # a direction that varies only through a small component reads that component
+    assert sp.read_similarity(v[None] + 1e-3 * w, w, singular) == pytest.approx(1.0, abs=1e-6)
     with pytest.raises(ValueError):
         sp.read_similarity(e[:2], e[:2, :5], cov)
     with pytest.raises(ValueError):
@@ -342,13 +410,14 @@ def test_read_similarity_degenerate_sets():
 def test_dense_part_is_the_sum_of_the_blocks_that_involve_it(base_runs, arch):
     sess = base_runs[arch]
     ad, g = sess.adapter, sess.adapter.geometry
+    lib = LibraryPost(sess.model, g.layer)
     x = ad.capture_x(sess.model, sess.pool.eval_windows(0, n_docs=2))
     gen = torch.Generator().manual_seed(3)
     for arm in ("A4r2", "A3"):  # dense path: low-rank map + static bias, static bias only
         folded = load_folded(str(sess.paths.weights(0, arm)))[0]
         full, without = sp.dense_part_scores(ad, folded, x)
         assert torch.equal(full, folded.attend(ad, x)["scores"])  # the arm's own forward pass
-        ref_full, ref_part = reference_parts(ad, folded, x)
+        ref_full, ref_part = reference_parts(lib, folded, x)
         assert ref_part.abs().max() > 0.05
         assert torch.allclose(full.double(), ref_full, atol=1e-4)
         assert torch.allclose((full - without).double(), ref_part, atol=1e-4)
@@ -356,7 +425,7 @@ def test_dense_part_is_the_sum_of_the_blocks_that_involve_it(base_runs, arch):
     dense_q = torch.rand(g.n_q_heads, 2 * g.d_head, generator=gen) < 0.3
     dense_k = torch.rand(g.n_k_heads, 2 * g.d_head, generator=gen) < 0.3
     full, without = sp.dense_part_scores(ad, folded, x, (~dense_q).float(), (~dense_k).float())
-    ref_full, ref_part = reference_parts(ad, folded, x, dense_q, dense_k)
+    ref_full, ref_part = reference_parts(lib, folded, x, dense_q, dense_k)
     assert ref_part.abs().max() > 0.05
     assert torch.allclose(full.double(), ref_full, atol=1e-4)
     assert torch.allclose((full - without).double(), ref_part, atol=1e-4)
@@ -369,7 +438,7 @@ def test_dense_part_is_the_sum_of_the_blocks_that_involve_it(base_runs, arch):
     # a block of a path arm: the dense path stays in "without"
     folded = load_folded(str(sess.paths.weights(0, "A4r2")))[0]
     full, without = sp.dense_part_scores(ad, folded, x, (~dense_q).float(), (~dense_k).float())
-    ref_full, ref_part = reference_parts(ad, folded, x, dense_q, dense_k)
+    ref_full, ref_part = reference_parts(lib, folded, x, dense_q, dense_k)
     assert torch.allclose((full - without).double(), ref_part, atol=1e-4)
     with pytest.raises(ValueError):
         sp.dense_part_scores(ad, folded, x, keep_q, None)
@@ -437,6 +506,10 @@ def test_match_neurons_counts():
                             torch.zeros(1, 2, dtype=torch.bool))
     assert np.isnan(none["matched_frac"]) and torch.isnan(none["matched_head"]).all() and none["n_fired"] == 0
     assert none["dense"]["n_dense"] == 0 and np.isnan(none["dense"]["matched_frac"])
+    # the neurons of only one side fire: they have no partner, the head scores 0 (not NaN)
+    lone = sp.match_neurons(torch.full((1, 2, 2), nan, dtype=torch.float64), torch.ones(1, 2, dtype=torch.bool),
+                            torch.zeros(1, 2, dtype=torch.bool))
+    assert lone["matched_head"].tolist() == [0.0] and lone["n_fired"] == 2 and lone["matched_frac"] == 0.0
     with pytest.raises(ValueError):
         sp.match_neurons(corr, fired_a, fired_b, dense_a, None)
     with pytest.raises(ValueError):
@@ -450,23 +523,35 @@ def test_comparison_record_summarises_matched_against_the_null():
     sim = np.array([[0.9, 0.1, 0.2],
                     [0.3, 0.8, nan],
                     [0.5, 0.0, nan]])
-    rec = sp.comparison_record("read_block_path", "q", 2, "A2", 0, "A4r2", 0, sim)
+    none3 = np.zeros(3, dtype=bool)
+    rec = sp.comparison_record("read_block_path", "q", 2, "A2", 0, "A4r2", 0, sim, np.array([False, False, True]),
+                               np.array([False, True, True]))
     null = np.array([0.1, 0.2, 0.3, 0.5, 0.0])
     assert {k: rec[k] for k in ("kind", "side", "rank", "arm_a", "seed_a", "arm_b", "seed_b")} == {
         "kind": "read_block_path", "side": "q", "rank": 2, "arm_a": "A2", "seed_a": 0, "arm_b": "A4r2", "seed_b": 0}
+    # head 1: only the second entity is empty, head 2: both are
+    assert (rec["n_empty_a"], rec["n_empty_b"], rec["n_one_empty"], rec["n_both_empty"]) == (1, 2, 1, 1)
     assert rec["matched"][:2] == [0.9, 0.8] and np.isnan(rec["matched"][2])
     assert rec["n_null"] == 5 and rec["null_mean"] == pytest.approx(null.mean())
     assert rec["null_q95"] == pytest.approx(np.quantile(null, 0.95)) == pytest.approx(0.46)
     assert rec["n_matched"] == 2 and rec["matched_median"] == pytest.approx(0.85)
     assert rec["frac_above_null_q95"] == 1.0
-    low = sp.comparison_record("func_path_path", "both", 2, "A4r2", 0, "A4r2", 1, np.array([[0.4, 0.5], [0.6, 0.58]]))
+    none2 = np.zeros(2, dtype=bool)
+    low = sp.comparison_record("func_path_path", "both", 2, "A4r2", 0, "A4r2", 1, np.array([[0.4, 0.5], [0.6, 0.58]]),
+                               none2, none2)
+    assert (low["n_empty_a"], low["n_empty_b"], low["n_one_empty"], low["n_both_empty"]) == (0, 0, 0, 0)
     assert low["null_q95"] == pytest.approx(0.595) and low["frac_above_null_q95"] == 0.0
     # no null (one head, or neuron matching): undefined, never a number that looks like a result
-    lone = sp.comparison_record("neuron_match", "q", None, "A1", 0, "A1", 1, np.array([[0.25, nan], [nan, 0.75]]))
+    lone = sp.comparison_record("neuron_match", "q", None, "A1", 0, "A1", 1, np.array([[0.25, nan], [nan, 0.75]]),
+                                none2, none2)
     assert lone["n_null"] == 0 and lone["matched_median"] == 0.5
     assert all(np.isnan(lone[k]) for k in ("null_mean", "null_q95", "frac_above_null_q95"))
     with pytest.raises(ValueError):
-        sp.comparison_record("x", "q", 1, "a", 0, "b", 0, np.zeros((2, 3)))
+        sp.comparison_record("x", "q", 1, "a", 0, "b", 0, np.zeros((2, 3)), none2, none2)
+    with pytest.raises(ValueError):
+        sp.comparison_record("x", "q", 1, "a", 0, "b", 0, sim, none2, none3)
+    with pytest.raises(ValueError):
+        sp.comparison_record("x", "q", 1, "a", 0, "b", 0, sim, none3.astype(int), none3)
 
 
 # --------------------------------------------------------------------------- the stage
@@ -482,9 +567,10 @@ def test_run_comparison_equals_independent_recomputation(base_runs, tmp_path, ar
     # ---- documented structure
     for key in ("experiment", "config_sha256", "provenance", "seeds", "primary_tau", "ridge_rel", "match_corr",
                 "arms", "function_pass", "inputs", "xstats_sha256", "missing", "no_common_rank", "entities",
-                "records", "summary", "n_records", "caveats", "timing_s"):
+                "records", "summary", "n_records", "caveats", "compare_npz_sha256", "timing_s"):
         assert key in rec, key
     assert rec["config_sha256"] == sess.sha and rec["n_records"] == FULL_COUNTS and rec["no_common_rank"] == []
+    assert rec["compare_npz_sha256"] == sha256_file(sess.paths.compare_npz)
     # every file that was read is recorded with its content hash
     files = {(seed, arm, "weights"): sess.paths.weights(seed, arm) for seed in (0, 1) for arm in ARMS}
     files.update({(seed, arm, "decompose_npz"): sess.paths.decompose_npz(seed, arm)
@@ -500,9 +586,12 @@ def test_run_comparison_equals_independent_recomputation(base_runs, tmp_path, ar
     n_rec = sum(FULL_COUNTS.values())
     assert len(rec["records"]) == n_rec and npz["sim"].shape == (n_rec, g.n_q_heads, g.n_q_heads)
     assert npz["sim"].dtype == np.float32
+    assert npz["record_empty_a"].shape == npz["record_empty_b"].shape == (n_rec, g.n_q_heads)
+    assert npz["record_empty_a"].dtype == npz["record_empty_b"].dtype == np.bool_
     for i, r in enumerate(rec["records"]):
         for key in ("kind", "side", "rank", "arm_a", "seed_a", "arm_b", "seed_b", "matched", "null_mean", "null_q95",
-                    "n_null", "matched_median", "frac_above_null_q95"):
+                    "n_null", "matched_median", "frac_above_null_q95", "n_empty_a", "n_empty_b", "n_one_empty",
+                    "n_both_empty"):
             assert key in r, key
         H = g.n_k_heads if r["side"] == "k" else g.n_q_heads
         assert int(npz["record_n_heads"][i]) == H == len(r["matched"])
@@ -512,12 +601,20 @@ def test_run_comparison_equals_independent_recomputation(base_runs, tmp_path, ar
         assert int(npz["record_rank"][i]) == (-1 if r["rank"] is None else r["rank"])
         sim = npz["sim"][i]
         assert np.isnan(sim[H:]).all() and np.isnan(sim[:, H:]).all()  # padding of key-side records
+        empty_a, empty_b = npz["record_empty_a"][i], npz["record_empty_b"][i]
+        assert not empty_a[H:].any() and not empty_b[H:].any()
         again = sp.comparison_record(r["kind"], r["side"], r["rank"], r["arm_a"], r["seed_a"], r["arm_b"],
-                                     r["seed_b"], sim[:H, :H])
+                                     r["seed_b"], sim[:H, :H], empty_a[:H], empty_b[:H])
         assert np.allclose(floats(r["matched"]), again["matched"], atol=1e-6, equal_nan=True)
         for key in ("null_mean", "null_q95", "matched_median", "frac_above_null_q95"):
             assert np.isclose(as_float(r[key]), again[key], atol=1e-6, equal_nan=True), key
-        assert r["n_null"] == again["n_null"] and r["n_matched"] == again["n_matched"]
+        for key in ("n_null", "n_matched", "n_empty_a", "n_empty_b", "n_one_empty", "n_both_empty"):
+            assert r[key] == again[key], key
+        # the only empty head of this run: query and key head 0 of the block of A2 in seed 1
+        for name, (arm, seed) in (("a", (r["arm_a"], r["seed_a"])), ("b", (r["arm_b"], r["seed_b"]))):
+            only_head0 = (arm, seed) == ("A2", 1) and r["kind"] != "neuron_match"
+            assert r[f"n_empty_{name}"] == int(only_head0), (r["kind"], name)
+        assert r["n_both_empty"] == 0
 
     def sim_of(*key) -> np.ndarray:
         i = index[key]
@@ -552,25 +649,28 @@ def test_run_comparison_equals_independent_recomputation(base_runs, tmp_path, ar
             want = reference_sim(blocks[arm, seed][f"rrr_V_{side}_r2"].transpose(0, 2, 1),
                                  dp_B[seed].transpose(0, 2, 1), np.eye(g.d_head))
             assert np.allclose(got, want, atol=1e-4, equal_nan=True)
-        # the block of A2 in seed 1 reads nothing in head 0: undefined there, defined elsewhere
+        # the block of A2 in seed 1 reads nothing in head 0: 0 there (and in the null), positive elsewhere
         empty = sim_of("read_block_path", side, 2, "A2", 1, "A4r2", 1)
-        assert np.isnan(empty[0]).all() and np.isfinite(empty[1:]).all()
+        assert (empty[0] == 0).all() and (empty[1:] > 0).all()
         empty = sim_of("read_block_block", side, 4, "A2", 0, "A2", 1)
-        assert np.isnan(empty[:, 0]).all() and np.isfinite(empty[:, 1:]).all()
-        assert rec["records"][index["read_block_block", side, 4, "A2", 0, "A2", 1]]["n_null"] == (H - 1) ** 2
+        assert (empty[:, 0] == 0).all() and (empty[:, 1:] > 0).all()
+        stored = rec["records"][index["read_block_block", side, 4, "A2", 0, "A2", 1]]
+        assert stored["n_null"] == H * (H - 1) and stored["n_matched"] == H and stored["matched"][0] == 0.0
+        assert (stored["n_empty_a"], stored["n_empty_b"], stored["n_one_empty"]) == (0, 1, 1)
 
     # ---- (2) function comparison against the explicit bilinear split in float64
     tau = cfg.eval.dense_thresholds.index(cfg.eval.dense_primary)
     ids = sess.pool.eval_windows(0, n_docs=cfg.eval.block_docs)
     x = ad.capture_x(sess.model, ids)
     mq = cfg.eval.link_min_query_pos
+    lib = LibraryPost(sess.model, g.layer)
     centred = {}
     for seed in (0, 1):
         for arm in ("A2", "A2dense"):
             masks = [torch.from_numpy(blocks[arm, seed][f"dense_mask_{s}"][tau]) for s in "qk"]
-            centred["block", arm, seed] = reference_parts(ad, weights[arm, seed], x, *masks)
-        centred["path", "A4r2", seed] = reference_parts(ad, weights["A4r2", seed], x)
-        centred["bias", "A3", seed] = reference_parts(ad, weights["A3", seed], x)
+            centred["block", arm, seed] = reference_parts(lib, weights[arm, seed], x, *masks)
+        centred["path", "A4r2", seed] = reference_parts(lib, weights["A4r2", seed], x)
+        centred["bias", "A3", seed] = reference_parts(lib, weights["A3", seed], x)
     mask = None
     for key, (full, part) in centred.items():
         (c_full, mask), c_part = centre_by_hand(full, mq), centre_by_hand(part, mq)[0]
@@ -600,9 +700,7 @@ def test_run_comparison_equals_independent_recomputation(base_runs, tmp_path, ar
             assert ent["n_dense_k"] == file["dense_mask_k"][tau].sum(1).tolist()
 
     def cosine(a, b) -> np.ndarray:
-        ca, cb = centred[a][1], centred[b][1]
-        gram = torch.einsum("nhts,ngts->hg", ca, cb)
-        return (gram / (ca.square().sum((0, 2, 3))[:, None] * cb.square().sum((0, 2, 3))[None, :]).sqrt()).numpy()
+        return cosine_reference(centred[a][1], centred[b][1])
 
     n_func = 0
     for seed in (0, 1):
@@ -615,9 +713,11 @@ def test_run_comparison_equals_independent_recomputation(base_runs, tmp_path, ar
     for kind, arm, rank in (("block", "A2", None), ("block", "A2dense", None), ("path", "A4r2", 2), ("bias", "A3", 0)):
         got = sim_of(f"func_{kind}_{kind}", "both", rank, arm, 0, arm, 1)
         want = cosine((kind, arm, 0), (kind, arm, 1))
-        assert np.allclose(got, want, atol=5e-5, equal_nan=True)
-        assert np.isnan(got[:, 0]).all() == ((kind, arm) == ("block", "A2")) and np.isfinite(got[:, 1:]).all()
+        assert np.allclose(got, want, atol=5e-5, equal_nan=True) and np.isfinite(got).all()
+        # a dense part against none: 0 (head 0 of the block of A2 in seed 1)
+        assert (got[:, 0] == 0).all() == ((kind, arm) == ("block", "A2"))
         n_func += 1
+    assert (sim_of("func_block_path", "both", 2, "A2", 1, "A4r2", 1)[0] == 0).all()
     assert n_func == sum(v for k, v in FULL_COUNTS.items() if k.startswith("func_"))
 
     # ---- (3) neuron matching against np.corrcoef and explicit loops
@@ -639,10 +739,17 @@ def test_run_comparison_equals_independent_recomputation(base_runs, tmp_path, ar
             else:
                 assert r["dense"] == {"skipped": "not a budget arm"}
 
-    # ---- summary per comparison type: matched values against the pooled null
+    # ---- summary per comparison type and pair of arms: matched values against the pooled null
+    def group(key: tuple) -> tuple:
+        return key[0], key[1], key[2], key[3], key[5]  # kind, side, rank, arm_a, arm_b
+
     for row in rec["summary"]:
-        mats = [sim_of(*key) for key in index if key[:3] == (row["kind"], row["side"], row["rank"])]
+        keys = [key for key in index if group(key) == (row["kind"], row["side"], row["rank"], row["arm_a"],
+                                                       row["arm_b"])]
+        mats = [sim_of(*key) for key in keys]
         assert row["n_records"] == len(mats) > 0
+        for name in ("n_one_empty", "n_both_empty"):
+            assert row[name] == sum(rec["records"][index[key]][name] for key in keys), name
         matched = np.concatenate([np.diag(m) for m in mats])
         null = np.concatenate([m[~np.eye(len(m), dtype=bool)] for m in mats])
         matched, null = matched[np.isfinite(matched)], null[np.isfinite(null)]
@@ -652,7 +759,10 @@ def test_run_comparison_equals_independent_recomputation(base_runs, tmp_path, ar
             q95 = np.quantile(null, 0.95)
             assert as_float(row["null_q95"]) == pytest.approx(q95, abs=1e-6)
             assert as_float(row["frac_above_null_q95"]) == pytest.approx((matched > q95).mean(), abs=1e-12)
-    assert len(rec["summary"]) == len({key[:3] for key in index})
+    assert len(rec["summary"]) == len({group(key) for key in index})
+    assert {(row["kind"], row["arm_a"], row["arm_b"]) for row in rec["summary"] if row["side"] == "q"} >= {
+        ("read_block_block", "A2", "A2"), ("read_block_block", "A2dense", "A2dense"),
+        ("neuron_match", "A1", "A1"), ("neuron_match", "A2", "A2")}
 
     # ---- idempotent
     stamp = (sess.paths.compare_json.stat().st_mtime_ns, sess.paths.compare_npz.stat().st_mtime_ns)
@@ -955,3 +1065,125 @@ def test_stored_comparison_stands_only_for_the_inputs_that_are_there(base_runs, 
     again = sp.run_comparison(sess)
     assert again["skipped"] is True and again["n_records"] == FULL_COUNTS and again["missing"] == []
     assert paths.compare_json.stat().st_mtime_ns == mtime and read_json(paths.compare_json) == done
+
+
+def test_a_seed_without_dense_neurons_counts_as_dissimilar(tmp_path):
+    """Three seeds; the block of A2 has no dense neuron at all in seed 2 and none in head 0 in
+    seed 1.  Every pair of seeds is compared; a head with a dense block in one seed and none in
+    the other scores 0 (it is the clearest sign of instability and must not drop out of the
+    summary), two empty heads read 0 (the specification) or, for the function, are undefined
+    and counted; the summaries never pool two arms."""
+    cfg = tiny_cfg(seeds=(0, 1, 2), arms=[a for a in tiny_arms() if a.name in ("A1", "A4r2", "A2", "A2dense")])
+    sess = build_run(tmp_path, "neox", cfg=cfg, empty={("A2", 1): 1, ("A2", 2): 4})
+    g = sess.adapter.geometry
+    H = g.n_q_heads
+    out = sp.run_comparison(sess)
+    rec, npz, index = load_outputs(sess)
+    pairs = [(0, 1), (0, 2), (1, 2)]
+    assert out["seeds"] == [0, 1, 2] and out["n_records"] == {
+        "read_block_path": 12, "read_block_path_euclid": 12, "read_block_block": 48, "read_block_block_euclid": 48,
+        "read_path_path": 6, "read_path_path_euclid": 6, "write_block_path": 12, "func_block_path": 6,
+        "func_block_block": 6, "func_path_path": 3, "neuron_match": 12}
+    for kind, arm, rank in (("read_block_block", "A2", 4), ("func_block_block", "A2", None),
+                            ("read_path_path", "A4r2", 2), ("neuron_match", "A1", None)):
+        side = "both" if kind.startswith("func") else "q"
+        assert [key[4::2] for key in index if key[:4] == (kind, side, rank, arm)] == pairs, kind
+
+    def record(*key) -> dict:
+        return rec["records"][index[key]]
+
+    for kind, side, rank in (("read_block_block", "q", 4), ("read_block_block_euclid", "k", 2),
+                             ("func_block_block", "both", None)):
+        r01, r02, r12 = (record(kind, side, rank, "A2", s1, "A2", s2) for s1, s2 in pairs)
+        assert floats(r02["matched"]).tolist() == [0.0] * H  # a block against none
+        assert (r02["n_empty_a"], r02["n_empty_b"], r02["n_one_empty"], r02["n_both_empty"]) == (0, H, H, 0)
+        assert (r12["n_empty_a"], r12["n_empty_b"], r12["n_one_empty"], r12["n_both_empty"]) == (1, H, H - 1, 1)
+        assert floats(r12["matched"])[1:].tolist() == [0.0] * (H - 1) and r02["n_matched"] == H
+        both_empty = floats(r12["matched"])[0]
+        assert (np.isnan(both_empty) and r12["n_matched"] == H - 1) if kind.startswith("func") else (
+            both_empty == 0.0 and r12["n_matched"] == H)
+        assert floats(r01["matched"])[0] == 0.0 and (floats(r01["matched"])[1:] != 0).all()
+        # the summary of A2 contains the zeros of every pair; A2dense has its own row
+        row = next(row for row in rec["summary"] if (row["kind"], row["side"], row["rank"], row["arm_a"],
+                                                     row["arm_b"]) == (kind, side, rank, "A2", "A2"))
+        matched = np.concatenate([floats(r["matched"]) for r in (r01, r02, r12)])
+        matched = matched[np.isfinite(matched)]
+        assert row["n_records"] == 3 and row["n_matched"] == matched.size
+        assert as_float(row["matched_median"]) == pytest.approx(np.median(matched), abs=1e-6)
+        assert row["n_one_empty"] == 1 + H + (H - 1) and row["n_both_empty"] == 1
+        other = next(row for row in rec["summary"] if (row["kind"], row["side"], row["rank"], row["arm_a"],
+                                                       row["arm_b"]) == (kind, side, rank, "A2dense", "A2dense"))
+        assert other["n_records"] == 3 and other["n_one_empty"] == other["n_both_empty"] == 0
+    # within a seed: the empty block against the path reads 0, its function is 0 against the path's
+    assert floats(record("read_block_path", "q", 2, "A2", 2, "A4r2", 2)["matched"]).tolist() == [0.0] * H
+    assert floats(record("func_block_path", "both", 2, "A2", 2, "A4r2", 2)["matched"]).tolist() == [0.0] * H
+    # every summary row belongs to one pair of arms
+    for row in rec["summary"]:
+        arms = {(r["arm_a"], r["arm_b"]) for r in rec["records"]
+                if (r["kind"], r["side"], r["rank"], r["arm_a"], r["arm_b"]) == (
+                    row["kind"], row["side"], row["rank"], row["arm_a"], row["arm_b"])}
+        assert arms == {(row["arm_a"], row["arm_b"])}
+    # the entity without dense part records that fact (n_dense 0, NaN share), not a share of 0
+    ent = next(e for e in rec["entities"] if (e["kind"], e["arm"], e["seed"]) == ("block", "A2", 2))
+    assert ent["n_dense_q"] == [0] * H and np.isnan(floats(ent["cov_share"])).all()
+
+
+def test_planted_opposite_function_has_cosine_minus_one(base_runs, tmp_path):
+    """Known answer (GPT-NeoX, no query/key norm): the scores are bilinear, so an arm whose
+    dense part is a static key bias only has the dense part ``S(q, b_k)``; negating ``b_k`` in
+    the other seed negates the map exactly, and the cosine is -1 in every head."""
+    sess = clone(base_runs["neox"], tmp_path)
+    folded = load_folded(str(sess.paths.weights(0, "A3")))[0]
+    folded.q.dp_bias.zero_()
+    save_folded(str(sess.paths.weights(0, "A3")), folded, {"arm": "A3", "seed": "0"})
+    folded.k.dp_bias.neg_()
+    save_folded(str(sess.paths.weights(1, "A3")), folded, {"arm": "A3", "seed": "1"})
+    sp.run_comparison(sess)
+    rec, _, index = load_outputs(sess)
+    matched = floats(rec["records"][index["func_bias_bias", "both", 0, "A3", 0, "A3", 1]]["matched"])
+    assert np.allclose(matched, -1.0, atol=1e-5)
+    within = [floats(rec["records"][index["func_block_bias", "both", 0, "A2dense", s, "A3", s]]["matched"])
+              for s in (0, 1)]
+    assert np.abs(within[0]).max() > 0.05 and not np.allclose(within[0], -within[1], atol=1e-3)
+
+
+def test_interrupted_rerun_and_foreign_npz_are_not_taken_for_a_result(base_runs, tmp_path, monkeypatch):
+    sess = clone(base_runs["neox"], tmp_path)
+    paths = sess.paths
+    sp.run_comparison(sess)
+    stored = read_json(paths.compare_json)
+
+    def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sp, "write_json", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        sp.run_comparison(sess, force=True)
+    monkeypatch.undo()
+    assert not paths.compare_json.exists() and paths.compare_npz.exists()
+    again = sp.run_comparison(sess)
+    assert again["skipped"] is False and read_json(paths.compare_json)["records"] == stored["records"]
+    # an NPZ that is not the one the JSON was written with
+    with np.load(paths.compare_npz) as f:
+        arrays = {key: f[key] for key in f.files}
+    atomic_save_npz(paths.compare_npz, **{**arrays, "sim": arrays["sim"] * 0.5})
+    with pytest.raises(RuntimeError, match="subspace.npz is not the file subspace.json was written with.*force=True"):
+        sp.run_comparison(sess)
+    assert sp.run_comparison(sess, force=True)["skipped"] is False
+
+
+def test_the_number_of_function_documents_is_enforced(base_runs, tmp_path):
+    base = base_runs["neox"]
+    cfg = dataclasses.replace(base.cfg, eval=dataclasses.replace(base.cfg.eval,
+                                                                  block_docs=base.cfg.data.eval_docs + 1))
+    sess = dataclasses.replace(clone(base, tmp_path), cfg=cfg)
+    with pytest.raises(ValueError, match=f"{base.cfg.data.eval_docs} evaluation windows.*block_docs"):
+        sp.run_comparison(sess)
+    assert not sess.paths.compare_json.exists()
+    # a stored comparison on another number of documents does not stand either
+    sess = clone(base, tmp_path / "stored")
+    sp.run_comparison(sess)
+    stored = read_json(sess.paths.compare_json)
+    write_json(sess.paths.compare_json, {**stored, "function_pass": {**stored["function_pass"], "n_docs": 3}})
+    with pytest.raises(RuntimeError, match="function pass on 3 documents instead of block_docs 4.*force=True"):
+        sp.run_comparison(sess)

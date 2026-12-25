@@ -235,19 +235,21 @@ def test_heldout_numbers_match_brute_force(full_run):
             assert meta["dense_threshold"] == cfg.eval.dense_primary and meta["cap_tolerance"] == 1.15
             rates = _rates(folded, x)
             constraint = meta["constraint"]
-            assert constraint["tolerance"] == 1.15
             if spec.activation != "relu":
                 assert constraint["kind"] == "none" and constraint["met"] is None
-                assert all(math.isnan(as_float(v)) for v in constraint["max_ratio"].values())
-            else:  # the worst neuron against its cap, or the worst head against its budget target
+                assert all(math.isnan(as_float(v)) for v in [constraint["tolerance"],
+                                                             *constraint["max_ratio"].values()])
+            else:  # the worst neuron against 1.15 x its cap, or the worst head against 1.10 x its budget
                 if spec.rate_cap is not None:
-                    ratio = {side: float(rates[side].max()) / spec.rate_cap for side in SIDES}
+                    ratio, tolerance = {side: float(rates[side].max()) / spec.rate_cap for side in SIDES}, 1.15
                 else:
                     ratio = {side: float((rates[side].mean(dim=1)
                                           / torch.tensor(meta["budget"][side]["target"], dtype=torch.float64)).max())
                              for side in SIDES}
+                    tolerance = 1.10
                 assert constraint["max_ratio"] == pytest.approx(ratio, rel=1e-12)
-                assert constraint["met"] == (max(ratio.values()) <= 1.15)
+                assert constraint["tolerance"] == tolerance
+                assert constraint["met"] == (max(ratio.values()) <= tolerance)
             for side in SIDES:
                 got, r = meta["heldout_rates"][side], rates[side]
                 assert got["n_neurons"] == r.numel()
@@ -323,8 +325,8 @@ MATRICES = ("enc_w", "dec", "dp_A", "dp_B")  # parameter group of the work-packa
 
 def _fold_by_hand(student):
     """Inference weights written out: a pinned side has ``W = enc_w / sqrt(pin_var + eps)`` and
-    ``b = enc_b - pin_mean / sqrt(pin_var + eps)`` (EMA statistics), every side
-    ``dec = dec * gain``; the dense path is copied."""
+    ``b = enc_b - pin_mean / sqrt(pin_var + eps)`` (EMA statistics, ``eps = neurons.PIN_EPS``),
+    every side ``dec = dec * gain``; the dense path is copied."""
     sides = {}
     for name in SIDES:
         sd = student.side(name)
@@ -671,6 +673,12 @@ def test_the_cap_acts(behaviour_run):
     assert sum(over["capped"].values()) < 0.5 * sum(over["free"].values())
     if arch == "qwen":  # the tiny NeoX query side follows slowly (its encoder can offset the thresholds)
         assert over["free"]["q"] > 0.9 and over["capped"]["q"] < 0.1
+    # the constraint record of a cap arm: kept exactly when no neuron is above 1.15 x cap
+    for name in ("A1", "free", "capped"):
+        meta = read_json(sess.paths.arm_meta(0, name))
+        frac = [meta["heldout_rates"][side]["frac_over_cap"] for side in SIDES]
+        assert meta["constraint"]["kind"] == "cap" and meta["constraint"]["met"] == (max(frac) == 0)
+    assert read_json(sess.paths.arm_meta(0, "free"))["constraint"]["met"] is False
 
 
 def test_budget_arm_approaches_the_budget_per_head_not_per_neuron(behaviour_run):
@@ -689,6 +697,7 @@ def test_budget_arm_approaches_the_budget_per_head_not_per_neuron(behaviour_run)
         # with the hinge every head ends at (or under) its budget, without it the heads stay dense
         assert (head - target <= 0.25 * gap).all(), (side, head, target)
         assert (rates_free[side].mean(dim=1) - target >= 0.6 * gap).all()
+    assert read_json(sess.paths.arm_meta(0, "B0"))["constraint"]["met"] is False  # flagged
     if arch == "neox":
         # ... and "at the budget" is a statement about the head mean only: two-sided within a
         # quarter of the initial gap, while many single neurons fire far above the 0.2 cap of A1
@@ -712,8 +721,9 @@ def test_linear_control_learns(behaviour_run):
 
 
 def test_constraint_check_by_hand():
-    """Known answers of ``_constraint``: the worst neuron against the cap, the worst head
-    against its budget target (x / 0 = inf, 0 / 0 = 0), tolerance 1.15 inclusive."""
+    """Known answers of ``_constraint``: the worst neuron against the cap (tolerance 1.15), the
+    worst head against its budget target (tolerance 1.10; x / 0 = inf, 0 / 0 = 0), both
+    inclusive."""
     cap = ArmSpec(name="C", rate_cap=0.25)
     rates = {"q": {"rate_max": 0.25, "rate_head": [0.1]}, "k": {"rate_max": 0.3125, "rate_head": [0.2]}}
     assert train._constraint(cap, rates, None) == {"kind": "cap", "tolerance": 1.15, "met": False,
@@ -723,19 +733,21 @@ def test_constraint_check_by_hand():
     assert train._constraint(cap, rates, None)["max_ratio"] == {"q": 1.0, "k": 1.125}
     budget = ArmSpec(name="B", rate_cap=None, budget_from="C")
     target = {"q": torch.tensor([0.25, 0.5]), "k": torch.tensor([0.25, 0.5])}
-    rates = {"q": {"rate_max": 0.9, "rate_head": [0.25, 0.5625]}, "k": {"rate_max": 0.9, "rate_head": [0.0, 0.125]}}
-    assert train._constraint(budget, rates, target) == {"kind": "budget", "tolerance": 1.15, "met": True,
-                                                        "max_ratio": {"q": 1.125, "k": 0.25}}
-    rates["q"]["rate_head"] = [0.25, 0.6]
+    rates = {"q": {"rate_max": 0.9, "rate_head": [0.25, 0.546875]},
+             "k": {"rate_max": 0.9, "rate_head": [0.0, 0.125]}}
+    assert train._constraint(budget, rates, target) == {"kind": "budget", "tolerance": 1.10, "met": True,
+                                                        "max_ratio": {"q": 1.09375, "k": 0.25}}
+    rates["q"]["rate_head"] = [0.25, 0.5625]  # 1.125: within the cap tolerance, not within 1.10
     got = train._constraint(budget, rates, target)
-    assert got["met"] is False and got["max_ratio"]["q"] == pytest.approx(1.2, rel=1e-15)
+    assert got["met"] is False and got["max_ratio"]["q"] == 1.125
     zero = {"q": torch.tensor([0.0, 0.5]), "k": torch.tensor([0.0, 0.5])}
     rates = {"q": {"rate_max": 0.5, "rate_head": [0.0, 0.25]}, "k": {"rate_max": 0.5, "rate_head": [0.125, 0.25]}}
     got = train._constraint(budget, rates, zero)
     assert got["max_ratio"] == {"q": 0.5, "k": math.inf} and got["met"] is False
     lin = ArmSpec(name="L", activation="identity", init="random", rate_cap=None)
     got = train._constraint(lin, rates, None)
-    assert (got["kind"], got["met"]) == ("none", None) and all(math.isnan(v) for v in got["max_ratio"].values())
+    assert (got["kind"], got["met"]) == ("none", None)
+    assert all(math.isnan(v) for v in [got["tolerance"], *got["max_ratio"].values()])
     with pytest.raises(ValueError, match="needs rate_cap or a budget"):
         train._constraint(ArmSpec(name="F", rate_cap=None), rates, None)
     with pytest.raises(RuntimeError, match="2 head rates against 3 budget targets"):
@@ -862,6 +874,21 @@ def test_interrupted_run_resumes_to_the_same_result(tmp_path, tiny_neox, uninter
     for p in (1, 2):
         records = train.read_log(paths.train_log(0, p))
         assert len({(r["step"], r["arm"]) for r in records}) == len(records) == 5 * len(sess.cfg.arms_in_phase(p))
+
+
+def test_an_interrupted_qwen_run_resumes_to_the_same_result(tmp_path, tiny_qwen):
+    """Resumption on the Qwen architecture (grouped key heads, per-head norm): both phases
+    interrupted after step 3 (checkpoint after step 2) end exactly where an uninterrupted run
+    ends (weights, checkpoints with optimiser state and pinning buffers, logs, budgets)."""
+    ref = make_session(tmp_path / "ref", arch="qwen", cfg=_resume_cfg(), model=tiny_qwen)
+    train.run_training(ref)
+    sess = make_session(tmp_path / "run", arch="qwen", cfg=_resume_cfg(), model=tiny_qwen)
+    for phase in (1, 2):
+        with pytest.raises(train.TrainingInterrupted):
+            train.run_training(sess, phases=(phase,), _stop_after=3)
+        assert torch_load(sess.paths.train_ckpt(0, phase))["step"] == 2
+        assert train.run_training(sess, phases=(phase,))["trained"] == [f"seed0/phase{phase}"]
+    _assert_same_results(sess, ref)
 
 
 def test_only_a_fitting_checkpoint_is_continued(tmp_path, tiny_neox, uninterrupted):

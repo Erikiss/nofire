@@ -19,9 +19,11 @@ Conventions
   strata of the firing rates, shard clusters, credit and every "dense" set refer to it.
   Arrays indexed by offset have the offsets on axis 0 in config order; document axes follow
   ``pool.eval_docs``.
-* Every model pass is float32 without autocast; TF32 is switched off for the duration of a
-  measurement.  KL divergences come from ``dauerfeuer/measure.py`` (float64 from logits) and
-  are evaluated one document at a time, which bounds the float64 temporaries.
+* Every model pass is float32 without autocast, with IEEE float32 products: for the duration
+  of a measurement the float32 matmul precision is "highest" and TF32 is off, whatever the
+  calling process had set (``_measurement_mode``; under "medium" oneDNN would multiply float32
+  matrices in bfloat16 on CPU).  KL divergences come from ``dauerfeuer/measure.py`` (float64
+  from logits) and are evaluated one document at a time, which bounds the float64 temporaries.
 * The forward passes of one batch of ``cfg.eval.batch_docs`` windows are held at a time, with
   at most two logits tensors (native and modified model; in the noise floor one batch of each
   of the two passes).
@@ -31,7 +33,10 @@ Conventions
   rate, read as float64, is ``>= tau`` -- the comparison ``credit.credit_summary`` makes, so
   that the JSON numbers, the stored arrays and later stages agree on the dense sets.
 * Pair matrices are computed in float64 from the float32 activations, scores and RMSNorm
-  denominators of the replacement's own forward pass.
+  denominators of the replacement's own forward pass.  The result entry
+  ``identity_max_rel_err`` (under ``credit``) compares their sums with the centred float32
+  scores: a float32 rounding diagnostic that grows with the number of links, not a scale-free
+  check of the pair arithmetic (see ``_credit_pass``).
 * Arms with identity activation (the linear control) have no firing: their result files hold
   the fidelity part only, ``rates``, ``credit`` and ``shards`` are recorded as skipped and the
   corresponding arrays are absent from the NPZ file.
@@ -40,6 +45,7 @@ Conventions
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import time
 from typing import Callable, Iterator
@@ -50,7 +56,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
 from . import credit, losses, measure
-from .adapters.base import Geometry
+from .adapters.base import AttentionAdapter, Geometry
 from .config import ArmSpec
 from .init_ica import build_student, fit_basis
 from .neurons import FoldedQK, load_folded
@@ -78,36 +84,91 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def _matmul_precision() -> str | None:
-    """``torch.get_float32_matmul_precision()``, or None where torch cannot report it (newer
-    versions keep it as a view of per-backend settings and refuse while the views disagree)."""
+def _read_switch(getter: Callable[[], object]) -> object:
+    """``getter()``, or None where torch refuses to report the value (versions with per-backend
+    float32 settings derive the legacy switches from them and raise while they disagree)."""
     try:
-        return torch.get_float32_matmul_precision()
+        return getter()
     except RuntimeError:
         return None
 
 
+def _fp32_backend_settings() -> dict[str, object]:
+    """The per-backend float32 precision settings of this torch version, by name: the objects
+    under ``torch.backends`` with an ``fp32_precision`` attribute for matrix products on cuBLAS
+    and on oneDNN (CPU), cuDNN convolutions and cuDNN recurrent layers.  Empty for versions
+    without per-backend settings, where the legacy switches are the only ones."""
+    found = {}
+    for name in ("cuda.matmul", "mkldnn.matmul", "cudnn.conv", "cudnn.rnn"):
+        obj = torch.backends
+        for part in name.split("."):
+            obj = getattr(obj, part, None)
+        if obj is not None and hasattr(obj, "fp32_precision"):
+            found[name] = obj
+    return found
+
+
+def _reduced_precision_left() -> dict[str, object]:
+    """Settings that still allow float32 products in reduced precision (empty when none does):
+    a per-backend matrix-product setting other than "ieee", where torch has per-backend
+    settings, else a float32 matmul precision other than "highest"; and either TF32 switch on."""
+    left: dict[str, object] = {}
+    backends = _fp32_backend_settings()
+    for name, obj in backends.items():
+        if name.endswith(".matmul") and obj.fp32_precision != "ieee":
+            left[name] = obj.fp32_precision
+    if not backends and torch.get_float32_matmul_precision() != "highest":
+        left["float32_matmul_precision"] = torch.get_float32_matmul_precision()
+    for name, getter in (("cuda.matmul.allow_tf32", lambda: torch.backends.cuda.matmul.allow_tf32),
+                         ("cudnn.allow_tf32", lambda: torch.backends.cudnn.allow_tf32)):
+        if _read_switch(getter):
+            left[name] = True
+    return left
+
+
 @contextlib.contextmanager
 def _measurement_mode() -> Iterator[None]:
-    """No gradients and no TF32 for the duration of a measurement.
+    """No gradients and IEEE float32 products for the duration of a measurement.
 
-    Switches ``torch.backends.cuda.matmul.allow_tf32`` and ``torch.backends.cudnn.allow_tf32``
-    off and puts both back afterwards.  The first switch is coupled to the float32 matmul
-    precision: switching it back on gives "high" also where the precision was "medium", so the
-    precision is set back by name whenever the switch alone did not bring it back."""
-    old_matmul = torch.backends.cuda.matmul.allow_tf32
-    old_cudnn = torch.backends.cudnn.allow_tf32
-    old_precision = _matmul_precision()
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    Inside, the float32 matmul precision is "highest", TF32 is off
+    (``torch.backends.cuda.matmul.allow_tf32``, ``torch.backends.cudnn.allow_tf32``) and, where
+    torch keeps per-backend settings, the matrix products of cuBLAS and oneDNN are set to
+    "ieee": no float32 product runs in TF32 on CUDA or in bfloat16 on CPU.  (Under the
+    precision "medium" oneDNN multiplies float32 matrices in bfloat16, and with per-backend
+    settings the two TF32 switches do not reach oneDNN.)  If any setting still allows reduced
+    precision (``_reduced_precision_left``), the measurement does not start (RuntimeError).
+
+    Afterwards everything is put back: the legacy switches first (the precision by name after
+    the cuBLAS switch, which rewrites it), then every per-backend setting that does not read
+    its earlier value yet.  A per-backend setting that inherited its value from a parent
+    setting can come back as that value, set explicitly."""
+    backends = _fp32_backend_settings()
+    saved_backends = {name: obj.fp32_precision for name, obj in backends.items()}
+    saved_matmul = _read_switch(lambda: torch.backends.cuda.matmul.allow_tf32)
+    saved_cudnn = _read_switch(lambda: torch.backends.cudnn.allow_tf32)
+    saved_precision = _read_switch(torch.get_float32_matmul_precision)
     try:
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        for name, obj in backends.items():
+            if name.endswith(".matmul"):
+                obj.fp32_precision = "ieee"
+        left = _reduced_precision_left()
+        if left:
+            raise RuntimeError(f"float32 products could not be set to IEEE precision for the measurement: {left}")
         with torch.no_grad():
             yield
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = old_matmul
-        torch.backends.cudnn.allow_tf32 = old_cudnn
-        if old_precision is not None and _matmul_precision() != old_precision:
-            torch.set_float32_matmul_precision(old_precision)
+        if saved_matmul is not None:
+            torch.backends.cuda.matmul.allow_tf32 = saved_matmul
+        if saved_cudnn is not None:
+            torch.backends.cudnn.allow_tf32 = saved_cudnn
+        if saved_precision is not None:
+            torch.set_float32_matmul_precision(saved_precision)
+        for name, obj in backends.items():
+            if obj.fp32_precision != saved_backends[name]:
+                obj.fp32_precision = saved_backends[name]
 
 
 def _check_session(sess: Session) -> None:
@@ -622,16 +683,40 @@ def _shard_summary(ids: np.ndarray, union_rate: np.ndarray, dense_threshold: flo
 
 
 # ---------------------------------------------------------------------------- credit on strong links
-def _credit_batch(sess: Session, folded: FoldedQK, dq: torch.Tensor, dk: torch.Tensor, agg: dict[str, torch.Tensor],
-                  docs: slice, ids: torch.Tensor) -> dict[str, torch.Tensor] | None:
+def _credit_adapter(ad: AttentionAdapter, T: int) -> AttentionAdapter:
+    """The adapter as the credit kernels see it: a shallow copy (the same weight tensors) whose
+    rotary tables are slices of ONE table of ``T`` positions per dtype, cached by the copy only.
+
+    ``credit.link_pair_matrix`` rotates the query write vectors of a chunk of links at the
+    positions ``t_idx`` and asks the adapter for a table of ``max(t_idx) + 1`` positions; the
+    adapter itself would build and keep one float64 table per distinct length (up to ``T`` of
+    them, about 1 GB for ``T = 1024`` and 128 rotary dims) for the rest of the session.  Row
+    ``p`` of a table does not depend on the table's length, so the slices hold the very same
+    numbers."""
+    view = copy.copy(ad)
+    view._rope_cache = {}
+    full = view.rope_tables  # the adapter's own method, bound to the copy and its cache
+
+    def tables(length: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        _require(length <= T, f"rotary table of {length} positions requested for windows of {T} tokens")
+        cos, sin = full(T, dtype)
+        return cos[:length], sin[:length]
+
+    view.rope_tables = tables
+    return view
+
+
+def _credit_batch(sess: Session, folded: FoldedQK, cad: AttentionAdapter, dq: torch.Tensor, dk: torch.Tensor,
+                  agg: dict[str, torch.Tensor], docs: slice, ids: torch.Tensor) -> dict[str, torch.Tensor] | None:
     """The strong links of one batch of primary windows ``ids`` ``[B, T]``, the documents
     ``docs`` of the document axis.
 
-    ``dq`` ``[Hq, M]`` / ``dk`` ``[Hk, M]`` are the dense sets as float64 0/1 masks.  Adds the
-    links to the aggregates ``agg`` of ``_credit_pass`` in place and returns their per-link
-    records (one tensor ``[L]`` per name of ``LINK_DTYPES``; links ordered by document, head,
-    query position, key position), or ``None`` when the batch has no strong link.  Everything of
-    the forward passes is released on return."""
+    ``cad`` is the adapter for the credit kernels (``_credit_adapter``); the forward passes use
+    the session's adapter.  ``dq`` ``[Hq, M]`` / ``dk`` ``[Hk, M]`` are the dense sets as float64
+    0/1 masks.  Adds the links to the aggregates ``agg`` of ``_credit_pass`` in place and returns
+    their per-link records (one tensor ``[L]`` per name of ``LINK_DTYPES``; links ordered by
+    document, head, query position, key position), or ``None`` when the batch has no strong
+    link.  Everything of the forward passes is released on return."""
     ev, model, ad, dev = sess.cfg.eval, sess.model, sess.adapter, sess.device
     g = ad.geometry
     Hq, Mq, Mk = g.n_q_heads, folded.q.n_neurons, folded.k.n_neurons
@@ -663,12 +748,12 @@ def _credit_batch(sess: Session, folded: FoldedQK, dq: torch.Tensor, dk: torch.T
         k_den = None if att["k_denom"] is None else att["k_denom"][b, :, kh].double()
         if key_owner != (b, kh):  # query heads that read the same key head share its tensors
             kt = kbar = None  # release the previous key head first
-            kt, kbar = credit.key_tensors(ad, folded, kh, zk_d, k_den)
+            kt, kbar = credit.key_tensors(cad, folded, kh, zk_d, k_den)
             key_owner = (b, kh)
         val["dl"][start:start + n] = credit.centred_logit(att["scores"][b, h].double(), tt, ss)
         for c0 in range(0, n, ev.link_chunk):
             c1 = min(c0 + ev.link_chunk, n)
-            C = credit.link_pair_matrix(ad, folded, h, zq_d, zk_d, q_den, k_den, tt[c0:c1], ss[c0:c1],
+            C = credit.link_pair_matrix(cad, folded, h, zq_d, zk_d, q_den, k_den, tt[c0:c1], ss[c0:c1],
                                         kt=kt, kbar=kbar)
             _require(C.shape == (c1 - c0, Mq, Mk), f"unexpected pair-matrix shape {tuple(C.shape)}")
             m = credit.link_metrics(C)
@@ -722,7 +807,20 @@ def _credit_pass(sess: Session, folded: FoldedQK, dense_q: torch.Tensor, dense_k
     forward pass, ``total`` / ``abs`` / ``pos`` / ``n80`` / ``nsuff`` from ``credit.link_metrics``
     and the block sums ``dd`` (dense query x dense key neurons), ``ds`` (dense x sparse),
     ``sd`` (sparse x dense) of the pair matrix (NaN when neither side has a dense neuron).
-    One batch of ``eval.batch_docs`` documents is held at a time."""
+
+    ``max_rel_err`` measures float32 rounding, not the pair arithmetic: ``dl`` comes from the
+    float32 scores of the forward pass, ``total`` from float64 pair matrices of the same float32
+    activations, so without a dense path ``|total - dl|`` is the rounding of the scores (about
+    1e-7 of their magnitude).  Divided by ``|dl|`` and maximised over links it grows with the
+    number of links wherever a link's ``|dl|`` is small, which a perturbed or trained arm can
+    have at a native strong link (tiny Qwen3, perturbed arm, 40 documents of 128 tokens,
+    14941 links: 1.7e-3 from one link with ``|dl|`` = 1e-4).  It is held against a fixed bound
+    only for the exact-identity known answer, where the scores are the native ones and every
+    strong link has ``dl >= log((t + 1) * w)`` (Jensen; ``w`` its native weight), i.e. at least
+    ``log((link_min_query_pos + 1) * link_min_weight)``.
+
+    One batch of ``eval.batch_docs`` documents is held at a time; the credit kernels hold one
+    float64 rotary table of ``seq_len`` positions (``_credit_adapter``)."""
     ev, pool, dev = sess.cfg.eval, sess.pool, sess.device
     g = sess.adapter.geometry
     Hq, Hk, Mq, Mk = g.n_q_heads, g.n_k_heads, folded.q.n_neurons, folded.k.n_neurons
@@ -730,6 +828,7 @@ def _credit_pass(sess: Session, folded: FoldedQK, dense_q: torch.Tensor, dense_k
     _require(Hq <= np.iinfo(LINK_DTYPES["link_head"]).max and T <= np.iinfo(LINK_DTYPES["link_t"]).max,
              f"{Hq} heads / {T} positions do not fit the dtypes of the per-link records")
     _require(dense_q.shape == (Hq, Mq) and dense_k.shape == (Hk, Mk), "dense sets do not match the arm")
+    cad = _credit_adapter(sess.adapter, T)
     f64 = {"dtype": torch.float64, "device": dev}
     agg = {
         "credit_q": torch.zeros(n_docs, Hq, Mq, **f64),
@@ -742,7 +841,7 @@ def _credit_pass(sess: Session, folded: FoldedQK, dense_q: torch.Tensor, dense_k
     dq, dk = dense_q.double(), dense_k.double()
     records: list[dict[str, np.ndarray]] = []
     for sl, ids in measure.batches(pool.eval_windows(0), ev.batch_docs, dev):
-        rec = _credit_batch(sess, folded, dq, dk, agg, sl, ids)
+        rec = _credit_batch(sess, folded, cad, dq, dk, agg, sl, ids)
         if rec is not None:
             records.append({k: rec[k].cpu().numpy().astype(dt) for k, dt in LINK_DTYPES.items()})
 
@@ -779,7 +878,9 @@ def _credit_summary(agg: dict[str, np.ndarray], per_link: dict[str, np.ndarray],
     Sums, counts, credit and the identity error use ALL links.  Medians over links use the
     per-link records; when more than ``cap`` links occurred, a uniformly random subset of
     ``cap`` records (generator seeded with the seed) is stored and the medians are taken over
-    that subset (``links_subsampled``, ``medians_over``)."""
+    that subset (``links_subsampled``, ``medians_over``).  ``identity_max_rel_err`` is the
+    rounding diagnostic ``max_rel_err`` of ``_credit_pass`` (None for arms with a dense path,
+    whose pairs do not carry the whole score)."""
     n_links_head = agg["n_links"].sum(0)
     n_links = int(n_links_head.sum())
     Hq = n_links_head.shape[0]

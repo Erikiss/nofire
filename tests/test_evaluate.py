@@ -87,9 +87,19 @@ def _precision_view():
 
 
 def _backend_precision():
-    """Per-backend matmul precision (cuBLAS, CPU) of torch versions that have such settings."""
-    cpu = getattr(torch.backends.mkldnn, "matmul", None)
-    return getattr(torch.backends.cuda.matmul, "fp32_precision", None), getattr(cpu, "fp32_precision", None)
+    """Per-backend float32 precision (cuBLAS and oneDNN matrix products, cuDNN convolutions and
+    recurrent layers) of torch versions that have such settings; None where a setting is absent."""
+    settings = (torch.backends.cuda.matmul, getattr(torch.backends.mkldnn, "matmul", None),
+                getattr(torch.backends.cudnn, "conv", None), getattr(torch.backends.cudnn, "rnn", None))
+    return tuple(getattr(s, "fp32_precision", None) for s in settings)
+
+
+def _cpu_matmul_error():
+    """Largest deviation of a float32 CPU matrix product from the float64 product: about 4e-5
+    in IEEE float32 arithmetic, about 0.2 when oneDNN multiplies in bfloat16."""
+    gen = torch.Generator().manual_seed(0)
+    a, b = torch.randn(256, 256, generator=gen), torch.randn(256, 256, generator=gen)
+    return float((a @ b - (a.double() @ b.double()).float()).abs().max())
 
 
 @pytest.fixture()
@@ -127,38 +137,70 @@ def run(request, tmp_path_factory, tiny_neox, tiny_qwen):
     return types.SimpleNamespace(arch=arch, sess=sess, summary=summary, cache={})
 
 
-def _direct_links(run, arm):
-    """Every strong link of the primary windows, one at a time: all documents in ONE batch,
-    one call of the credit kernel per link (no grouping, no chunking, no caching)."""
-    if arm in run.cache:
-        return run.cache[arm]
-    sess = run.sess
+def _strong_links_by_definition(weight, ev):
+    """Mask ``[docs, heads, T, T]`` of the strong links (SPEC section 3) from the native
+    attention weights ``weight`` (float64): weight >= link_min_weight at a query position
+    >= link_min_query_pos onto a key position > 0 (with link_exclude_key0)."""
+    pos = torch.arange(weight.shape[-1])
+    admissible = (pos[:, None] >= ev.link_min_query_pos) & (pos[None, :] >= (1 if ev.link_exclude_key0 else 0))
+    # no weight so close to the threshold that the float32 rounding of the pattern could decide
+    assert not (admissible & ((weight - ev.link_min_weight).abs() < 1e-6)).any()
+    return admissible & (weight >= ev.link_min_weight)
+
+
+def _links_by_definition(sess, folded):
+    """Every strong link of the primary windows from the definitions alone, one at a time: all
+    documents in ONE batch, no credit kernel.  The pair matrix of a link is
+    ``C[a, b] = scaling * <q_a(t), k_b(s) - mean_{p<=t} k_b(p)>`` with the per-neuron write
+    vectors ``q_a(t)`` / ``k_b(p)`` (activation times decoder row, through the adapter's
+    post-operations with the forward pass's denominators held fixed); ``dl`` is the centred
+    score of the replacement's forward pass, ``max_score`` the largest |score| of the query row
+    up to t; the per-link counts and credit shares follow SPEC section 3."""
     ad, ev, g = sess.adapter, sess.cfg.eval, sess.adapter.geometry
-    folded = _folded(sess, arm)
-    nat = measure.native_pass(sess.model, ad, sess.pool.eval_windows(0))
+    ids = sess.pool.eval_windows(0)
+    T = ids.shape[1]
+    pos = torch.arange(T)
     with torch.no_grad():
-        att = folded.attend(ad, nat["x"])
-        zq = folded.q.forward_parts(nat["x"])[0].double()
-        zk = folded.k.forward_parts(nat["x"])[0].double()
-    links = measure.strong_links(nat["logp"], ev.link_min_weight, ev.link_min_query_pos, ev.link_exclude_key0)
-    out = []
-    for b, h, t, s in links.tolist():
+        x = ad.capture_x(sess.model, ids)
+        weight = ad.attend_native(x)["logp"].double().exp()
+        att = folded.attend(ad, x)
+        z = {"q": folded.q.acts(x).double(), "k": folded.k.acts(x).double()}  # [docs, T, heads, M]
+
+    def write_vectors(side, b, head):  # [T, M, d]
+        den = att[f"{side}_denom"]
+        raw = z[side][b, :, head, :, None] * folded.side(side).dec[head].double()
+        return ad.post(side, raw, denom=None if den is None else den[b, :, head].double()[:, None, :],
+                       pos=pos[:, None].expand(raw.shape[:2]))[0]
+
+    out, vectors = [], {}
+    for b, h, t, s in _strong_links_by_definition(weight, ev).nonzero().tolist():
         kh = g.q_to_k[h]
-        qd = None if att["q_denom"] is None else att["q_denom"][b, :, h].double()
-        kd = None if att["k_denom"] is None else att["k_denom"][b, :, kh].double()
-        tt, ss = torch.tensor([t]), torch.tensor([s])
-        C = credit.link_pair_matrix(ad, folded, h, zq[b, :, h], zk[b, :, kh], qd, kd, tt, ss)[0]
+        for key in (("q", b, h), ("k", b, kh)):
+            if key not in vectors:
+                vectors[key] = write_vectors(*key)
+        q, k = vectors["q", b, h], vectors["k", b, kh]
+        C = g.scaling * q[t] @ (k[s] - k[: t + 1].mean(0)).T  # [Mq, Mk]
+        ranked = np.sort(C.numpy().ravel())[::-1]  # pairs, largest first
+        reached = np.cumsum(ranked)
+        total, positive = float(C.sum()), float(C.clamp_min(0).sum())
         row, col = C.sum(1).clamp_min(0), C.sum(0).clamp_min(0)
-        m = credit.link_metrics(C[None])
+        scores = att["scores"][b, h, t, : t + 1].double()
         out.append(types.SimpleNamespace(
-            doc=b, head=h, key_head=kh, t=t, s=s, C=C, weight=float(nat["logp"][b, h, t, s].exp()),
-            dl=float(credit.centred_logit(att["scores"][b, h].double(), tt, ss)),
-            total=float(C.sum()), abs=float(C.abs().sum()), pos=float(C.clamp_min(0).sum()),
-            n80=int(m["n80_pos"]), nsuff=int(m["n_suff_net"]),
+            doc=b, head=h, key_head=kh, t=t, s=s, C=C, weight=float(weight[b, h, t, s]),
+            dl=float(scores[s] - scores.mean()), max_score=float(scores.abs().max()),
+            total=total, abs=float(C.abs().sum()), pos=positive,
+            n80=int(np.argmax(reached >= 0.8 * positive)) + 1 if positive > 0 else 0,
+            nsuff=int(np.argmax(reached >= 0.8 * total)) + 1 if total > 0 else -1,
             cq=(row / row.sum() if row.sum() > 0 else row).numpy(),
             ck=(col / col.sum() if col.sum() > 0 else col).numpy()))
-    run.cache[arm] = out
     return out
+
+
+def _direct_links(run, arm):
+    """``_links_by_definition`` of an arm of the module run (cached)."""
+    if arm not in run.cache:
+        run.cache[arm] = _links_by_definition(run.sess, _folded(run.sess, arm))
+    return run.cache[arm]
 
 
 # ---------------------------------------------------------------------------- the stage as a whole
@@ -222,6 +264,10 @@ def test_identity_arm_is_the_known_answer(run):
     assert np.abs(arr["kl_next_tok"]).max() < 1e-8 and np.abs(arr["kl_attn_tok"]).max() < 1e-8
     c = res["credit"]
     assert c["n_links"] > 100 and c["identity_max_rel_err"] < 1e-3
+    # why the fixed bound is safe for this arm at any number of links: its scores are the native
+    # ones, so every strong link has dl >= log((t + 1) w) >= log(9 * 0.3) (Jensen), far from 0
+    jensen = np.log((arr["link_t"].astype(np.float64) + 1.0) * arr["link_weight"].astype(np.float64))
+    assert (arr["link_dl"] >= jensen - 1e-5).all() and jensen.min() >= math.log(9 * 0.3) - 1e-6
     assert c["pair_share_ratio"] == pytest.approx(1.0, abs=1e-6)
     assert c["pair_share_median"] == pytest.approx(1.0, abs=1e-5)
     # half of the +/- neurons fire on any token: credit is defined on every link and sums to 1
@@ -264,23 +310,25 @@ def test_fidelity_matches_direct_recomputation(run, arm):
 
         fid = res["fidelity"][str(off)]
         assert fid["kl_next"] > 1e-5 and fid["kl_attn"] > 1e-2 and fid["out_nmse"] > 1e-3  # a perturbed arm
-        # the JSON holds the means of the stored arrays
-        assert fid["kl_next"] == pytest.approx(arr["kl_next_tok"][oi].mean(dtype=np.float64), rel=1e-5)
-        assert fid["kl_attn"] == pytest.approx(arr["kl_attn_tok"][oi].mean(dtype=np.float64), rel=1e-5)
-        assert fid["kl_attn"] == pytest.approx(arr["kl_attn_doc_head"][oi].mean(dtype=np.float64), rel=1e-5)
-        assert _close(fid["kl_attn_head"], arr["kl_attn_doc_head"][oi].mean(0), rtol=1e-5)
+        # the JSON numbers against the direct recomputation: means over documents, heads, positions
+        assert fid["kl_next"] == pytest.approx(kl_next.mean(), rel=1e-4)
+        assert fid["kl_attn"] == pytest.approx(kl_attn.mean(), rel=1e-4)
+        assert _close(fid["kl_attn_head"], kl_attn.mean((0, 2)), rtol=1e-4)
         assert fid["ce_native"] == pytest.approx(ce[0].mean(), rel=1e-9)
         assert fid["ce_replaced"] == pytest.approx(ce[1].mean(), rel=1e-9)
+        assert fid["ce_delta"] == pytest.approx((ce[1] - ce[0]).mean(), abs=1e-7)
         assert fid["ce_delta"] == pytest.approx(fid["ce_replaced"] - fid["ce_native"], abs=1e-12)
-        assert fid["ce_delta"] == pytest.approx(arr["ce_delta_doc"][oi].mean(dtype=np.float64), abs=1e-7)
-        assert fid["out_nmse"] == pytest.approx(nmse.mean(), rel=1e-5)
+        assert fid["out_nmse"] == pytest.approx(nmse.mean(), rel=1e-4)
         # strata: means over the stratum's positions, and together they give back the overall mean
-        for key, tok in (("kl_next_by_stratum", arr["kl_next_tok"][oi]),
-                         ("kl_attn_by_stratum", arr["kl_attn_tok"][oi])):
+        for key, tok in (("kl_next_by_stratum", kl_next), ("kl_attn_by_stratum", kl_attn.mean(1))):
             assert len(fid[key]) == 3
             for s in range(3):
-                assert fid[key][s] == pytest.approx(tok[:, strata == s].mean(dtype=np.float64), rel=1e-5)
-            assert np.dot(fid[key], [8, 8, 16]) / 32 == pytest.approx(tok.mean(dtype=np.float64), rel=1e-5)
+                assert fid[key][s] == pytest.approx(tok[:, strata == s].mean(), rel=1e-4)
+            assert np.dot(fid[key], [8, 8, 16]) / 32 == pytest.approx(tok.mean(), rel=1e-4)
+        # ... and the JSON holds the means of the stored arrays
+        assert fid["kl_next"] == pytest.approx(arr["kl_next_tok"][oi].mean(dtype=np.float64), rel=1e-5)
+        assert fid["kl_attn"] == pytest.approx(arr["kl_attn_doc_head"][oi].mean(dtype=np.float64), rel=1e-5)
+        assert fid["ce_delta"] == pytest.approx(arr["ce_delta_doc"][oi].mean(dtype=np.float64), abs=1e-7)
         assert fid["kl_attn_by_stratum"][0] < fid["kl_attn"]  # position 0 has one key, its KL is 0
         assert np.abs(arr["kl_attn_tok"][oi][:, 0]).max() < 1e-12
 
@@ -322,6 +370,7 @@ def test_firing_rates_match_direct_recomputation(run, arm):
                     assert same(arr[f"rate_{name}_stratum"][s], in_stratum, 5 * n_positions), (name, s)
                 assert r["active_per_token"] == pytest.approx(float(f.sum(-1).float().mean()), abs=0.02)
             by = r["by_offset"][str(off)]
+            assert by["mean"] == pytest.approx(float(f.float().mean()), abs=1e-3)  # against the direct firing
             assert by["mean"] == pytest.approx(arr[f"rate_{name}"][oi].mean(dtype=np.float64), rel=1e-6)
             assert by["n_dense"] == {str(t): int((arr[f"rate_{name}"][oi] >= t).sum()) for t in ev.dense_thresholds}
         assert same(arr[f"rate_{name}_stream"], fired(side, sess.pool.stream_val_ids()), 6 * 32), name
@@ -452,7 +501,17 @@ def test_credit_matches_one_link_at_a_time(run, arm):
 
 def test_pairs_carry_the_whole_score_only_without_a_dense_path(run):
     plain, dense = _load(run.sess, "A1")[0]["credit"], _load(run.sess, "A4")[0]["credit"]
-    assert plain["identity_max_rel_err"] is not None and plain["identity_max_rel_err"] < 1e-3
+    for arm in ("IDENT", "A1"):
+        links = _direct_links(run, arm)
+        # without a dense path the pairs of a link sum to its centred score up to the float32
+        # rounding of the scores: a tiny fraction of the scores of the query row, at any scale ...
+        assert max(abs(k.total - k.dl) / k.max_score for k in links) < 1e-5
+        # ... and identity_max_rel_err is that gap relative to |dl|, largest over the links
+        expected = max(abs(k.total - k.dl) / max(abs(k.dl), 1e-6) for k in links)
+        assert _load(run.sess, arm)[0]["credit"]["identity_max_rel_err"] == pytest.approx(expected, rel=1e-6)
+    # a rounding diagnostic, not a bound on the pair arithmetic: it is largest where |dl| is small,
+    # and a perturbed arm has native strong links with small |dl| (the identity arm has none)
+    assert min(abs(k.dl) for k in _direct_links(run, "A1")) < 0.5 < min(abs(k.dl) for k in _direct_links(run, "IDENT"))
     assert plain["pair_share_ratio"] == pytest.approx(1.0, abs=1e-6)
     assert max(abs(v - 1.0) for v in plain["per_head"]["pair_share_ratio"]) < 1e-5
     assert dense["identity_max_rel_err"] is None
@@ -494,10 +553,8 @@ def test_baselines_match_direct_recomputation(run):
         assert ce == pytest.approx(float(measure.ce_from_logits(nat["logits"], ids).mean()), rel=1e-9)
         assert ce == pytest.approx(np.nanmean(arr["surprisal"][oi].astype(np.float64)), rel=1e-6)
 
-        links = measure.strong_links(nat["logp"], ev.link_min_weight, ev.link_min_query_pos, ev.link_exclude_key0)
-        counts = np.zeros((5, Hq), dtype=int)
-        np.add.at(counts, (links[:, 0].numpy(), links[:, 1].numpy()), 1)
-        assert np.array_equal(arr["strong_links_doc_head"][oi], counts)
+        counts = _strong_links_by_definition(nat["logp"].double().exp(), ev).sum((2, 3)).numpy()  # [docs, heads]
+        assert counts.sum() > 0 and np.array_equal(arr["strong_links_doc_head"][oi], counts)
 
         p = nat["logp"].double().exp()
         entropy = -torch.where(p > 0, p * p.log(), torch.zeros_like(p)).sum(-1)  # [docs, heads, T]
@@ -558,11 +615,12 @@ def test_identity_known_answer_draws_a_fixed_subset_of_a_long_stream(tmp_path, t
     with torch.no_grad():  # every admissible row: positions >= calib_min_pos of the six stream sequences
         full = ad.capture_x(sess.model, sess.pool.stream_val_ids())[:, 4:].reshape(-1, ad.geometry.d_model)
     assert full.shape[0] == 6 * 28
-    seen = []
+    seen, seeds = [], []
     real = evaluate.fit_basis
 
     def spy(adapter, x, seed):
         seen.append(x.clone())
+        seeds.append(seed)
         return real(adapter, x, seed=seed, max_iter=15)  # tiny random models never converge
 
     monkeypatch.setattr(evaluate, "fit_basis", spy)
@@ -588,19 +646,37 @@ def test_identity_known_answer_draws_a_fixed_subset_of_a_long_stream(tmp_path, t
     with evaluate._measurement_mode():
         assert evaluate._identity_known_answer(sess)["n_calib_tokens"] == 168
     assert (seen[2] - full).abs().max() < 1e-5
+    assert seeds == [0, 0, 0]  # the basis of the specification: fit_basis(adapter, x, seed=0)
 
 
 def test_arm_evaluation_agrees_with_the_baselines(run):
+    """The arms and the baselines see the same native strong links and the same native
+    cross-entropy as a recomputation from the definitions: links from the native attention
+    weights, cross-entropy from the model's own logits (all documents in one batch)."""
     sess = run.sess
+    ad, model, ev = sess.adapter, sess.model, sess.cfg.eval
     base = read_json(sess.paths.baselines_json)
     with np.load(sess.paths.baselines_npz) as f:
-        links0 = f["strong_links_doc_head"][0]
+        links_base = f["strong_links_doc_head"]
+    for oi, off in enumerate(sess.cfg.data.eval_offsets):
+        ids = sess.pool.eval_windows(off)
+        with torch.no_grad():
+            weight = ad.attend_native(ad.capture_x(model, ids))["logp"].double().exp()
+            logits = model(input_ids=ids).logits.double()
+        counts = _strong_links_by_definition(weight, ev).sum((2, 3)).numpy()  # [docs, heads]
+        ce = float(-torch.log_softmax(logits[:, :-1], -1).gather(-1, ids[:, 1:, None]).mean())
+        assert counts.sum() > (100 if oi == 0 else 0) and np.array_equal(links_base[oi], counts)
+        assert base["native"]["ce"][str(off)] == pytest.approx(ce, rel=1e-6)
+        for arm in ("IDENT", "A1", "A4", "LIN"):
+            assert _load(sess, arm)[0]["fidelity"][str(off)]["ce_native"] == pytest.approx(ce, rel=1e-6)
+        if oi == 0:
+            assert base["native"]["strong_links_per_doc"] == pytest.approx(counts.sum() / 5)
+            for arm in ("IDENT", "A1", "A4"):
+                res, arr = _load(sess, arm)
+                assert np.array_equal(arr["n_links_doc_head"], counts)  # the same native links in every arm
+                assert res["credit"]["links_per_doc"] == pytest.approx(counts.sum() / 5)
     for arm in ("IDENT", "A1", "A4"):
-        res, arr = _load(sess, arm)
-        assert np.array_equal(arr["n_links_doc_head"], links0)  # the same native links in every arm
-        assert res["credit"]["links_per_doc"] == pytest.approx(base["native"]["strong_links_per_doc"])
-        for off in ("0", "16", "32"):
-            assert res["fidelity"][off]["ce_native"] == pytest.approx(base["native"]["ce"][off], rel=1e-9)
+        res = _load(sess, arm)[0]
         # the per-arm measurement does not depend on the batch composition either
         noise = res["noise_recheck"]
         assert noise["n_docs"] == 5 and noise["batch_sizes"] == [3, 2] and "skipped" not in noise
@@ -830,6 +906,58 @@ def test_shard_cluster_is_found_with_its_union_rate(arch, tmp_path, tiny_neox, t
     assert res["shards"]["q"]["n_dense_union"] == 1 and res["shards"]["q"]["max_union_rate"] >= 0.2
 
 
+def test_a_rate_exactly_at_the_dense_threshold_is_dense(tmp_path, tiny_neox):
+    """Rates are multiples of 1/160 here, and 0.25 = 40/160 is exact in float32 and float64.  A
+    query neuron that fires on exactly 40 of the 160 tokens, and its twin (same firing, decoder
+    in the same direction), are dense under the threshold 0.25 (">= tau", SPEC section 3): in
+    the block sums of every link and, as a shard cluster with union rate 0.25, in the union count."""
+    spec = ArmSpec(name="A1", rate_cap=0.2)
+    sess = _session(tmp_path, "neox", tiny_neox, arms=[spec], dense_thresholds=[0.1, 0.25, 0.5], dense_primary=0.25)
+    folded = make_arm_weights(sess, 0, spec, save=False)
+    side, head = folded.q, 1
+    with torch.no_grad():
+        x = sess.adapter.capture_x(sess.model, sess.pool.eval_windows(0))
+        pre = torch.einsum("btd,md->btm", x, side.W[head]).reshape(-1, side.n_neurons).double()  # [160, M], no bias
+    top = pre.sort(0, descending=True).values
+    m = int((top[39] - top[40]).argmax())  # a threshold halfway between its 40th and 41st largest
+    assert top[39, m] - top[40, m] > 1e-3
+    twin = (m + 1) % side.n_neurons
+    side.b[head, m] = side.b[head, twin] = -float(top[39, m] + top[40, m]) / 2
+    side.W[head, twin] = side.W[head, m]
+    side.dec[head, twin] = 2.0 * side.dec[head, m]
+    _store(sess, "A1", folded)
+    res = evaluate.evaluate_arm(sess, 0, "A1")
+    _, arr = _load(sess, "A1")
+    rate_q, rate_k = (arr[f"rate_{s}"][0].astype(np.float64) for s in ("q", "k"))
+    assert rate_q[head, m] == rate_q[head, twin] == 0.25
+    assert res["rates"]["q"]["n_dense"]["0.25"] == int((rate_q >= 0.25).sum())
+
+    # block sums of every link against the definitions, with the planted pair in the dense set ...
+    links = _links_by_definition(sess, _folded(sess, "A1"))
+    dense_q, dense_k = torch.from_numpy(rate_q >= 0.25), torch.from_numpy(rate_k >= 0.25)
+
+    def blocks(dq):
+        return {key: [float(k.C[dq[k.head] == rows][:, dense_k[k.key_head] == cols].sum()) for k in links]
+                for key, rows, cols in (("dd", True, True), ("ds", True, False), ("sd", False, True))}
+
+    for key, expected in blocks(dense_q).items():
+        assert _close(arr[f"link_{key}"], expected, rtol=1e-4, atol=1e-5), key
+    # ... where it carries part of the score: outside the dense set the sums would differ
+    outside = dense_q.clone()
+    outside[head, [m, twin]] = False
+    moved = np.abs(np.array(blocks(outside)["ds"]) - arr["link_ds"])
+    assert moved.max() > 1e-2
+
+    # the planted cluster: the two neurons, firing together on exactly 40 tokens
+    cid = arr["cluster_q"][head, m]
+    assert cid >= 0 and arr["cluster_q"][head, twin] == cid and (arr["cluster_q"][head] == cid).sum() == 2
+    union = arr["cluster_q_union"].astype(np.float64)
+    assert union[head, cid] == 0.25
+    shards = res["shards"]["q"]
+    assert shards["n_dense_union"] == int((np.nan_to_num(union, nan=-1.0) >= 0.25).sum()) >= 1
+    assert shards["per_head"]["n_dense_union"][head] == int((np.nan_to_num(union[head], nan=-1.0) >= 0.25).sum())
+
+
 def test_links_without_any_pair_are_counted_not_hidden(tmp_path, tiny_neox):
     """A head whose query neurons never fire: its links have an all-zero pair matrix."""
     spec = ArmSpec(name="A1", rate_cap=0.2)
@@ -913,16 +1041,19 @@ def test_identity_error_is_the_largest_relative_gap_over_links(tmp_path, tiny_ne
     monkeypatch.setattr(credit, "centred_logit", planted)
     c = evaluate.evaluate_arm(sess, 0, "A1")["credit"]
     _, arr = _load(sess, "A1")
-    total, dl = arr["link_total"].astype(np.float64), arr["link_dl"].astype(np.float64)
+    # the expected numbers from the definitions: pair sums and centred scores recomputed link by link
+    links = _links_by_definition(sess, _folded(sess, "A1"))
+    total = np.array([k.total for k in links])
+    dl = np.zeros(len(links)) if shift is None else np.array([k.dl for k in links]) + shift
     gap = np.abs(total - dl) / np.maximum(np.abs(dl), 1e-6)
-    assert c["n_links"] == len(gap) > 100
-    assert as_float(c["identity_max_rel_err"]) == pytest.approx(gap.max(), rel=1e-5)
+    assert c["n_links"] == len(gap) > 100 and _close(arr["link_dl"], dl, rtol=1e-6, atol=1e-5)
+    assert as_float(c["identity_max_rel_err"]) == pytest.approx(gap.max(), rel=1e-6)
     assert gap.max() > 1.005 * np.median(gap)  # the largest gap, not a typical one
     if shift is None:
-        assert (dl == 0).all() and gap.max() == pytest.approx(np.abs(total).max() * 1e6)
+        assert gap.max() == pytest.approx(np.abs(total).max() * 1e6, rel=1e-12)  # the floor of the denominator
         assert math.isinf(as_float(c["pair_share_ratio"]))  # recorded, not hidden
     else:
-        assert c["pair_share_ratio"] == pytest.approx(total.sum() / dl.sum(), rel=1e-5) and c["pair_share_ratio"] < 0.2
+        assert c["pair_share_ratio"] == pytest.approx(total.sum() / dl.sum(), rel=1e-6) and c["pair_share_ratio"] < 0.2
 
 
 def test_arm_without_dense_neurons_has_no_block_shares(tmp_path, tiny_neox):
@@ -982,6 +1113,41 @@ def test_link_cap_subsamples_the_records_but_not_the_aggregates(tmp_path, tiny_q
     assert np.array_equal(_load(capped, "A1")[1]["link_t"], arr_b["link_t"])
 
 
+def test_credit_pass_keeps_one_rotary_table(tmp_path, tiny_qwen, monkeypatch):
+    """The credit kernels rotate every chunk of links at its own query positions.  No float64
+    rotary table per distinct length may be built, nor left in the session's adapter (up to
+    seq_len of them, about 1 GB for Qwen3-1.7B): one table of seq_len positions, sliced, gives
+    the very same numbers."""
+    spec = ArmSpec(name="A1", rate_cap=0.2)
+    sess = _session(tmp_path, "qwen", tiny_qwen, arms=[spec], link_chunk=5)  # chunks end at many positions
+    make_arm_weights(sess, 0, spec)
+    ad = sess.adapter
+    real = type(ad).rope_tables
+    built = []
+
+    def spy(self, T, dtype):
+        if (T, dtype, str(self.device)) not in self._rope_cache:
+            built.append((T, dtype, self is ad))
+        return real(self, T, dtype)
+
+    monkeypatch.setattr(type(ad), "rope_tables", spy)
+    before = set(ad._rope_cache)
+    first = evaluate.evaluate_arm(sess, 0, "A1")
+    assert first["credit"]["n_links"] > 100
+    assert [(T, own) for T, dtype, own in built if dtype == torch.float64] == [(32, False)]
+    assert not any(key[1] == torch.float64 for key in set(ad._rope_cache) - before)
+    stored = _load(sess, "A1")[1]
+
+    # the session's adapter itself, one table per length (what the kernels would do on their own)
+    built.clear()
+    monkeypatch.setattr(evaluate, "_credit_adapter", lambda adapter, T: adapter)
+    again = evaluate.evaluate_arm(sess, 0, "A1", force=True)
+    assert len({T for T, dtype, own in built if dtype == torch.float64 and own}) > 10
+    assert again["credit"] == first["credit"]
+    for key in [*evaluate.LINK_DTYPES, "credit_q_doc", "credit_k_doc"]:
+        assert np.array_equal(_load(sess, "A1")[1][key], stored[key], equal_nan=True), key
+
+
 # ---------------------------------------------------------------------------- plumbing
 def test_second_run_skips_and_force_recomputes(tmp_path, tiny_neox, monkeypatch, precision_sandbox):
     arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None)]
@@ -993,20 +1159,24 @@ def test_second_run_skips_and_force_recomputes(tmp_path, tiny_neox, monkeypatch,
              paths.eval_json(0, "LIN"), paths.eval_npz(0, "LIN")]
     identity = lambda: [(f.stat().st_ino, f.stat().st_mtime_ns, f.read_bytes()) for f in files]  # noqa: E731
 
-    # TF32 must be off inside every model pass and restored afterwards
+    # IEEE float32 products and no gradients inside every model pass, whatever the process had set
+    # (here "medium": bfloat16 products on CPU, TF32 on CUDA), and everything restored afterwards
     seen = []
     real = measure.native_pass
 
     def spy(model, adapter, ids):
-        seen.append((torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32, torch.is_grad_enabled()))
+        seen.append((*_precision_view(), _backend_precision()[:2], _cpu_matmul_error() < 1e-3, torch.is_grad_enabled()))
         return real(model, adapter, ids)
 
     monkeypatch.setattr(measure, "native_pass", spy)
-    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.set_float32_matmul_precision("medium")
     torch.backends.cudnn.allow_tf32 = True
+    before = (_precision_view(), _backend_precision())
+    assert before[0] == (True, True, "medium")
     first = evaluate.run_evaluation(sess)
-    assert (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) == (True, True)
-    assert len(seen) > 20 and set(seen) == {(False, False, False)}
+    assert (_precision_view(), _backend_precision()) == before
+    ieee = ("ieee", "ieee") if _backend_precision()[0] is not None else (None, None)
+    assert len(seen) > 20 and set(seen) == {(False, False, "highest", ieee, True, False)}
     monkeypatch.setattr(measure, "native_pass", real)
 
     assert first == {"evaluated": [[0, "A1"], [0, "LIN"]], "skipped": [], "missing_weights": []}
@@ -1172,21 +1342,26 @@ def test_session_requirements_are_checked_before_anything_runs(tmp_path, tiny_ne
 
 
 def test_measurement_mode_restores_every_switch(precision_sandbox):
-    def check(expected_before):
+    def check(expected_before, legacy_view_restored=True):
         before, backends = _precision_view(), _backend_precision()
-        assert before[:2] == expected_before[:2] and before[2] in (expected_before[2], None)
+        if expected_before is not None:
+            assert before[:2] == expected_before[:2] and before[2] in (expected_before[2], None)
         with pytest.raises(KeyError), evaluate._measurement_mode():  # restored even when the body fails
             inside = _precision_view()
-            assert inside[:2] == (False, False) and inside[2] in ("highest", None)
-            assert _backend_precision()[0] in (None, "ieee") and not torch.is_grad_enabled()
+            assert inside == (False, False, "highest") and not torch.is_grad_enabled()
+            assert _backend_precision()[:2] in ((None, None), ("ieee", "ieee"))  # cuBLAS and oneDNN products
+            assert _cpu_matmul_error() < 1e-3  # IEEE float32 products on this CPU, whatever was set before
+            assert evaluate._reduced_precision_left() == {}
             with evaluate._measurement_mode():  # nesting is harmless
-                assert _precision_view()[:2] == (False, False)
+                assert _precision_view() == inside
             assert _precision_view() == inside
             raise KeyError("boom")
-        assert _precision_view() == before and _backend_precision() == backends and torch.is_grad_enabled()
+        assert _backend_precision() == backends and torch.is_grad_enabled()
+        if legacy_view_restored:
+            assert _precision_view() == before
 
     for cudnn in (True, False):
-        for precision in ("highest", "high", "medium"):  # set by name
+        for precision in ("highest", "high", "medium"):  # set by name; "medium" = bfloat16 products on CPU
             torch.set_float32_matmul_precision(precision)
             torch.backends.cudnn.allow_tf32 = cudnn
             assert _precision_view()[2] == precision
@@ -1201,6 +1376,79 @@ def test_measurement_mode_restores_every_switch(precision_sandbox):
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cuda.matmul.allow_tf32 = True
         check((True, cudnn, "high"))
+    if _backend_precision()[1] is None:
+        return  # no per-backend settings in this torch version
+    # set through the per-backend settings: oneDNN in bfloat16 or cuBLAS in TF32 alone (the legacy
+    # precision cannot be reported then), and everything in bfloat16 through the generic setting
+    for name, value in (("mkldnn", "bf16"), ("cuda", "tf32")):
+        torch.set_float32_matmul_precision("highest")
+        getattr(torch.backends, name).matmul.fp32_precision = value
+        check(None)
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.fp32_precision = "none"
+    torch.backends.mkldnn.matmul.fp32_precision = "none"
+    torch.backends.fp32_precision = "bf16"
+    assert _backend_precision()[1] == "bf16"
+    # every setting comes back with its value; the legacy cuDNN switch, which torch refuses to
+    # report in this state, reads False afterwards because cuDNN's inherited value is set explicitly
+    check(None, legacy_view_restored=False)
+    assert _backend_precision()[1] == "bf16"
+
+
+def test_measurement_does_not_start_in_reduced_precision(precision_sandbox, monkeypatch):
+    """A float32 setting that does not take IEEE precision stops the measurement before it starts
+    (here a oneDNN setting that stays at bfloat16 whatever is written to it), and everything is
+    put back."""
+    class Stuck:
+        fp32_precision = property(lambda self: "bf16", lambda self, value: None)
+
+    real = evaluate._fp32_backend_settings
+    monkeypatch.setattr(evaluate, "_fp32_backend_settings", lambda: {**real(), "mkldnn.matmul": Stuck()})
+    torch.set_float32_matmul_precision("medium")
+    before, backends = _precision_view(), _backend_precision()
+    with pytest.raises(RuntimeError, match="IEEE precision.*mkldnn.matmul"), evaluate._measurement_mode():
+        pytest.fail("the measurement ran")
+    assert (_precision_view(), _backend_precision()) == (before, backends) and torch.is_grad_enabled()
+
+
+def test_measurement_sets_the_matrix_product_backends_itself(precision_sandbox, monkeypatch):
+    """Where torch has per-backend settings, the measurement sets the matrix products of cuBLAS
+    and oneDNN to "ieee" itself, also where the float32 matmul precision does not reach them
+    (here a ``set_float32_matmul_precision`` that does nothing)."""
+    if _backend_precision()[1] is None:
+        pytest.skip("no per-backend float32 settings in this torch version")
+    torch.set_float32_matmul_precision("medium")
+    before = _backend_precision()
+    monkeypatch.setattr(torch, "set_float32_matmul_precision", lambda precision: None)
+    with evaluate._measurement_mode():
+        assert _backend_precision()[:2] == ("ieee", "ieee") and _cpu_matmul_error() < 1e-3
+    assert _backend_precision() == before  # (the legacy precision cannot be set back by name here)
+
+
+@pytest.mark.parametrize("arch", ARCHS)
+def test_measurements_do_not_follow_a_reduced_float32_precision(arch, tmp_path, tiny_neox, tiny_qwen,
+                                                                 precision_sandbox):
+    """A process that set the float32 matmul precision "medium" (oneDNN then multiplies float32
+    matrices in bfloat16 on CPU, cuBLAS in TF32): the known answers stay at float32 rounding
+    (in bfloat16 they are 1e-7 to 1e-4) and every number equals that of a process that left the
+    precision at "highest"."""
+    spec = ArmSpec(name="IDENT", init="ica_identity", rate_cap=None)
+    results = {}
+    for precision in ("highest", "medium"):
+        torch.set_float32_matmul_precision("highest")
+        sess = _session(tmp_path / precision, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=[spec])
+        make_arm_weights(sess, 0, spec, perturb=0.0)  # the same weights in both runs
+        torch.set_float32_matmul_precision(precision)
+        results[precision] = (evaluate.run_baselines(sess), evaluate.evaluate_arm(sess, 0, "IDENT"))
+        assert torch.get_float32_matmul_precision() == precision
+    (base, arm), (base_m, arm_m) = results["highest"], results["medium"]
+    known = base_m["identity_known_answer"]
+    assert abs(known["kl_next"]) < 1e-10 and abs(known["kl_attn"]) < 1e-10
+    assert abs(arm_m["fidelity"]["0"]["kl_next"]) < 1e-10 and abs(arm_m["fidelity"]["0"]["kl_attn"]) < 1e-10
+    for key in ("native", "identity_known_answer", "mean_ablation", "uniform_attention", "kl_dtype", "noise_floor"):
+        assert base_m[key] == base[key], key
+    for key in ("fidelity", "rates", "credit", "shards", "noise_recheck"):
+        assert arm_m[key] == arm[key], key
 
 
 def test_small_helpers():

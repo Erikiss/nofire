@@ -61,7 +61,9 @@ pattern KL is float64 (``measure.pattern_kl64``).  Only the training steps use t
 prefix and TF32 matrix products (CUDA only).
 
 Constraint check.  ``meta.json`` states whether a cap or budget arm keeps its constraint on the
-held-out stream (``constraint``, :func:`_constraint`); a violation is logged as a WARNING.
+held-out stream (``constraint``, :func:`_constraint`); a violation is logged as a WARNING.  It
+is a flag for the reader, not the preregistered acceptance rule (``gates.cap_holds``,
+``gates.parity_holds``), which the analysis applies to the same held-out numbers.
 
 Undefined entries of log lines and meta files are NaN (stored as the string ``"NaN"``, see
 ``utils.write_json`` / ``utils.as_float``): firing-rate statistics of the linear control and
@@ -89,6 +91,7 @@ from safetensors import safe_open
 from . import losses
 from .adapters.base import AttentionAdapter
 from .config import ArmSpec, TrainCfg
+from .gates import HEAD_RATIO
 from .init_ica import Basis, build_student, fit_basis
 from .measure import batches, pattern_kl64
 from .neurons import FoldedQK, QKNeurons, load_folded, save_folded
@@ -97,7 +100,7 @@ from .session import Session
 from .utils import atomic_torch_save, atomic_write_text, log, read_json, seed_everything, torch_load, write_json
 
 CALIB_MAX_TOKENS = 200_000  # calibration rows kept per seed (more are subsampled)
-CAP_TOLERANCE = 1.15  # a held-out rate above CAP_TOLERANCE x its limit (cap of a neuron, budget of a head) violates it
+CAP_TOLERANCE = 1.15  # a neuron with held-out rate above CAP_TOLERANCE x cap is over its cap (frac_over_cap)
 BUDGET_RECHECK_TOL = 1e-6  # budgets measured again must equal those recorded by the trained arms this closely
 BENCH_WARMUP_STEPS = 3  # untimed steps before the benchmark starts its clock
 PHASES = (1, 2)
@@ -658,21 +661,25 @@ def _constraint(spec: ArmSpec, heldout_rates: dict[str, dict], target: dict[str,
 
     kind       "cap" (per-neuron ``rate_cap``), "budget" (mean rate per head) or "none"
                (linear control)
-    tolerance  ``CAP_TOLERANCE``
+    tolerance  cap arms ``CAP_TOLERANCE`` (1.15, as ``frac_over_cap``); budget arms
+               ``gates.HEAD_RATIO`` (1.10, the head criterion of the preregistered budget
+               parity); NaN for the linear control
     max_ratio  side -> cap arms: max over neurons of rate / rate_cap (``rate_max / rate_cap``);
                budget arms: max over heads of (mean rate of the head's neurons) / (its
-               target), with x / 0 = inf for x > 0 and 0 / 0 = 0; NaN for the linear control
+               target), with x / 0 = inf for x > 0 and 0 / 0 = 0 (the ``head_ratio_max`` of
+               the analysis); NaN for the linear control
     met        ``max_ratio <= tolerance`` on both sides (for cap arms the same as
-               ``frac_over_cap == 0`` on both sides); None for the linear control"""
+               ``frac_over_cap == 0`` on both sides, stricter than ``gates.cap_holds``, which
+               allows 1 % of the neurons over); None for the linear control"""
     if spec.activation != "relu":
-        return {"kind": "none", "tolerance": CAP_TOLERANCE, "met": None, "max_ratio": {side: NAN for side in SIDES}}
+        return {"kind": "none", "tolerance": NAN, "met": None, "max_ratio": {side: NAN for side in SIDES}}
     ratio = {}
     if spec.rate_cap is not None:
-        kind = "cap"
+        kind, tolerance = "cap", CAP_TOLERANCE
         for side in SIDES:
             ratio[side] = heldout_rates[side]["rate_max"] / spec.rate_cap
     elif spec.budget_from is not None and target is not None:
-        kind = "budget"
+        kind, tolerance = "budget", HEAD_RATIO
         for side in SIDES:
             heads, limits = heldout_rates[side]["rate_head"], target[side].double().tolist()
             if len(heads) != len(limits):
@@ -680,7 +687,7 @@ def _constraint(spec: ArmSpec, heldout_rates: dict[str, dict], target: dict[str,
             ratio[side] = max(h / t if t > 0 else (math.inf if h > 0 else 0.0) for h, t in zip(heads, limits))
     else:
         raise ValueError(f"arm {spec.name}: a ReLU arm needs rate_cap or a budget")
-    return {"kind": kind, "tolerance": CAP_TOLERANCE, "met": all(r <= CAP_TOLERANCE for r in ratio.values()),
+    return {"kind": kind, "tolerance": tolerance, "met": all(r <= tolerance for r in ratio.values()),
             "max_ratio": ratio}
 
 
@@ -970,7 +977,7 @@ def _finalize_phase(sess: Session, seed: int, phase: int, arms: list[_Arm], step
         if constraint["met"] is False:
             log(f"seed {seed} phase {phase}: WARNING arm {name} does not keep its {constraint['kind']} on the "
                 f"held-out stream: max rate / limit q {constraint['max_ratio']['q']:.3g}, "
-                f"k {constraint['max_ratio']['k']:.3g} (tolerance {CAP_TOLERANCE})")
+                f"k {constraint['max_ratio']['k']:.3g} (tolerance {constraint['tolerance']})")
         meta = {
             **stamp, "seed": seed, "arm": name, "phase": phase, "arm_spec": dataclasses.asdict(spec),
             "steps": steps, "tokens_seen": tokens_seen, "n_parameters": arm.student.n_parameters(),
@@ -1151,7 +1158,9 @@ def benchmark(sess: Session, steps: int = 20) -> dict:
     with ``steps_full = total_steps(sess)``.  Calibration, ICA, checkpoints and the held-out
     pass at the end of a phase are not included.  ``peak_memory_bytes`` is the CUDA peak
     allocation during the steps (NaN on other devices).  The config and pool are checked as by
-    :func:`run_training`; precision as in training (:func:`_measurement_precision`)."""
+    :func:`run_training`.  Precision as in training: the set-up (calibration inputs, ICA basis,
+    students) without TF32 (:func:`_measurement_precision`), the steps with the autocast prefix
+    and, on CUDA, TF32 matrix products (:func:`_tf32_matmul`)."""
     if steps < 1:
         raise ValueError(f"benchmark needs steps >= 1, got {steps}")
     _check_inputs(sess)
