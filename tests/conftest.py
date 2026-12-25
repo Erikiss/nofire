@@ -130,3 +130,27 @@ def make_session(tmp_path, arch: str = "neox", cfg=None, model=None):
                      n_val=cfg.data.stream_val_seqs, n_train=cfg.data.train_tokens // cfg.data.seq_len)
     return Session(cfg=cfg, paths=paths, device=torch.device("cpu"), model=model, tokenizer=None,
                    adapter=make_adapter(model, cfg.model.layer), pool=pool)
+
+
+def make_arm_weights(sess, seed: int, spec, perturb: float = 0.05, save: bool = True):
+    """An untrained replacement for one arm, stored where the pipeline expects trained weights.
+
+    ICA-initialised student (calibrated on the held-out stream), optionally moved away from its
+    initialisation by reproducible noise, folded.  Returns the ``FoldedQK``.  With
+    ``spec.init == "ica_identity"`` and ``perturb=0`` the replacement equals the native maps."""
+    from dauerfeuer.init_ica import build_student, fit_basis
+    from dauerfeuer.neurons import save_folded
+
+    ad = sess.adapter
+    xc = ad.capture_x(sess.model, sess.pool.stream_val_ids().to(sess.device)).reshape(-1, ad.geometry.d_model)
+    basis = None if spec.init == "random" else fit_basis(ad, xc, seed=seed, max_iter=15)
+    student, _ = build_student(spec, ad, basis, xc, seed)
+    if perturb:
+        gen = torch.Generator().manual_seed(1000 + seed)
+        with torch.no_grad():
+            for p in student.parameters():
+                p.add_(perturb * p.abs().mean() * torch.randn(p.shape, generator=gen))
+    folded = student.eval().fold()
+    if save:
+        save_folded(str(sess.paths.weights(seed, spec.name)), folded, {"arm": spec.name, "seed": str(seed)})
+    return folded
