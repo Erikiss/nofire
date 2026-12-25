@@ -149,3 +149,59 @@ def test_pool_content_hash_and_data_root_override(tmp_path, monkeypatch):
     assert paths.data_root == tmp_path / "out" / "data"
     monkeypatch.setenv(DATA_ROOT_ENV, str(tmp_path / "elsewhere"))
     assert paths.data_root == tmp_path / "elsewhere"
+
+
+def _design_cfg(**design):
+    from conftest import tiny_arms, tiny_cfg
+    from dauerfeuer.config import DesignCfg
+
+    cfg = tiny_cfg(arms=tiny_arms())
+    cfg.design = DesignCfg(**design)
+    return cfg
+
+
+def test_design_roles_are_checked_against_the_arm_definitions():
+    from dauerfeuer.config import ConfigError
+
+    good = dict(cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3", path={2: "A4r2"},
+                capacity={2: "K2"}, linear="LIN")
+    cfg = _design_cfg(**good)
+    cfg.validate()
+    assert cfg.design.path == {2: "A4r2"} and set(cfg.design.named_arms()) == set(a.name for a in cfg.arms)
+    for bad in (dict(good, cap="A3"),                    # the cap arm must not carry a dense path
+                dict(good, budget="A2dense", budget_dense_start=None),   # a dense start is not "Arm 2"
+                dict(good, bias="A4r2", path={}, capacity={}),            # rank-2 arm is not the bias arm
+                dict(good, path={4: "A4r2"}, capacity={}),                # wrong rank
+                dict(good, capacity={2: "A4r2"}, path={2: "A4r2"}),       # one arm, two roles
+                dict(good, capacity={4: "K2"}),                           # no path arm of that rank
+                dict(good, linear="A1", cap="A1"),
+                dict(good, budget="nope"),
+                dict(budget="A2"),                                        # roles need the cap arm
+                dict(good, alt_cap="A1")):                                # pair incomplete
+        with pytest.raises(ConfigError):
+            _design_cfg(**bad).validate()
+
+
+def test_design_survives_yaml_and_capacity_arithmetic(tmp_path):
+    from dauerfeuer.config import config_to_dict, load_config
+
+    (tmp_path / "c.yaml").write_text("""
+name: d
+model: {name: m, layer: 1}
+data: {dataset: ds}
+arms:
+  - {name: A1, rate_cap: 0.07}
+  - {name: A3, rate_cap: 0.07, static_bias: true}
+  - {name: A4r1, rate_cap: 0.07, static_bias: true, dense_rank: 1}
+  - {name: K0, rate_cap: 0.07, extra_neurons: 1}
+  - {name: K1, rate_cap: 0.07, extra_neurons: 2}
+  - {name: A1c5, rate_cap: 0.05}
+  - {name: A2c5, rate_cap: null, budget_from: A1c5}
+design: {cap: A1, bias: A3, path: {1: A4r1}, capacity: {0: K0, 1: K1}, alt_cap: A1c5, alt_budget: A2c5}
+""")
+    cfg = load_config(tmp_path / "c.yaml")
+    assert cfg.design.capacity == {0: "K0", 1: "K1"} and cfg.design.alt_budget == "A2c5"
+    assert config_to_dict(cfg)["design"]["path"] == {1: "A4r1"}
+    # pythia-410m: d_model 1024, d_head 64
+    assert cfg.neuron_parameters(1024, 64) == 1089
+    assert [cfg.path_parameters(r, 1024, 64) for r in (0, 1, 2, 4, 8)] == [64, 1152, 2240, 4416, 8768]

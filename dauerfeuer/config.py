@@ -188,6 +188,40 @@ class EvalCfg:
 
 
 @dataclass
+class DesignCfg:
+    """Which arm plays which role in the confirmatory analysis.
+
+    Every role is optional: the report applies the decision rule only where the roles it
+    needs are present (a pilot or calibration config has none and is reported descriptively).
+    ``ExperimentCfg.validate`` checks that an arm fits the role it is given."""
+
+    cap: str | None = None  # Arm 1: per-neuron cap, the reference of every comparison
+    budget: str | None = None  # Arm 2: budget cap, same start as the cap arm
+    budget_dense_start: str | None = None  # the budget arm started dense (path-dependence control)
+    bias: str | None = None  # Arm 3: cap + static bias
+    path: dict[int, str] = field(default_factory=dict)  # Arm 4 by rank of the linear map
+    capacity: dict[int, str] = field(default_factory=dict)  # capacity control by rank (0: for the bias arm)
+    linear: str | None = None  # known answer: linear refit
+    alt_cap: str | None = None  # cap arm at the alternative cap (threshold control)
+    alt_budget: str | None = None  # its budget arm
+
+    def __post_init__(self) -> None:
+        for name in ("path", "capacity"):
+            raw = getattr(self, name) or {}
+            if not isinstance(raw, dict):
+                raise ConfigError(f"design.{name} must map ranks to arm names")
+            try:
+                setattr(self, name, {int(r): str(a) for r, a in raw.items()})
+            except (TypeError, ValueError) as err:
+                raise ConfigError(f"design.{name}: ranks must be integers") from err
+
+    def named_arms(self) -> list[str]:
+        single = [self.cap, self.budget, self.budget_dense_start, self.bias, self.linear, self.alt_cap,
+                  self.alt_budget]
+        return [a for a in single if a] + list(self.path.values()) + list(self.capacity.values())
+
+
+@dataclass
 class ExperimentCfg:
     name: str
     model: ModelCfg
@@ -196,6 +230,7 @@ class ExperimentCfg:
     seeds: list[int] = field(default_factory=lambda: [0, 1, 2])
     train: TrainCfg = field(default_factory=TrainCfg)
     eval: EvalCfg = field(default_factory=EvalCfg)
+    design: DesignCfg = field(default_factory=DesignCfg)
     notes: str = ""
 
     def arm(self, name: str) -> ArmSpec:
@@ -219,6 +254,76 @@ class ExperimentCfg:
                     raise ConfigError(f"arm {a.name}: budget source must be a phase-1 arm")
         if len(set(self.seeds)) != len(self.seeds):
             raise ConfigError("seeds must be unique")
+        self._validate_design()
+
+    def _validate_design(self) -> None:
+        """An arm must structurally be what its role says (a mislabelled arm would silently
+        change the meaning of every contrast)."""
+        d = self.design
+        names = {a.name for a in self.arms}
+        missing = [a for a in d.named_arms() if a not in names]
+        if missing:
+            raise ConfigError(f"design: unknown arms {missing}")
+        if len(set(d.named_arms())) != len(d.named_arms()):
+            raise ConfigError("design: an arm can play only one role")
+
+        def need(cond: bool, text: str) -> None:
+            if not cond:
+                raise ConfigError(f"design: {text}")
+
+        def plain_cap(arm: ArmSpec) -> bool:
+            return (arm.activation == "relu" and arm.rate_cap is not None and not arm.has_dense_path
+                    and arm.extra_neurons == 0)
+
+        others = [d.budget, d.budget_dense_start, d.bias, d.linear] + list(d.path.values()) + list(d.capacity.values())
+        if d.cap is None:
+            need(not any(others), "every role except the alternative-cap pair needs design.cap")
+        else:
+            cap = self.arm(d.cap)
+            need(plain_cap(cap), f"cap arm {cap.name} must be a plain per-neuron-cap arm")
+            same_recipe = lambda a: (a.activation == "relu" and a.rate_cap == cap.rate_cap  # noqa: E731
+                                     and a.init == cap.init and a.lr_scale == cap.lr_scale
+                                     and a.cap_coef == cap.cap_coef)
+            if d.budget:
+                b = self.arm(d.budget)
+                need(b.budget_from == cap.name and not b.has_dense_path and b.extra_neurons == 0
+                     and b.init == cap.init and b.budget_ramp_frac == 0,
+                     f"budget arm {b.name} must take its budget from {cap.name} and start like it")
+            if d.budget_dense_start:
+                b = self.arm(d.budget_dense_start)
+                need(b.budget_from == cap.name and b.init == "ica_identity" and not b.has_dense_path
+                     and b.extra_neurons == 0,
+                     f"dense-start arm {b.name} must take its budget from {cap.name} and use init=ica_identity")
+            if d.bias:
+                a = self.arm(d.bias)
+                need(same_recipe(a) and a.static_bias and a.dense_rank == 0 and a.extra_neurons == 0,
+                     f"bias arm {a.name} must be the cap arm plus a static bias")
+            for rank, name in d.path.items():
+                a = self.arm(name)
+                need(rank > 0 and same_recipe(a) and a.static_bias and a.dense_rank == rank and a.extra_neurons == 0,
+                     f"path arm {name} must be the cap arm plus static bias plus a rank-{rank} map")
+            for rank, name in d.capacity.items():
+                a = self.arm(name)
+                need(rank >= 0 and same_recipe(a) and not a.has_dense_path and a.extra_neurons > 0,
+                     f"capacity arm {name} must be the cap arm plus extra capped neurons")
+                need(rank == 0 or rank in d.path, f"capacity arm {name}: no path arm of rank {rank}")
+            if d.linear:
+                need(self.arm(d.linear).activation == "identity", f"linear arm {d.linear} must have activation=identity")
+        need((d.alt_cap is None) == (d.alt_budget is None), "alt_cap and alt_budget come as a pair")
+        if d.alt_cap:
+            a, b = self.arm(d.alt_cap), self.arm(d.alt_budget)
+            need(plain_cap(a) and b.budget_from == a.name and not b.has_dense_path and b.extra_neurons == 0,
+                 f"{a.name} / {b.name} must be a plain cap arm and its budget arm")
+            if d.cap:
+                need(a.rate_cap != self.arm(d.cap).rate_cap, "the alternative cap must differ from the primary cap")
+
+    def path_parameters(self, rank: int, d_model: int, d_head: int) -> int:
+        """Extra parameters per head and side of the dense path (static bias + rank-r map)."""
+        return d_head + rank * (d_model + d_head)
+
+    def neuron_parameters(self, d_model: int, d_head: int) -> int:
+        """Parameters of one neuron: encoder row, threshold, decoder row."""
+        return d_model + 1 + d_head
 
 
 def load_config(path: str | Path) -> ExperimentCfg:
@@ -242,6 +347,7 @@ def load_config(path: str | Path) -> ExperimentCfg:
         seeds=list(raw.get("seeds", [0, 1, 2])),
         train=_build(TrainCfg, raw.get("train"), "train"),
         eval=_build(EvalCfg, raw.get("eval"), "eval"),
+        design=_build(DesignCfg, raw.get("design"), "design"),
         notes=raw.get("notes", ""),
     )
     cfg.validate()
