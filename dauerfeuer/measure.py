@@ -161,3 +161,159 @@ def strong_links(logp_native: torch.Tensor, min_weight: float, min_query_pos: in
     if exclude_key0:
         hit[:, :, :, 0] = False
     return hit.nonzero(as_tuple=False)
+
+
+# ---------------------------------------------------------------------------- cell models of centred maps
+# A score map is "explained by the relative distance alone" if score[t, s] = f(t - s) + g(t): the
+# softmax ignores the per-query constant g(t).  The maps are centred per query over their
+# admissible keys, so the model has to be fitted through that centring: a model with one mean
+# per distance of the CENTRED map cannot represent the t-dependent mean of f over the keys of
+# query t, and gives less than 1 for a head that depends on the distance only (the broader its
+# profile, the less).  The functions below fit "one value per cell (e.g. distance) plus one
+# constant per query" by least squares from per-cell sums of the centred maps.
+def cell_gram(w: np.ndarray) -> np.ndarray:
+    """Gram matrix ``G`` ``[K, K]`` (float64) of a cell model fitted to per-query centred maps.
+
+    ``w`` ``[n_queries, K]``: number of admissible entries of each query in each cell.  With
+    ``D`` the indicator from admissible entries to cells and ``C`` the per-query centring over
+    the admissible keys, the centred prediction of cell values ``f`` is ``C D f``; for a map
+    ``c`` that is already centred, ``|c - C D f|^2 = |c|^2 - 2 f . (D^T c) + f^T G f`` with
+
+        ``G = D^T C D = sum_t [diag(w_t) - w_t w_t^T / n_t]``,  ``n_t = sum_k w_t[k]``.
+
+    Queries without admissible entries add nothing."""
+    w = np.asarray(w, dtype=np.float64)
+    if w.ndim != 2 or (w < 0).any():
+        raise ValueError(f"w must be a non-negative matrix [n_queries, K], got shape {w.shape}")
+    n = w.sum(1)
+    w, n = w[n > 0], n[n > 0]
+    return np.diag(w.sum(0)) - (w / n[:, None]).T @ w
+
+
+def gram_pinv(G: np.ndarray, rel_cutoff: float = 1e-10) -> np.ndarray:
+    """Pseudo-inverse of the symmetric positive semi-definite ``G``.  Eigenvalues below
+    ``rel_cutoff`` times the largest count as zero: those directions are constants per query
+    (one per connected group of cells) and cells without any admissible entry; along them the
+    centred prediction does not change, so the fit does not depend on how they are resolved."""
+    G = np.asarray(G, dtype=np.float64)
+    if G.ndim != 2 or G.shape[0] != G.shape[1]:
+        raise ValueError(f"G must be square, got shape {G.shape}")
+    lam, U = np.linalg.eigh((G + G.T) / 2)
+    top = float(lam.max()) if lam.size else 0.0
+    if top <= 0:
+        return np.zeros_like(G)
+    keep = lam > rel_cutoff * top
+    return (U[:, keep] / lam[keep]) @ U[:, keep].T
+
+
+def distance_cells(mask: np.ndarray | torch.Tensor) -> np.ndarray:
+    """``w`` ``[T, T]`` for the cells "distance ``t - s``": ``w[t, d]`` = admissible entries of
+    query ``t`` at distance ``d``.  ``mask`` ``[T, T]`` bool (rows = query ``t``, columns = key
+    ``s``); entries with ``s > t`` must not be admissible."""
+    m = mask.detach().cpu().numpy() if isinstance(mask, torch.Tensor) else np.asarray(mask)
+    if m.ndim != 2 or m.shape[0] != m.shape[1] or m.dtype != np.bool_:
+        raise ValueError("mask must be a square bool matrix [T, T]")
+    t_idx, s_idx = np.nonzero(m)
+    if (s_idx > t_idx).any():
+        raise ValueError("mask admits keys after the query (s > t)")
+    T = m.shape[0]
+    w = np.zeros((T, T), dtype=np.float64)
+    np.add.at(w, (t_idx, t_idx - s_idx), 1.0)
+    return w
+
+
+def sink_cells(mask: np.ndarray | torch.Tensor) -> np.ndarray:
+    """``w`` ``[T, 2T]`` for "distance profile for the keys ``s >= 1`` plus one value per query
+    for the sink key ``s = 0``": cell ``d < T`` = distance ``d`` at a key ``s >= 1``, cell
+    ``T + t`` = the sink entry of query ``t``."""
+    m = mask.detach().cpu().numpy() if isinstance(mask, torch.Tensor) else np.asarray(mask)
+    if m.ndim != 2 or m.shape[0] != m.shape[1] or m.dtype != np.bool_:
+        raise ValueError("mask must be a square bool matrix [T, T]")
+    t_idx, s_idx = np.nonzero(m)
+    if (s_idx > t_idx).any():
+        raise ValueError("mask admits keys after the query (s > t)")
+    T = m.shape[0]
+    w = np.zeros((T, 2 * T), dtype=np.float64)
+    other = s_idx >= 1
+    np.add.at(w, (t_idx[other], (t_idx - s_idx)[other]), 1.0)
+    np.add.at(w, (t_idx[~other], T + t_idx[~other]), 1.0)
+    return w
+
+
+def cv_r2_cells(sums: np.ndarray | torch.Tensor, sum_sq: np.ndarray | torch.Tensor,
+                n_docs: np.ndarray | torch.Tensor, G: np.ndarray, G_pinv: np.ndarray | None = None
+                ) -> np.ndarray:
+    """2-fold cross-validated R2 of "one value per cell plus one constant per query" for maps
+    that are centred per query over their admissible keys.
+
+    ``sums`` ``[2, *lead, K]``: per fold, the sums over documents of the centred map over the
+    admissible entries of each cell (``D^T c``); ``sum_sq`` ``[2, *lead]``: per fold, the sum
+    of squares of the centred maps over the admissible entries; ``n_docs`` ``[2]``: documents
+    per fold, each with the admissible entries that ``G`` (:func:`cell_gram`) describes.  The
+    cell values fitted on one fold, ``f_O = G^+ sums[O] / n_docs[O]``, are evaluated on the
+    other: ``SSE_F = sum_sq[F] - 2 f_O . sums[F] + n_docs[F] f_O^T G f_O``.  Returns
+    ``1 - (SSE_0 + SSE_1) / (sum_sq[0] + sum_sq[1])`` with shape ``lead`` (float64); NaN where
+    a fold has no document or the maps vanish."""
+    to_np = (lambda a: a.detach().double().cpu().numpy()) if isinstance(sums, torch.Tensor) else np.asarray
+    b = np.asarray(to_np(sums), dtype=np.float64)
+    ss = np.asarray(sum_sq.detach().double().cpu().numpy() if isinstance(sum_sq, torch.Tensor) else sum_sq,
+                    dtype=np.float64)
+    nd = np.asarray(n_docs.detach().double().cpu().numpy() if isinstance(n_docs, torch.Tensor) else n_docs,
+                    dtype=np.float64)
+    K = G.shape[0]
+    if b.shape[0] != 2 or b.shape[-1] != K or ss.shape != b.shape[:-1] or nd.shape != (2,):
+        raise ValueError(f"shapes do not fit: sums {b.shape}, sum_sq {ss.shape}, n_docs {nd.shape}, G {G.shape}")
+    sst = ss.sum(0)
+    if (nd <= 0).any():
+        return np.full(sst.shape, np.nan)
+    Gp = gram_pinv(G) if G_pinv is None else G_pinv
+    sse = np.zeros_like(sst)
+    for f in (0, 1):
+        o = 1 - f
+        fit = b[o] @ Gp / nd[o]
+        sse += ss[f] - 2.0 * (fit * b[f]).sum(-1) + nd[f] * ((fit @ G) * fit).sum(-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(sst > 0, 1.0 - sse / np.where(sst > 0, sst, 1.0), np.nan)
+
+
+def factor_gram(mask: np.ndarray | torch.Tensor, factors: list[tuple[np.ndarray, int]]) -> np.ndarray:
+    """Gram matrix ``G`` (float64) of an additive model with several factors, fitted to maps
+    centred per query over their admissible keys.
+
+    ``mask`` ``[T, T]`` bool (rows = query ``t``, columns = key ``s``); ``factors``: one pair
+    (int array ``[T, T]``, ``K_i``) per factor giving the cell of each entry within that factor
+    (e.g. the distance ``t - s``, or the key position ``s``) and its number of cells.  The
+    model gives every admissible entry the sum of one value per factor, plus a constant per
+    query; its cells are the cells of all factors in order (offsets ``K_0, K_0 + K_1, ...``).
+    With ``D`` [entries, sum K_i] (one 1 per factor in every row) and ``C`` the per-query
+    centring, ``G = D^T C D = sum_t (D_t^T D_t - u_t u_t^T / n_t)``, ``u_t = D_t^T 1``.  With
+    one factor this is :func:`cell_gram`.  Sums of the centred maps for
+    :func:`cv_r2_cells` are the per-cell sums of every factor, concatenated in the same order."""
+    m = mask.detach().cpu().numpy() if isinstance(mask, torch.Tensor) else np.asarray(mask)
+    if m.ndim != 2 or m.shape[0] != m.shape[1] or m.dtype != np.bool_:
+        raise ValueError("mask must be a square bool matrix [T, T]")
+    t_idx, s_idx = np.nonzero(m)
+    if (s_idx > t_idx).any():
+        raise ValueError("mask admits keys after the query (s > t)")
+    T = m.shape[0]
+    cols, offset = [], 0
+    for f, k in factors:
+        f = np.asarray(f)
+        if f.shape != (T, T) or not np.issubdtype(f.dtype, np.integer):
+            raise ValueError("every factor must be an int array [T, T]")
+        if t_idx.size and (f[m].min() < 0 or f[m].max() >= k):
+            raise ValueError(f"cells of a factor must lie in [0, {k})")
+        cols.append(f[t_idx, s_idx] + offset)
+        offset += int(k)
+    K = offset
+    G = np.zeros((K, K), dtype=np.float64)
+    for ci in cols:
+        for cj in cols:
+            np.add.at(G, (ci, cj), 1.0)
+    U = np.zeros((T, K), dtype=np.float64)
+    for ci in cols:
+        np.add.at(U, (t_idx, ci), 1.0)
+    n = m.sum(1).astype(np.float64)
+    keep = n > 0
+    G -= (U[keep] / n[keep, None]).T @ U[keep]
+    return G

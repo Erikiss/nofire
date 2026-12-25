@@ -20,6 +20,9 @@ die aus den Lücken folgen, stehen in [`entscheidungen.md`](entscheidungen.md).
 - **Daten:** Die VPD-Arbeit nutzt `danbraunai/pile-uncopyrighted-tok-shuffled`, eine tokenisierte,
   gemischte Fassung von `monology/pile-uncopyrighted`. Beides ist abrufbar. Wirklich ungesehenen Text
   gibt es für Pythia in keiner dieser Quellen sicher (Abschnitt 7).
+- **Eine Zahl der Quelle lässt sich am nativen Modell nicht nachstellen** (Abschnitt 9): In Schicht 12
+  von Qwen3-1.7B zählen wir auf 24 Dokumenten rund 30 000 starke Links, die Quelle nennt 3 935. Das ist
+  vor jedem Training gemessen und hängt an keiner unserer Annahmen zum Rezept. Die Ursache ist offen.
 
 ## 1 Wie geprüft wurde
 
@@ -353,8 +356,8 @@ q und k pro Head vor der Rotation. Mit 256 Neuronen pro Head ergibt die Paramete
 
 ## 8 Selbst geprüft und nur berichtet
 
-**Von mir im Volltext nachgeschlagen oder selbst gemessen:** alle Zahlen der Tabellen 1, 2 und 7, die
-oben stehen; die Sätze zu Architektur, Deckel, lokalem Trainingsziel, Vergleichsaufbau, starker
+**Von mir im Volltext nachgeschlagen oder selbst gemessen:** alle Zahlen aus Abschnitt 9; alle Zahlen
+der Tabellen 1, 2 und 7, die oben stehen; die Sätze zu Architektur, Deckel, lokalem Trainingsziel, Vergleichsaufbau, starker
 Verbindung und allen Definitionen aus 2.3; Initialisierung, K-Pinning, Optimierer und Lernratenplan;
 bei VPD der Satz zur Dichte 96,7 % und 99,8 %, das Trainingskorpus, die beteiligten Heads und der
 Datensatzname am Tag `vpd-paper`; Titel, Autoren und Daten von SPD, Sun u. a. und der Centered J-Lens;
@@ -373,3 +376,44 @@ Die Bias-Normen aus Abschnitt 6 hat ein Prüfer unabhängig von mir mit denselbe
 **Nicht prüfbar von hier:** die Vorarbeiten aus dem Auftrag (das Repo mit der stabilen Logit-KL, der
 Lauf `20261001_nachbarn`, der Drive-Ordner). Sie sind laut Auftrag keine Voraussetzung und wurden nicht
 verwendet.
+
+## 9 Starke Links in Qwen3-1.7B: eine Zahl, die sich nicht nachstellen lässt
+
+Die Quelle definiert (Anhang „Measuring sparsity and credit concentration“): „We evaluate credit and
+cancellation on 3,935 strong attention links across 24 held-out documents of 1,024 tokens each. We
+include every link where an attention head in the original model assigns at least 30% of its attention
+weight to a non-sink key position s>0, at a query position t≥32.“ Die Definition hängt nur am nativen
+Modell und am Text, nicht am Rezept. Sie lässt sich also ohne Training prüfen.
+
+Eigene Messung (25.12.2026, CPU, float32, natives Qwen3-1.7B in Revision
+`70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`, unsere Auswertungsdokumente im Fenster ab Position 0, alle
+16 Query-Heads):
+
+| Was | starke Links auf 24 Dokumenten |
+|---|---|
+| Quelle, Schicht 12 | 3 935 |
+| Schicht 12, Dokumente 1 bis 24 | 29 568 |
+| Schicht 12, Dokumente 25 bis 48 | 30 435 |
+| Schicht 10, 11, 13, 14 (Dokumente 1 bis 24) | 61 339, 93 996, 59 110, 45 042 |
+| Schicht 12 mit vorangestelltem `<|endoftext|>` | 127 243 |
+| Schicht 12 mit vorangestelltem `<|im_start|>` | 29 494 |
+
+Was damit ausgeschlossen ist:
+
+- **Ein Fehler im Adapter.** Der nachgebaute Vorwärtslauf reproduziert die Logits des Modells (relative
+  Abweichung 3e-6).
+- **Eine andere Zählweise der Schicht.** Die Nachbarschichten haben mehr starke Links, nicht weniger.
+- **Ein Starttoken.** Mit `<|endoftext|>` davor sinkt das mittlere Gewicht auf Position 0 von 0,39 auf
+  0,22, und die Zahl starker Links steigt auf das Vierfache. `<|im_start|>` ändert fast nichts.
+- **Links auf die eigene oder die vorherige Position.** Von den 29 568 Links zeigen 2 579 auf die
+  eigene Position und 6 299 auf die vorherige. Ohne beide bleiben 20 690.
+
+Die Links verteilen sich ungleich auf die Heads (48 Dokumente): 3 748, 7 559, 5 229, 7 206, 2 140,
+9 574, 3 739, 42, 648, 53, 7 270, 2 473, 3 032, 2 040, 3 503, 1 747. Ein einzelner Head hat so viele
+wie die Quelle für die ganze Schicht nennt.
+
+Offen bleibt die Ursache. Möglich sind andere Texte (die Quelle nennt ihre Dokumente nicht), eine
+Auswahl von Links oder Heads, die im Text nicht steht, oder eine Vorverarbeitung, die wir nicht kennen.
+Folgen für uns: Cancellation und n80 sind Mediane über starke Links; eine andere Link-Menge kann sie
+verschieben. Die Kalibrierung vergleicht deshalb nur Größenordnungen, berichtet die Zahl starker Links
+je 24 Dokumente und macht sie nicht zum Kriterium (Präregistrierung, Abschnitt 10).

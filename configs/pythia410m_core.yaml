@@ -1,0 +1,176 @@
+# Main grid of the experiment (docs/praeregistrierung.md): 16 arms x 3 seeds on one layer of
+# Pythia-410m; every arm makes one pass over 100 M tokens (6103 steps of 16 x 1024 tokens).
+#
+#   dauerfeuer run-all --config configs/pythia410m_core.yaml --out <output root>
+#
+# Still open in this file (a run directory refuses a changed config, so settle both before the
+# first run with it):
+#   * model.layer         placeholder until the characterisation run has fixed the layer
+#                         (configs/pythia410m_characterize.yaml)
+#   * lr_scale, cap_coef  of the arms, chosen by the pilot (configs/pythia410m_pilot.yaml); until
+#                         then every arm uses train.lr and train.cap_coef as they stand here
+#
+# Marks used in the comments of all config files:
+#   VERIFIED     checked on 2026-12-25 against the Hugging Face hub, or counted on that day on the
+#                files of the pinned dataset revision
+#   SOURCE       recipe or definition of the source (Goodfire, "Neuron-Based Attention Might Just
+#                Work"), as recorded in docs/quellenpruefung.md and docs/entscheidungen.md
+#   ASSUMPTION:  the source does not give the value, or the statement could not be checked; what
+#                the source did may differ
+#   no mark      a decision of this experiment (reasons in docs/entscheidungen.md)
+
+name: pythia410m_core
+
+model:
+  # VERIFIED: public, not gated; 24 layers, d_model 1024, 16 heads of dimension 64.
+  name: EleutherAI/pythia-410m
+  # 0-indexed block whose query and key maps are replaced.
+  layer: 8  # PLACEHOLDER until the characterisation run fixes the layer (see docs/entscheidungen.md)
+  # null = branch main, the final checkpoint. VERIFIED: main was commit
+  # 9879c9b5f8bea9051dcb0e68dff21493d67e9d4f; its pytorch_model.bin is the file of revision step143000
+  # (same sha256). Its model.safetensors, the file transformers prefers, stores float16 (911 MB) where
+  # step143000 stores float32 (1,621 MB); that both hold the same values is the statement of
+  # docs/quellenpruefung.md, section "Modelle", and was not checked for this file.
+  revision: null
+
+data:
+  # ASSUMPTION: the source does not name the training data of its method comparison; we take The Pile
+  # without its five copyrighted subsets (Books3, BookCorpus2, OpenSubtitles, YTSubtitles, OWT2).
+  # VERIFIED: public, not gated; every record is {"text": str, "meta": {"pile_set_name": str}}.
+  dataset: monology/pile-uncopyrighted
+  # VERIFIED: the commit of branch main (last change 2023-08-31).
+  revision: 3be90335b66f24456a5d6659d9c8d208c0357119
+  # The two files below are the validation and the test file of The Pile without the five subsets
+  # (docs/quellenpruefung.md, section "Daten"). VERIFIED: the dataset holds them next to its 30 training
+  # files train/00.jsonl.zst ... train/29.jsonl.zst; its card says no more than "a copy of The Pile"
+  # without the five subsets.
+  # ASSUMPTION: Pythia has not seen this text. It is not guaranteed, because The Pile holds
+  # duplicates (docs/entscheidungen.md, section "Daten"). What has to hold is that the neurons are not
+  # measured on text they were trained on: prepare-data passes over every held-out document that is
+  # an exact copy of a document of the training pool and lists it in the manifest (text_separation).
+  # Near-duplicates are not found.
+  #
+  # Training pool. VERIFIED: 338,045,152 bytes, 179,996 documents,
+  # sha256 db5e5d1532bf8dc33a6589b50ecba1a8c96f7b4b9cb343d168e603c393007c26.
+  # The pool of 100 M tokens is the first 70,554 documents.
+  train_files: [val.jsonl.zst]
+  # Evaluation documents and held-out stream. VERIFIED: 337,771,483 bytes, 180,378 documents,
+  # sha256 a6cafe820e9c350af95b57ec75d35d7c8b479de2eb87caabe6fb6b567e639c3a. The 200 evaluation
+  # documents are found among the first 1,385 documents, the held-out stream is the 149 documents
+  # after them. Two of these 1,534 documents are exact copies of a document of the training pool
+  # (documents 32 and 597, both far shorter than 2,048 tokens) and are passed over.
+  # Counted on 2026-12-25 for docs/quellenpruefung.md, section "Daten", not recounted for this file:
+  # 254,282,338 Pythia tokens, 23,578 documents with at least 2,048 tokens.
+  eval_files: [test.jsonl.zst]
+  text_column: text
+  # null = the EOS token of the tokenizer. VERIFIED for Pythia: <|endoftext|>, id 0.
+  # Documents are tokenised without special tokens (no BOS) and each is followed by one separator.
+  separator_token: null
+  streaming: false  # download both files once into the Hugging Face cache
+  allow_short: false  # a source that runs out is an error
+  seq_len: 1024
+  train_tokens: 100000000  # SOURCE: 100 M training tokens. 97,656 sequences; one pass is one run
+  stream_val_seqs: 256  # held-out packed stream for everything fitted after training (budgets, means, regressions)
+  eval_docs: 200  # the source evaluates on 24 documents; a bootstrap over documents needs more
+  eval_min_tokens: 2048  # documents are stored from their first token; long enough for the windows below
+  eval_offsets: [0, 512, 1024]  # window starts inside a document; 0 is the primary window
+  tag: ""  # name of the pool directory; empty = derived from dataset, model, seq_len and train_tokens
+
+# Every arm has 2 x d_head = 128 neurons per head and side (SOURCE) unless extra_neurons says more.
+# rate_cap 0.07 is the per-neuron cap of the source (SOURCE: hinge on firing rates above 7 %).
+#
+# Capacity arithmetic (Pythia-410m, per head and side): one neuron has d_model + 1 + d_head =
+# 1024 + 1 + 64 = 1089 parameters (encoder row, threshold, decoder row). The dense path of rank r has
+# d_head + r * (d_model + d_head) = 64 + 1088 r parameters, i.e. 64 / 1152 / 2240 / 4416 / 8768 for
+# r = 0 / 1 / 2 / 4 / 8. The capacity controls K0 / K1 / K2 / K4 / K8 get the smallest number of whole
+# neurons that covers this: 1 / 2 / 3 / 5 / 9 (1089 / 2178 / 3267 / 5445 / 9801 parameters). A control
+# therefore never has fewer parameters than its path arm and less than one neuron more than needed.
+arms:
+  - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
+  - {name: A3, rate_cap: 0.07, static_bias: true, role: "Arm 3: cap + static bias in q and k"}
+  - {name: A4r1, rate_cap: 0.07, static_bias: true, dense_rank: 1, role: "Arm 4: cap + bias + rank-1 path"}
+  - {name: A4r2, rate_cap: 0.07, static_bias: true, dense_rank: 2, role: "Arm 4: rank 2"}
+  - {name: A4r4, rate_cap: 0.07, static_bias: true, dense_rank: 4, role: "Arm 4: rank 4"}
+  - {name: A4r8, rate_cap: 0.07, static_bias: true, dense_rank: 8, role: "Arm 4: rank 8"}
+  - {name: K0, rate_cap: 0.07, extra_neurons: 1, role: "capacity control for Arm 3 (+1 neuron >= 64 parameters)"}
+  - {name: K1, rate_cap: 0.07, extra_neurons: 2, role: "capacity control for rank 1 (+2 neurons)"}
+  - {name: K2, rate_cap: 0.07, extra_neurons: 3, role: "capacity control for rank 2 (+3 neurons)"}
+  - {name: K4, rate_cap: 0.07, extra_neurons: 5, role: "capacity control for rank 4 (+5 neurons)"}
+  - {name: K8, rate_cap: 0.07, extra_neurons: 9, role: "capacity control for rank 8 (+9 neurons)"}
+  - {name: A1c5, rate_cap: 0.05, role: "threshold control: per-neuron cap 5 %"}
+  - {name: LIN, activation: identity, init: random, rate_cap: null, role: "known answer: linear refit without ReLU"}
+  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side <= Arm 1)"}
+  - {name: A2c5, rate_cap: null, budget_from: A1c5, init_rate: 0.05, role: "threshold control: budget from the 5 % arm"}
+  - {name: A2dense, rate_cap: null, budget_from: A1, init: ica_identity, budget_ramp_frac: 0.3, role: "hysteresis control: budget arm started dense"}
+
+seeds: [0, 1, 2]
+
+# Every key of the train and eval sections, written out so that this file documents the run. The
+# values are the dataclass defaults except train.ckpt_every and train.prefix_autocast.
+train:
+  batch_seqs: 16  # ASSUMPTION: 16 x 1024 tokens per step; the firing rates of the cap are taken over this batch
+  lr: 1.0e-3  # ASSUMPTION: learning rate of encoder, decoder and low-rank maps, times the lr_scale of the arm
+  lr_vec: null  # learning rate of thresholds, gains and the static bias; null = lr
+  betas: [0.9, 0.99]  # ASSUMPTION: AdamW settings are ours, the source trains with another optimiser
+  weight_decay: 0.0  # ASSUMPTION: see betas
+  warmup_frac: 0.02  # SOURCE: 2 % warm-up
+  decay_start_frac: 0.75  # SOURCE: flat until 75 % of the steps, then 1/sqrt(step) decay with a (1 - sqrt(u)) cooldown
+  w_pattern: 1.0  # ASSUMPTION: weight of KL(native pattern || replacement pattern) in the local objective
+  w_output: 1.0  # ASSUMPTION: weight of the normalised squared error of the attention output
+  cap_coef: 10.0  # ASSUMPTION: coefficient of the firing-rate hinge; the pilot chooses it per arm family
+  retract: true  # encoder and decoder keep their initial Frobenius norm per head (the sphere of the recipe)
+  grad_clip: 1.0  # ASSUMPTION: see betas
+  # dtype of the frozen prefix on GPU while training (target layer, targets and losses are float32, and
+  # every measurement runs in float32). float16 is the precision Pythia was trained in. In the
+  # measurement recorded in docs/entscheidungen.md, section "Messung", a bfloat16 prefix moved the
+  # input of the target layer by 0.7 to 0.9 % of its norm, a float16 prefix by 0.08 to 0.10 %.
+  prefix_autocast: float16
+  calib_seqs: 128  # training sequences behind ICA basis, quantile thresholds and gains of a seed
+  calib_min_pos: 16  # SOURCE: the ICA leaves out the first 16 tokens
+  ckpt_every: 500  # steps between checkpoints (one holds all arms of a phase: several hundred MB)
+  log_every: 50
+  # deviation from the source (NorMuonH), see docs/entscheidungen.md,
+  # section "Das Rezept: übernommen, offen, gefüllt"
+  optimizer: adamw
+  max_steps: null  # null = one pass over the pool: 97,656 sequences // 16 = 6103 steps
+  pin_momentum: 0.05  # SOURCE: momentum of the running statistics of the key pinning
+
+eval:
+  batch_docs: 8  # documents per forward pass of a measurement
+  link_min_weight: 0.30  # SOURCE: strong link = the native head puts at least 30 % of its weight ...
+  link_min_query_pos: 32  # SOURCE: ... at a query position t >= 32 ...
+  link_exclude_key0: true  # SOURCE: ... on a key position s > 0 (position 0 is the sink)
+  dense_thresholds: [0.10, 0.20, 0.50]  # firing rates from which a neuron counts as dense (0.10 and 0.50: robustness)
+  dense_primary: 0.20  # SOURCE: dense = firing rate >= 20 %
+  early_pos_edges: [32, 128]  # position strata [0, 32), [32, 128), [128, 1024)
+  max_links_per_head_doc: 400  # stored per-link records per head and document (averages use all links)
+  neighbor_sets: 40  # random sets of sparse neurons per dense block (neighbour control)
+  neighbor_sets_logits: 10  # of those, sets that also get a next-token measurement
+  neighbor_credit_tol: 0.10  # relative tolerance when matching the credit of a dense block
+  rrr_ranks: [1, 2, 4, 8]  # ranks of the reduced-rank regression that replaces a dense block
+  rrr_ridge: 1.0e-6  # relative ridge of that regression
+  cluster_cos: 0.9  # decoder cosine from which neurons count as one "shard" cluster
+  noise_batch_sizes: [8, 5]  # two batch compositions of the same model (noise floor)
+  max_link_records: 1500000  # per-link records kept per arm
+  link_chunk: 256  # links per chunk of the pair-credit computation
+  block_docs: 48  # documents of the logit-block analysis and of the subspace comparison
+  char_docs: 64  # documents of the native head characterisation
+  paircheck_links: 200  # strong links probed by the pair-or-co-activation control
+  paircheck_resamples: 8  # replacement tokens per probed link
+  bootstrap_reps: 10000  # resamples of the bootstrap over documents
+  bootstrap_seed: 0
+
+# Role of each arm in the confirmatory analysis (docs/praeregistrierung.md, sections "Aufbau" and
+# "Primäre Endpunkte und Bedingungen"). Loading the config fails if an arm is not structurally what
+# its role says.
+design:
+  cap: A1
+  budget: A2
+  budget_dense_start: A2dense
+  bias: A3
+  path: {1: A4r1, 2: A4r2, 4: A4r4, 8: A4r8}  # rank of the linear map -> arm
+  capacity: {0: K0, 1: K1, 2: K2, 4: K4, 8: K8}  # rank of the path it controls for (0: the bias arm) -> arm
+  linear: LIN
+  alt_cap: A1c5
+  alt_budget: A2c5
+  calibration: qwen3_calibration  # experiment whose report holds the calibration (configs/qwen3_calibration.yaml)

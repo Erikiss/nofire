@@ -1,0 +1,45 @@
+# Native head characterisation of Pythia-410m: all layers are measured, no arm is trained.
+# Its result fixes model.layer of configs/pythia410m_core.yaml
+# (docs/praeregistrierung.md, section "Wahl der Schicht").
+#
+#   dauerfeuer prepare-data --config configs/pythia410m_characterize.yaml --out <output root>
+#   dauerfeuer characterize --config configs/pythia410m_characterize.yaml --out <output root>
+#
+# Why this is a file of its own: a run directory refuses a changed config, and the layer of the
+# core config is fixed only AFTER the characterisation. Model and data section are those of the
+# core config, so that both experiments use the same prepared token pool.
+#
+# Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml,
+# which also holds the details behind the short comments below.
+
+name: pythia410m_characterize
+
+model:
+  name: EleutherAI/pythia-410m  # VERIFIED: public, not gated; 24 layers, d_model 1024, 16 heads of dimension 64
+  layer: 8  # irrelevant for this run (all layers are measured); kept equal to the core config
+  revision: null  # branch main, the final checkpoint
+
+data:
+  dataset: monology/pile-uncopyrighted  # ASSUMPTION: the source does not name its training data
+  revision: 3be90335b66f24456a5d6659d9c8d208c0357119  # VERIFIED: commit of branch main
+  train_files: [val.jsonl.zst]  # VERIFIED: 338,045,152 bytes, 179,996 documents
+  eval_files: [test.jsonl.zst]  # VERIFIED: 337,771,483 bytes, 180,378 documents
+  text_column: text
+  separator_token: null  # the EOS token of the tokenizer (VERIFIED: <|endoftext|>, id 0)
+  streaming: false
+  allow_short: false
+  seq_len: 1024
+  train_tokens: 100000000  # SOURCE: 100 M training tokens
+  stream_val_seqs: 256
+  eval_docs: 200
+  eval_min_tokens: 2048
+  eval_offsets: [0, 512, 1024]
+  tag: ""
+
+# The config format needs an arm; the characterisation trains none.
+arms:
+  - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
+
+seeds: [0]
+
+# train and eval: the dataclass defaults (eval as written out in configs/pythia410m_core.yaml).

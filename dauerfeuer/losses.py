@@ -45,17 +45,27 @@ def firing_rates(fired: torch.Tensor) -> torch.Tensor:
 
 
 def cap_hinge(rates: torch.Tensor, bias: torch.Tensor, cap: float) -> torch.Tensor:
-    """Per-neuron cap.  ``rates`` ``[H, M]`` (no grad needed), ``bias`` ``[H, M]`` (the
-    threshold parameter that carries the straight-through gradient)."""
+    """Per-neuron cap ``sum_j relu(r_j - cap)^2``.  ``rates`` ``[H, M]`` (hard firing rates;
+    no gradient needed); ``bias`` ``[H, M]``: the tensor that carries the straight-through
+    gradient, ``d r_st / d bias := 1``.  Pass the mean pre-activation of each neuron over the
+    tokens of the batch (``pre.mean((0, 1))``): that is the identity straight-through
+    estimator of ``r_j = mean_t 1[pre_jt > 0]``, whose gradient reaches the threshold and the
+    encoder weights (along the batch mean of the input).  Passing the threshold parameter
+    alone leaves the weights free to rebuild the offset through the input mean."""
     r_st = rates.detach() + (bias - bias.detach())
     return torch.relu(r_st - cap).pow(2).sum()
 
 
-def budget_hinge(rates: torch.Tensor, bias: torch.Tensor, budget: torch.Tensor) -> torch.Tensor:
-    """Cap on the mean firing rate per head.  ``budget`` has shape ``[H]``."""
+def budget_hinge(rates: torch.Tensor, bias: torch.Tensor, budget: torch.Tensor,
+                 two_sided: bool = False) -> torch.Tensor:
+    """Budget on the mean firing rate per head: ``sum_h m * relu(rbar_h - budget_h)^2``, or
+    with ``two_sided`` ``sum_h m * (rbar_h - budget_h)^2`` (the mean rate is held AT the
+    budget, from above and from below).  ``rates``, ``bias`` as in :func:`cap_hinge`
+    (``[H, M]``), ``budget`` ``[H]``, ``m`` = neurons per head."""
     m = rates.shape[-1]
     rbar_st = rates.detach().mean(-1) + (bias - bias.detach()).mean(-1)
-    return (m * torch.relu(rbar_st - budget).pow(2)).sum()
+    gap = rbar_st - budget
+    return (m * (gap if two_sided else torch.relu(gap)).pow(2)).sum()
 
 
 def budget_at(step: int, total_steps: int, target: torch.Tensor, start: torch.Tensor,

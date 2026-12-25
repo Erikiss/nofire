@@ -1,0 +1,76 @@
+# Smoke test of the whole chain on CPU: a tiny model, a tiny token pool read over HTTP, 8 training
+# steps. It shows that every stage runs and that the files fit together; its numbers mean nothing.
+#
+#   dauerfeuer run-all --config configs/smoke_pythia70m.yaml --out <output root>
+#
+# Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml.
+
+name: smoke_pythia70m
+
+model:
+  name: EleutherAI/pythia-70m  # VERIFIED: public, not gated; 6 layers, d_model 512, 8 heads of dimension 64
+  layer: 3  # 0-indexed block
+  revision: null  # branch main, the final checkpoint
+
+data:
+  dataset: monology/pile-uncopyrighted  # ASSUMPTION: the source does not name its training data
+  revision: 3be90335b66f24456a5d6659d9c8d208c0357119  # VERIFIED: commit of branch main
+  train_files: [val.jsonl.zst]  # VERIFIED: 338,045,152 bytes, 179,996 documents
+  eval_files: [test.jsonl.zst]  # VERIFIED: 337,771,483 bytes, 180,378 documents
+  text_column: text
+  separator_token: null  # the EOS token of the tokenizer (VERIFIED: <|endoftext|>, id 0)
+  streaming: true  # read only the beginning of each file over HTTP instead of downloading 338 MB twice
+  allow_short: false
+  seq_len: 128
+  train_tokens: 8192  # 64 sequences
+  stream_val_seqs: 12
+  eval_docs: 8
+  eval_min_tokens: 384
+  eval_offsets: [0, 128, 256]
+  tag: ""
+
+# One arm of every kind, defined as in configs/pythia410m_core.yaml. 128 neurons per head and
+# side; K2 covers the rank-2 path of this model as well (3 x 577 = 1731 >= 64 + 2 x 576 = 1216).
+arms:
+  - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
+  - {name: A3, rate_cap: 0.07, static_bias: true, role: "Arm 3: cap + static bias in q and k"}
+  - {name: A4r2, rate_cap: 0.07, static_bias: true, dense_rank: 2, role: "Arm 4: rank 2"}
+  - {name: K2, rate_cap: 0.07, extra_neurons: 3, role: "capacity control for rank 2 (+3 neurons)"}
+  - {name: LIN, activation: identity, init: random, rate_cap: null, role: "known answer: linear refit without ReLU"}
+  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side <= Arm 1)"}
+  - {name: A2dense, rate_cap: null, budget_from: A1, init: ica_identity, budget_ramp_frac: 0.3, role: "hysteresis control: budget arm started dense"}
+
+seeds: [0, 1]
+
+# Everything not listed is the dataclass default (written out in configs/pythia410m_core.yaml).
+train:
+  batch_seqs: 8  # 8 x 128 tokens per step
+  max_steps: 8  # one pass over the 64 sequences
+  ckpt_every: 4
+  log_every: 2
+  calib_seqs: 16
+  prefix_autocast: float32
+  lr: 1.0e-3
+
+eval:
+  batch_docs: 4
+  link_min_query_pos: 32
+  early_pos_edges: [32, 64]  # position strata [0, 32), [32, 64), [64, 128)
+  neighbor_sets: 4
+  neighbor_sets_logits: 2
+  block_docs: 4
+  char_docs: 4
+  paircheck_links: 12
+  paircheck_resamples: 2
+  bootstrap_reps: 500
+  noise_batch_sizes: [4, 3]
+
+# The same roles as in the main grid, so that the report applies the decision rule here too.
+design:
+  cap: A1
+  budget: A2
+  budget_dense_start: A2dense
+  bias: A3
+  path: {2: A4r2}
+  capacity: {2: K2}
+  linear: LIN

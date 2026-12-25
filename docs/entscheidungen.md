@@ -45,9 +45,9 @@ Warmup, Plateau bis 75 %, 1/√Schritt, am Ende (1 − √u)“.
 
 | Offen in der Quelle | Gefüllt mit | Status |
 |---|---|---|
-| Koeffizient der Deckel-Loss | `cap_coef`, gewählt nach der vorab festgelegten Pilot-Regel (Präregistrierung, Abschnitt 9): unter den Einstellungen, bei denen der Deckel auf zurückgehaltenen Daten hält, die mit dem kleinsten zurückgehaltenen Trainingsziel | **[Annahme]**, Regel vorab fixiert |
+| Koeffizient der Deckel-Loss | `cap_coef`, gewählt nach der vorab festgelegten Pilot-Regel (Präregistrierung, Abschnitt 10): unter den Einstellungen, bei denen der Deckel auf zurückgehaltenen Daten hält, die mit dem kleinsten zurückgehaltenen Trainingsziel | **[Annahme]**, Regel vorab fixiert |
 | Zählregel für „feuert“ | Aktivierung > 0 | **[Annahme]**; die Quelle legt sie nahe (Schwelle am 93. Perzentil „so neurons start right at the target 7% firing rate“), schreibt sie aber nicht aus |
-| Straight-Through-Ersatzgradient | Vorwärts die harte Rate; rückwärts fließt der Gradient nur in die Schwelle des Neurons, mit ∂r_j/∂b_j := 1 | **[Annahme]** |
+| Straight-Through-Ersatzgradient | Vorwärts die harte Rate; rückwärts die Identität über die Voraktivierung: ∂r_j/∂pre_jt := 1/N für jeden der N Tokens des Batches. Der Gradient erreicht damit Schwelle und Gewichte (entlang des Batch-Mittels der Eingabe) | **[Annahme]**. Die erste Fassung ließ ihn nur in die Schwelle fließen. Dann können die Gewichte den Versatz über den Mittelwert der Eingabe wieder aufbauen: In der Prüfung von Welle 1 lagen bei A1 auf dem kleinen NeoX-Testmodell am Ende 36 % der Query-Neuronen über dem 1,15-Fachen des Deckels, mit Koeffizient 10 wie 100. Bei den Keys ändert sich fast nichts, weil die Standardisierung den Mittelwert ohnehin abzieht. |
 | Summe oder Mittel über Neuronen | Summe über alle Neuronen der Schicht | **[Annahme]** |
 | Form des lokalen Ziels | KL(natives Muster ‖ Ersatzmuster), gemittelt über Heads und Query-Positionen, plus normierter quadratischer Fehler des Attention-Outputs, Gewichte 1 : 1 | **[Annahme]** |
 | Lernrate, Batchgröße | Batch 16 Sequenzen × 1 024 Tokens; Lernrate über `lr_scale` nach der Pilot-Regel | **[Annahme]**, Regel vorab fixiert |
@@ -55,6 +55,17 @@ Warmup, Plateau bis 75 %, 1/√Schritt, am Ende (1 − √u)“.
 | Form des Gains | ein Skalar pro Head und Seite | **[Entscheidung]** Die Quelle schreibt d_a = g ⊙ D_a mit „per-head gains“; ob g Skalar oder Vektor ist, ist nicht entscheidbar. Die Funktionsklasse ist dieselbe, weil D frei auf seiner Sphäre liegt. |
 | Trainingsdaten des Vergleichs in Abschnitt 7 | The Pile ohne die fünf urheberrechtlich heiklen Teilmengen, siehe Abschnitt 4 | **[Annahme]**; die Quelle nennt keinen Datensatz |
 | Auswertungsdokumente | 200 zurückgehaltene Dokumente statt 24 | **[Entscheidung]** 24 Dokumente tragen kein Bootstrap über Dokumente. Für den Abgleich mit Tabelle 7 wird die Zahl starker Links auf 24 Dokumente umgerechnet. |
+| Zählweise der Schicht bei Qwen3 („layer 12“) | ab 0 gezählt | **[Annahme]**; die Quelle nennt die Zählweise nicht |
+
+**Pilot in zwei Stufen [Entscheidung]**: Lernraten-Faktor und Koeffizient der Hinge werden
+auf einem Raster von 3 × 3 Einstellungen bei 20 % des Trainingsumfangs gewählt. Die
+Budget-Arme laufen erst, wenn der Deckel-Arm gewählt ist, und nehmen alle dessen Budget.
+Nähme jeder Budget-Arm das Budget des Deckel-Arms seiner eigenen Einstellung, hätte die
+Einstellung mit dem schwächsten Deckel das lockerste Budget und damit das kleinste
+Trainingsziel; die Wahl nach dem kleinsten Trainingsziel fiele dann auf sie, aus dem falschen
+Grund. Budget-Arme dürfen eine andere Einstellung bekommen als die Arme mit
+Pro-Neuron-Deckel: Ein gemeinsamer Wert könnte A2 schlechter trainieren als A1 und die Lücke
+verkleinern.
 
 Eigene Zusätze, die die Funktion nicht ändern **[Entscheidung]**: Jedes Neuron wird so
 skaliert, dass seine Voraktivierung auf den Kalibrier-Tokens Varianz 1 hat. Arme mit
@@ -83,9 +94,18 @@ nötig, die Kontrolle ist also nie im Nachteil).
 
 **Budget [Entscheidung]**: gemessen mit den exportierten (gefalteten) Gewichten von A1 auf
 dem zurückgehaltenen Strom, pro Head und Seite. Die Hinge ist mit der Neuronenzahl
-skaliert, damit pro Neuron derselbe Druck wirkt wie beim Pro-Neuron-Deckel. Ob A2 am Ende
-tatsächlich gleich viele aktive Neuronen pro Token hat wie A1, ist eine eigene Kontrolle
-(Budget-Parität).
+skaliert, damit pro Neuron derselbe Druck wirkt wie beim Pro-Neuron-Deckel. Sie wirkt in
+beide Richtungen, m · (r̄_h − Budget_h)², und hält die mittlere Rate am Budget. Der Auftrag
+sagt „darf höchstens so hoch sein“, damit beide Arme pro Token gleich viele aktive Neuronen
+haben. Eine einseitige Hinge erreicht diesen Zweck nicht: Liegt die Rate einmal unter dem
+Budget, holt sie nichts zurück, und das Rauschen des Trainings drückt sie mit der Zeit nach
+unten. In der Prüfung von Welle 1 endeten die Budget-Arme auf den kleinen Testmodellen bei
+57 bis 74 % ihres Budgets. A2 hätte dann weniger aktive Neuronen als A1, und KL(A1) − KL(A2)
+unterschätzte den Preis des Deckels. Die einseitige Form ist in `losses.budget_hinge`
+erhalten (`two_sided=False`) und lässt sich für alle Budget-Arme mit einer Zeile der
+Konfiguration wählen. Ob A2 am Ende tatsächlich gleich viele aktive Neuronen pro Token hat
+wie A1, bleibt eine eigene Kontrolle (Budget-Parität, und für „widerlegt“ bei E2 mindestens
+95 %).
 
 **A2dense [Entscheidung, Zusatz zum Auftrag]**: A2 startet wie A1 mit allen Neuronen bei
 7 %. Ob von dort Dauerfeuer entsteht, könnte an der Optimierung liegen und nicht am Ziel.
@@ -113,16 +133,38 @@ beiden umgegangen wird.
   drei der dreißig Trainingsdateien (nicht von mir wiederholt). Für die Fragestellung zählt
   das nicht, weil gemessen wird, wie treu der Ersatz dem nativen Modell auf demselben Text
   folgt, und nicht, wie gut Pythia generalisiert. Getrennt sein müssen Trainings- und
-  Messtext der Neuronen; das prüft `prepare-data` und schreibt es ins Manifest.
+  Messtext der Neuronen; das prüft `prepare-data` und schreibt es ins Manifest (Schlüssel
+  `text_separation`). Gefunden werden nur wortgleiche Kopien ganzer Dokumente; sie werden
+  ausgelassen. In den gebauten Pools sind das zwei Dokumente aus `test.jsonl.zst` (Nummer 32
+  mit 426 Pythia-Tokens und Nummer 597 mit einem Token). Beide sind zu kurz für ein
+  Auswertungsdokument und liegen vor dem letzten Auswertungsdokument, ändern also weder die
+  200 Auswertungsdokumente noch den zurückgehaltenen Strom.
 - **[gemessen am 25.12.2026]** `val.jsonl.zst`: 179 996 Dokumente, 255,7 M Pythia-Tokens.
   `test.jsonl.zst`: 180 378 Dokumente, 254,3 M Tokens, davon 23 578 Dokumente mit
   mindestens 2 048 Tokens. 100 M Trainingstokens sind also ohne Wiederholung gedeckt.
 - **[Entscheidung]** Drei getrennte Teile: Trainingspool (gepackter Strom, 97 656 Sequenzen
   zu 1 024 Tokens); 200 Auswertungsdokumente mit mindestens 2 048 Tokens, gespeichert ab
   ihrem ersten Token, gemessen in Fenstern ab Position 0, 512 und 1 024; zurückgehaltener
-  Strom (256 Sequenzen, Dokumente nach dem letzten Auswertungsdokument) für alles, was
-  nach dem Training angepasst wird (Budgets, Mittelwerte, Regressionen), damit nichts auf
-  den Dokumenten angepasst wird, auf denen berichtet wird.
+  Strom (256 Sequenzen) für alles, was nach dem Training angepasst wird (Budgets,
+  Mittelwerte, Regressionen), damit nichts auf den Dokumenten angepasst wird, auf denen
+  berichtet wird.
+- **Zurückgehaltener Strom [Entscheidung, geändert nach der Prüfung in Welle 1]**: die
+  nächsten 256 Dokumente mit mindestens 2 048 Tokens nach dem letzten Auswertungsdokument,
+  von jedem die ersten 1 024 Tokens, also dieselbe Auswahlregel und dasselbe Format wie das
+  primäre Fenster der Auswertungsdokumente. Die erste Fassung packte die 149 Dokumente nach
+  dem letzten Auswertungsdokument zu einem Strom. Die Prüfung der Daten fand: Ein einziges
+  Buch aus PG-19/Gutenberg (Dokument 1 451) lieferte 69 397 der 262 144 Tokens (26,5 %), die
+  fünf größten Dokumente 45,3 %, die effektive Zahl der Dokumente war 11,6. Unter den 200
+  Auswertungsdokumenten ist kein Gutenberg-Dokument. Mittelwerte und Regressionen der
+  Zerlegung wären also auf anderem Text angepasst worden als dem, auf dem sie gemessen
+  werden, und in Fenstern, die mitten im Dokument beginnen. Das hätte den Restschaden
+  der Ersatzstufen erhöht und E4 zum Nein verschoben, aus einem Grund, der nur im
+  Messaufbau liegt.
+- **[gemessen am 25.12.2026, aus den Manifesten]** Pythia-410m: Trainingspool aus den ersten
+  70 554 Dokumenten von `val.jsonl.zst`; die 200 Auswertungsdokumente liegen unter den ersten
+  1 385 Dokumenten von `test.jsonl.zst`. Qwen3-1.7B (anderer Tokenizer): Trainingspool aus
+  den ersten 69 865 Dokumenten, Auswertungsdokumente unter den ersten 1 406. Die Lage der
+  Dokumente des neuen zurückgehaltenen Stroms steht nach dem Neubau der Pools im Manifest.
 - **Einschränkung**: Dokumente mit mindestens 2 048 Tokens sind keine Zufallsstichprobe von
   The Pile (mehr PubMed Central, GitHub, FreeLaw, ArXiv). Die Zusammensetzung steht im
   Manifest des Pools.
@@ -146,6 +188,57 @@ Attention-KL). Was die Quelle nicht festlegt **[Entscheidung]**:
   3e-5 bis 6e-5 (einzelne Heads bis 1,3e-4); in float16 sind es 0,08 bis 0,10 % und 5e-7 bis
   8e-7. Die Verschiebung trifft alle Arme gleich, aber sie kostet in float16 nichts. Bei
   Qwen3 bleibt es bei BF16, dem Format, in dem das Modell veröffentlicht ist.
+- **Selbstprüfung des Adapters [Entscheidung, gemessen]**: Bewertet werden drei Teile. (1) Der
+  nachgebaute Attention-Block gibt mit den nativen Queries und Keys die Ausgabe der Bibliothek
+  wieder (relative Abweichung unter 2e-4). (2) Die Ausgabe der Bibliothek selbst, an derselben
+  Stelle wieder eingehängt, lässt die Logits unverändert (unter 2e-4; gemessen: bitgleich).
+  (3) Mit dem nachgebauten Block eingehängt liegt die Next-Token-KL unter 1e-6. Die frühere
+  Fassung verlangte stattdessen, dass die Logits mit dem nachgebauten Block um weniger als
+  2e-4 abweichen. Bei Qwen3-1.7B, Schicht 12, waren es 3e-6. Bei Pythia-410m ist das mit
+  float32 für keine Rechnung erreichbar, die nicht bitgleich mit der Bibliothek ist. Die
+  Messung (zwei Auswertungsdokumente zu 1 024 Tokens) zeigt, warum:
+
+  | Schicht | Attention-Ausgabe | Logits, nachgebaut | KN, nachgebaut | Logits, Rauschen gleicher Stärke | KN, Rauschen |
+  |---|---|---|---|---|---|
+  | 6 | 8,3e-6 | 5,0e-3 | 6,3e-9 | 4,8e-3 bis 4,9e-3 | 5,9e-9 bis 6,0e-9 |
+  | 8 | 6,7e-6 | 5,8e-3 | 6,1e-9 | 5,7e-3 bis 7,6e-3 | 5,8e-9 bis 6,2e-9 |
+  | 12 | 5,6e-6 | 5,6e-3 | 6,1e-9 | 5,0e-3 bis 5,1e-3 | 5,8e-9 bis 5,9e-9 |
+  | 17 | 6,8e-6 | 7,0e-3 | 4,6e-9 | 4,5e-3 bis 5,9e-3 | 4,6e-9 bis 4,7e-9 |
+
+  Angegeben ist jeweils die größte Abweichung relativ zum mittleren Betrag. „Rauschen gleicher
+  Stärke“ heißt: Auf die Ausgabe der Bibliothek kommt Gaußsches Rauschen mit dem RMS des
+  Unterschieds zwischen nachgebautem Block und Bibliothek, zwei Ziehungen. Ein Unterschied in
+  der Größe der float32-Rundung wird von den folgenden Schichten auf 5e-3 bis 7e-3 der Logits
+  verstärkt, ganz gleich, woher er kommt. Die relative Logit-Abweichung misst also die
+  Empfindlichkeit des Modells, nicht den Adapter. Sie wird mit dem Rauschvergleich berichtet
+  (`selfcheck.json`). Die Schranke 1e-6 für KN ist dieselbe wie bei der bekannten Antwort
+  „exakt“. Ein Fehler im Block oder im Einhängen fällt in Teil 1 oder 2 auf; die Tests prüfen,
+  dass jeder Teil allein anschlägt. Der erste Versuch der frühen Charakterisierung brach an der
+  alten Fassung ab (Schicht 8, Logits 5,8e-3, KN 6e-9).
+- **Anteil, den der relative Abstand erklärt [Entscheidung, gemessen]**: Modell
+  Logit(t, s) = f(t − s) + g(t), angepasst an die je Query zentrierten Logits, über Dokumente
+  zweifach kreuzvalidiert (`measure.cell_gram`, `measure.cv_r2_cells`). Die erste Fassung
+  passte „ein Mittelwert je Abstand“ direkt an die zentrierten Logits an. Das Zentrieren zieht
+  aber von jedem Abstandsprofil seinen Mittelwert über die Schlüssel der Query ab, und dieser
+  hängt von t ab. Ein Head, dessen Logits nur vom Abstand abhängen, bekam deshalb weniger
+  als 1, je breiter sein Profil, desto weniger. Gemessen mit T = 256, Query-Positionen ab 32,
+  ohne Rauschen: Vorgänger-Token 0,998; 5·exp(−d/20) 0,908; 5·exp(−d/200) 0,780;
+  −0,01·d 0,769; −log(1 + d) 0,849. Mit der Konstante je Query ergeben alle 1,000000.
+  Reines Rauschen ergibt −0,003, eine Hälfte Abstandsprofil und eine Hälfte Rauschen 0,50.
+  Die Tests rechnen das Verfahren gegen eine explizite Kleinste-Quadrate-Lösung nach
+  (`tests/test_distance_model.py`). Ohne die Korrektur hätte die Schichtwahl breite
+  Positions-Heads seltener als positionell gezählt. Die Charakterisierung wurde mit der
+  korrigierten Fassung neu gestartet.
+- **Inhaltliche Heads [Entscheidung]**: Ein Head zählt als inhaltlich, wenn auch Abstand und
+  absolute Schlüsselposition zusammen höchstens 10 % erklären (Modell f(t − s) + a(s) + g(t)).
+  Grund aus der Prüfung der Charakterisierung in Welle 1: Ein Head, der auf Schlüssel 1 schaut,
+  hat ein Abstands-R² von 0,007, einer, der auf die Schlüssel 1 bis 4 schaut, 0,021. Nach dem
+  Abstands-R² allein zählten solche Senken-Heads als inhaltlich und verschöben die Schichtwahl
+  zu Schichten mit vielen Senken. Bekannte Antworten in `tests/test_distance_model.py`: ein
+  Head mit fester Schlüsselposition hat Abstands-R² unter 0,1 und R²_pos = 1, reines Rauschen
+  R²_pos nahe 0. Die Charakterisierung schreibt außerdem ihre Rohstatistiken
+  (Summen je Abstand und je Schlüsselposition, Quadratsummen, Dokumente je Teil), damit jede
+  spätere Änderung dieses Modells ohne neuen Modelllauf nachgerechnet werden kann.
 - Primäres Fenster ist Position 0 bis 1 023 des Dokuments. Frühe Positionen werden
   getrennt ausgewiesen: [0, 32), [32, 128), [128, 1 024).
 - „Dicht“ wird mit den Feuerraten auf den Auswertungsdokumenten im primären Fenster
@@ -158,9 +251,27 @@ Attention-KL). Was die Quelle nicht festlegt **[Entscheidung]**:
   Reduced-Rank-Regression vom Rang 1, 2, 4, 8 auf den Schichteingang, dazu als Obergrenze
   die volle lineare Regression. Angepasst wird auf dem zurückgehaltenen Strom, gemessen
   auf den Auswertungsdokumenten. Schaden = KL(nativ ‖ verändert) − KL(nativ ‖ unverändert).
-- **Nachbarn [Entscheidung]**: 40 Zufallsmengen sparsamer Neuronen desselben Heads mit
-  gleichem Credit (Toleranz 10 %); dieselben Stufen, dieselben Maße. Wo keine passende
-  Menge existiert, wird das ausgewiesen und nicht erzwungen.
+  Für die Bedingungen werden die Blöcke aller Heads auf beiden Seiten zugleich ersetzt; nur
+  die Query-Seite und nur die Key-Seite werden daneben berichtet.
+- **Nachbarn [Entscheidung]**: 40 Ziehungen je Seed; eine Ziehung besteht aus je einer
+  Zufallsmenge sparsamer Neuronen für jeden dichten Block (gleicher Head, gleiche Seite);
+  dieselben Stufen, dieselben Maße. Ziel-Credit ist der Credit des Blocks, höchstens aber der
+  halbe Credit der sparsamen Neuronen des Heads, Toleranz 10 %. Die Obergrenze sorgt dafür,
+  dass noch zufällig gezogen wird: Eine Menge mit fast dem ganzen sparsamen Credit wäre fast
+  immer dieselbe. Gleicher Credit wie der Block ist damit nur möglich, solange der Block
+  höchstens ein Drittel des Credits seines Heads trägt; die Quelle berichtet ohne Deckel
+  dichte Anteile bis 97 %. Darüber ist die Vergleichsmenge kleiner als der Block. Das
+  erreichte Verhältnis wird je Block ausgewiesen. Ein Block, für den in weniger als der
+  Hälfte der Ziehungen eine Menge im Toleranzband gefunden wird, hat keine Vergleichsmenge.
+  Gezogen wird in zufälliger Reihenfolge, bis der Credit das Ziel erreicht, und genommen wird
+  die Menge, die dem Ziel am nächsten liegt. Die erste Fassung hörte auf, sobald der Credit in
+  das Toleranzband eintrat. Damit lagen die Mengen im Mittel 6 bis 10 % unter dem Ziel (Prüfung
+  der Zerlegung in Welle 1), was die Nachbarn systematisch harmloser gemacht hätte. Neuronen,
+  die auf den Dokumenten nie feuern, sind keine Kandidaten: Ihr Entfernen ändert nichts und
+  bläht nur die Mengen auf. Neuronen ohne Credit, die feuern, bleiben Kandidaten, ihre Zahl
+  wird je Menge ausgewiesen. Dass der Restschaden einer kleineren
+  Menge vergleichbar bleibt, ist eine **[Annahme]**: Verglichen wird der Restschaden relativ
+  zum eigenen Entfernungsschaden.
 - **Paar oder Gleichlauf [meine Lesart]**: Für eine Stichprobe starker Links und ihr
   stärkstes Neuronenpaar wird das Token an der Key-Position (und getrennt das an der
   Query-Position) durch ein anderes ersetzt, der Rest des Kontexts bleibt. Feuern beide
@@ -173,9 +284,21 @@ Attention-KL). Was die Quelle nicht festlegt **[Entscheidung]**:
 Die Koordinaten von q und k sind zwischen getrennt trainierten Armen nicht vergleichbar,
 nur die Logits sind es. Deshalb **[Entscheidung]**:
 
-- Entscheidend ist der Vergleich im Funktionsraum: der Kosinus der zentrierten Logit-Karten,
-  die der dichte Teil (Block aus Arm 2, Pfad aus Arm 4) auf denselben Dokumenten beiträgt,
-  pro Head und Seed-Paar. Die Schwellen dafür stehen in der Präregistrierung.
+- Entscheidend ist der Vergleich im Funktionsraum: Was trägt der dichte Teil (Block aus
+  Arm 2, Pfad aus Arm 3 oder 4) auf denselben Dokumenten zu den Attention-Logits bei? Die
+  Größe F ist eine Korrelation dieser Beiträge zwischen zwei Seeds. Gemittelt wird über die
+  Schlüsselpositionen mit dem nativen Attention-Muster als Gewicht, zentriert wird unter
+  demselben Gewicht, summiert über Query-Positionen und über die 16 Heads. Grund für das
+  Gewicht: Eine kleine Änderung δ der Logits ändert die Attention-KL in zweiter Ordnung um
+  die halbe Varianz von δ unter dem Attention-Muster. F misst also Übereinstimmung in genau
+  der Metrik, in der die Attention-KL Abweichungen zählt; ein ungewichteter Kosinus würde von
+  Schlüsselpositionen bestimmt, auf die der Head nie schaut. Grund für die Summe über Heads:
+  Ein Head mit kleinem dichtem Teil soll wenig zählen, ohne dass es eine Schwelle dafür
+  braucht.
+- F hat zwei bekannte Antworten. Der Beitrag aller Neuronen und des Pfads zusammen (F_voll)
+  muss zwischen Seeds hoch sein, weil alle Seeds dasselbe native Muster nachbilden; sonst
+  misst F nicht, was es soll, und kann nichts widerlegen. Und Zufallsmengen sparsamer
+  Neuronen (Nachbarn) geben den Wert, den ein beliebiger Teil derselben Größe erreicht.
 - Lese-Unterraum: kanonische Korrelationen der Lese-Richtungen unter der Kovarianz des
   Schichteingangs (unabhängig von der Basis innerhalb des Unterraums). Berichtet, geht aber
   nicht in die Entscheidungsregel ein.
@@ -185,10 +308,50 @@ nur die Logits sind es. Deshalb **[Entscheidung]**:
 
 ## 8. Rechenbudget
 
-Ungemessene Schätzung, siehe README. `dauerfeuer bench` misst den Durchsatz auf der
-Ziel-GPU in wenigen Minuten und rechnet auf das Raster hoch.
+Ungemessene Schätzung, siehe Präregistrierung, Abschnitt 12. `dauerfeuer bench` misst den
+Durchsatz auf der Ziel-GPU in wenigen Minuten und rechnet auf das Raster hoch.
 
-## 9. Abweichungen vom Auftrag
+## 9. Statistik und Entscheidungsregel
+
+Die Regeln stehen in der Präregistrierung (Abschnitte 4 bis 7). Hier die Gründe, soweit sie
+auf eigenen Rechnungen beruhen. Die Skripte liegen nicht im Repo; die Zahlen sind
+Simulationen mit normalverteiltem Seed-Rauschen oder lognormal verteilten Dokumentwerten und
+gelten nur unter diesen Annahmen.
+
+- **Seed-Kriterium [Entscheidung]**: Der Wortlaut des Auftrags („übersteigt die Streuung
+  zwischen Seeds desselben Arms“) ist bei drei Seeds ohne wahren Unterschied in etwa 29 % der
+  Vergleiche erfüllt (zweiseitig; 400 000 Ziehungen). Mit gleichem Vorzeichen in jedem Seed
+  und gepaartem t-Test auf dem 5-%-Niveau sind es etwa 4,3 %. Der Preis ist Macht: Einen
+  Unterschied von 3 Seed-Standardabweichungen erkennt das Kriterium mit drei Seeds in 51 %
+  der Fälle, einen von 5 in 85 %; mit fünf Seeds in 90 % und über 99 %.
+- **p-Wert [Entscheidung]**: Der größere aus Perzentil-p-Wert und Bootstrap-t-p-Wert. Holm
+  über 52 Tests verlangt p-Werte um 5 · 10⁻⁴. So weit im Rand ist der Perzentil-p-Wert bei
+  schiefen Dokumentwerten zu großzügig (bis 189 statt 4,8 von 10 000 bei lognormalen Werten
+  mit σ = 1,5), der Bootstrap-t-p-Wert bei Quotienten mit schwachem Nenner (bis 678 von
+  10 000). Der größere von beiden blieb in allen geprüften Fällen bei höchstens 60 von
+  10 000.
+- **Kleinster relevanter Effekt [Entscheidung]**: 10 %. Die Budget-Parität duldet bis zu 2 %
+  mehr aktive Neuronen; nach Tabelle 7 der Quelle (Schritt von 5 % auf 7 % Deckel) ist das
+  etwa 1 % KL wert. Eine Lücke soll deutlich darüber liegen, bevor sie ein Ja trägt.
+- **„Nicht gezeigt“ ist kein Nein [Entscheidung]**: Bei drei Seeds verfehlt das
+  Seed-Kriterium auch große Effekte oft. Ein Nein allein daraus wäre ein Ergebnis des
+  Messaufbaus. Deshalb verlangt jedes Nein eine belegte Verneinung, und deshalb gibt es
+  einen dritten Zustand.
+- **Eigene Seed-Klauseln in zwei Zeilen [Entscheidung]**: „In jedem Seed“ für jede einzelne
+  belegte Aussage machte ein Nein über E3 oder die Kapazität fast unerreichbar, weil dort
+  viele Aussagen zugleich gelten müssen (fünf Ränge, zwei Maße, drei Seeds). E3 verlangt die
+  Klausel deshalb nur für den Arm mit dem größten Rang, die Kapazität nur, dass in keinem
+  Seed ein Vorsprung die halbe Lücke erreicht.
+- **Familie mit fester Größe [Entscheidung]**: Die Holm-Korrektur rechnet immer mit der
+  geplanten Zahl von Tests. Gekürzte oder nicht rechenbare Tests bleiben in der Familie. So
+  macht eine Kürzung die übrigen Tests nie leichter.
+- **Linearität der Nachbarn [gerechnet]**: Für eine normalverteilte Voraktivierung bleibt
+  nach Mittelwert und bester linearer Näherung bei 7 % Feuerrate 76 % des Entfernungseffekts
+  übrig, bei 20 % 51 %, bei 50 % 18 %, bei 80 % 3 %. Ein Neuron, das oft feuert, ist schon
+  deshalb besser linear zu nähern. Der Vergleich mit den Nachbarn ist für die Ersetzbarkeit
+  deshalb schwach; er steht in der Präregistrierung unter den Grenzen.
+
+## 10. Abweichungen vom Auftrag
 
 | Abweichung | Grund |
 |---|---|
@@ -198,3 +361,13 @@ Ziel-GPU in wenigen Minuten und rechnet auf das Raster hoch.
 | zusätzliche Arme A2dense, A1c5, A2c5, K0, LIN | Kontrollen (Pfadabhängigkeit, Schwellen, Kapazität zu Arm 3, bekannte Antwort) |
 | Daten aus `monology/pile-uncopyrighted` statt aus VPDs tokenisiertem Datensatz | siehe Abschnitt 4 |
 | Die Quelle nennt auf der Key-Seite 26,9–97,3 % dichten Credit, der Auftrag 27–87 % | MOLT erreicht auf der Key-Seite 97,3 %; siehe Quellenprüfung |
+| Budget von beiden Seiten gehalten statt „höchstens“ | Zweck des Auftrags ist „gleich viele aktive Neuronen“; mit einseitiger Hinge lagen die Budget-Arme auf den Testmodellen bei 57–74 % des Budgets (Abschnitt 3). Entscheidung bei Erik. |
+| Arm 2 ist A2 (Start wie A1); A2dense ist Kontrolle | Der Auftrag beschreibt einen Budget-Arm. Der zweite Startpunkt prüft, ob das Ergebnis am Start hängt. |
+| Kalibrierung: kurzer Pilot mit neun Einstellungen, dann ein Lauf von Arm 1 | Der Auftrag verlangt einen Lauf; Koeffizient und Lernrate sind unbekannt und werden wie bei Pythia nach einer vorab festgelegten Regel gewählt, nicht nach der Nähe zu Tabelle 7. |
+| Kalibrierung gilt als bestanden innerhalb eines Faktors 10 | „Übereinstimmung in der Größenordnung“; außerhalb eines Faktors 3 steht ein Vorbehalt neben dem Urteil. |
+| Zahl starker Links bei Qwen3-1.7B: hier 29 568 und 30 435 je 24 Dokumente, in der Quelle 3 935 | Ursache offen (Quellenprüfung, Abschnitt 9). Die Zahl wird berichtet und ist kein Kriterium. |
+| Entscheidungsregel enger und weiter als der Wortlaut | Präregistrierung, Abschnitt 8, mit den Lesarten nach Wortlaut neben dem Urteil |
+| „Derselbe Unterraum“ wird als gleiche Funktion geprüft | Abschnitt 7 |
+| „Paar oder Gleichlauf“: Auslöser = Token an der Key-Position | Lesart, Abschnitt 6 |
+| Vorlauf im Training in float16 (Pythia) | Abschnitt 5 |
+| Pilot und Kalibrierung mit Seed 100 | getrennt von den Seeds des Hauptrasters, damit die Wahl der Einstellungen nicht auf denselben Läufen beruht wie das Ergebnis |

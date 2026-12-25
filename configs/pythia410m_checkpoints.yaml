@@ -1,0 +1,61 @@
+# TEMPLATE for the training checkpoints of Pythia-410m (exploratory,
+# docs/praeregistrierung.md, section "Explorativ"): Arm 1 and Arm 2, one seed, at one checkpoint
+# of the model.
+#
+#   dauerfeuer run-all --config configs/pythia410m_checkpoints.yaml --revision step98000 --out <output root>
+#
+# This ONE file serves every checkpoint: the command-line option --revision stepN replaces
+# model.revision and the _stepN suffix of the name, so that each checkpoint gets its own run
+# directory (pythia410m_ckpt_step98000 in the example). Without the option the file describes
+# step10000.
+#
+# VERIFIED: the model repository has the revisions step0, step1, step2, step4, ..., step512,
+# step1000, step2000, ..., step143000 (154 checkpoints) and main. The tokenizer files are the same
+# in all of them, and the token pool does not depend on the revision: every checkpoint uses the
+# pool of configs/pythia410m_core.yaml (same model name and data section).
+#
+# Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml,
+# which also holds the details behind the short comments below.
+
+name: pythia410m_ckpt_step10000
+
+model:
+  name: EleutherAI/pythia-410m  # VERIFIED: public, not gated; 24 layers, d_model 1024, 16 heads of dimension 64
+  layer: 8  # PLACEHOLDER until the characterisation run fixes the layer (see docs/entscheidungen.md)
+  revision: step10000  # VERIFIED: exists; replaced by --revision
+
+data:
+  dataset: monology/pile-uncopyrighted  # ASSUMPTION: the source does not name its training data
+  revision: 3be90335b66f24456a5d6659d9c8d208c0357119  # VERIFIED: commit of branch main
+  train_files: [val.jsonl.zst]  # VERIFIED: 338,045,152 bytes, 179,996 documents
+  eval_files: [test.jsonl.zst]  # VERIFIED: 337,771,483 bytes, 180,378 documents
+  text_column: text
+  separator_token: null  # the EOS token of the tokenizer (VERIFIED: <|endoftext|>, id 0)
+  streaming: false
+  allow_short: false
+  seq_len: 1024
+  train_tokens: 100000000  # SOURCE: 100 M training tokens
+  stream_val_seqs: 256
+  eval_docs: 200
+  eval_min_tokens: 2048
+  eval_offsets: [0, 512, 1024]
+  tag: ""
+
+# Arm 1 and Arm 2 as in configs/pythia410m_core.yaml; give them the lr_scale and cap_coef the pilot
+# chooses for the main grid.
+arms:
+  - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
+  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side <= Arm 1)"}
+
+seeds: [0]
+
+# As in configs/pythia410m_core.yaml; everything not listed is the dataclass default.
+train:
+  ckpt_every: 500  # steps between checkpoints (one holds all arms of a phase: several hundred MB)
+  log_every: 50
+  prefix_autocast: float16  # frozen prefix on GPU while training, as in the main grid (docs/entscheidungen.md, section "Messung")
+
+# The two arms are Arm 1 and Arm 2 of the main grid; one seed carries no confirmatory claim.
+design:
+  cap: A1
+  budget: A2

@@ -45,6 +45,38 @@ def test_budget_hinge_allows_dense_neurons_within_budget():
     assert float(losses.cap_hinge(rates, bias, 0.1)) == pytest.approx(0.64)
 
 
+def test_two_sided_budget_pulls_from_below():
+    rates = torch.tensor([[0.0, 0.0, 0.1, 0.1], [0.2, 0.2, 0.2, 0.2]])  # head means 0.05 and 0.2
+    bias = torch.zeros(2, 4, requires_grad=True)
+    budget = torch.tensor([0.1, 0.1])
+    assert float(losses.budget_hinge(rates, bias, budget)) == pytest.approx(4 * 0.1 ** 2)
+    two = losses.budget_hinge(rates, bias, budget, two_sided=True)
+    assert float(two) == pytest.approx(4 * (0.05 ** 2 + 0.1 ** 2))
+    two.backward()
+    # d/d bias_j = 2 (rbar - budget): the head under its budget is pushed up, the other down
+    assert torch.allclose(bias.grad[0], torch.full((4,), -0.1))
+    assert torch.allclose(bias.grad[1], torch.full((4,), 0.2))
+
+
+def test_identity_straight_through_reaches_the_weights_along_the_input_mean():
+    """With the mean pre-activation as the carrier of the straight-through gradient, an
+    over-cap neuron's weights get the gradient 2 (r - cap) * mean(x): the weights cannot
+    rebuild the offset that the hinge takes out of the threshold."""
+    torch.manual_seed(0)
+    N, d, H, M = 64, 6, 1, 3
+    x = torch.randn(N, d) + torch.tensor([2.0, -1.0, 0.0, 0.5, 0.0, 1.0])
+    W = torch.randn(H * M, d, requires_grad=True)
+    b = torch.zeros(H * M, requires_grad=True)
+    pre = (x @ W.T + b).view(1, N, H, M)  # [B, T, H, M]
+    rates = torch.tensor([[0.3, 0.05, 0.2]])
+    losses.cap_hinge(rates, pre.mean((0, 1)), 0.1).backward()
+    xbar = x.mean(0)
+    assert torch.allclose(W.grad[0], 2 * 0.2 * xbar, atol=1e-6)
+    assert W.grad[1].abs().max() == 0
+    assert torch.allclose(W.grad[2], 2 * 0.1 * xbar, atol=1e-6)
+    assert torch.allclose(b.grad, torch.tensor([0.4, 0.0, 0.2]), atol=1e-6)
+
+
 def test_budget_ramp():
     tgt, start = torch.tensor([0.05]), torch.tensor([0.5])
     assert float(losses.budget_at(0, 100, tgt, start, 0.0)) == pytest.approx(0.05)

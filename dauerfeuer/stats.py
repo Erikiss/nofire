@@ -1,4 +1,4 @@
-"""Statistics of the confirmatory analysis.
+"""Statistics of the confirmatory analysis (docs/praeregistrierung.md, section 4).
 
 Unit of resampling is the evaluation document.  All arms and seeds are measured on the same
 documents, so one set of resampled documents is shared by everything that is compared (paired
@@ -9,6 +9,12 @@ between arms exceeds the spread between seeds is a separate, explicit criterion
 Resampling is expressed through weights: replicate ``r`` gives document ``d`` the weight
 ``count_r(d) / n_docs``.  A mean over documents is then ``W @ x`` and a ratio of two means is
 the ratio of two such products, with the same ``W`` for numerator and denominator.
+
+Every confirmatory estimand on KL values and credit shares is a ratio of two means over
+documents (a mean is a ratio with denominator 1).  For those, :func:`estimate_ratio` reports
+the LARGER of two p-values, the percentile p-value and the bootstrap-t p-value: the percentile
+test alone is too liberal for right-skewed per-document values at the small levels a Holm
+family needs, the bootstrap-t test alone fails when the denominator is weakly established.
 """
 
 from __future__ import annotations
@@ -19,27 +25,48 @@ import numpy as np
 
 PASS, FAIL, UNCLEAR, NA = "pass", "fail", "unclear", "na"
 
+# two-sided 5 % critical values of Student's t for 1..30 degrees of freedom
+_T975 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+         2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
+         2.052, 2.048, 2.045, 2.042)
+
+
+def t_critical(df: int) -> float:
+    """Two-sided 5 % critical value of Student's t (normal value beyond 30 degrees of freedom)."""
+    if df < 1:
+        raise ValueError("need at least one degree of freedom")
+    return _T975[df - 1] if df <= len(_T975) else 1.960
+
 
 # --------------------------------------------------------------------------- bootstrap
 def bootstrap_weights(n_docs: int, reps: int, seed: int) -> np.ndarray:
-    """``[reps, n_docs]`` float64 weights of a document bootstrap (rows sum to 1)."""
+    """``[reps, n_docs]`` float64 weights of a document bootstrap (rows sum to 1).
+
+    Rows are drawn in order, in blocks of fixed size, so the first ``k`` rows do not depend on
+    ``reps``: a statistic that uses fewer replicates uses a prefix of the same draws."""
     if n_docs < 1 or reps < 1:
         raise ValueError("need at least one document and one replicate")
     rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n_docs, size=(reps, n_docs))
-    counts = np.zeros((reps, n_docs), dtype=np.float64)
-    np.add.at(counts, (np.arange(reps)[:, None], idx), 1.0)
-    return counts / n_docs
+    out = np.empty((reps, n_docs), dtype=np.float64)
+    block = 4096
+    for lo in range(0, reps, block):
+        idx = rng.integers(0, n_docs, size=(block, n_docs))[: reps - lo]
+        counts = np.zeros(idx.shape, dtype=np.float64)
+        np.add.at(counts, (np.arange(idx.shape[0])[:, None], idx), 1.0)
+        out[lo:lo + block] = counts / n_docs
+    return out
 
 
 def boot_mean(per_doc: np.ndarray, weights: np.ndarray) -> np.ndarray:
     """Replicates of the mean over documents.  ``per_doc`` ``[n_docs, ...]`` -> ``[reps, ...]``.
 
-    Documents with a NaN value make every replicate that draws them NaN: a statistic that is
-    not defined on every document must be resampled as a ratio of sums instead."""
+    A quantity that is not defined on every document must be resampled as a ratio of sums
+    (:func:`boot_ratio`); a NaN here is an error."""
     per_doc = np.asarray(per_doc, dtype=np.float64)
     if per_doc.shape[0] != weights.shape[1]:
         raise ValueError(f"{per_doc.shape[0]} documents but weights for {weights.shape[1]}")
+    if np.isnan(per_doc).any():
+        raise ValueError("NaN per document: resample as a ratio of sums")
     return np.tensordot(weights, per_doc, axes=([1], [0]))
 
 
@@ -50,121 +77,238 @@ def boot_ratio(num_per_doc: np.ndarray, den_per_doc: np.ndarray, weights: np.nda
         return np.where(den != 0, num / den, np.nan)
 
 
-def weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
-    """Median of ``values`` with non-negative ``weights`` (lower weighted median; NaN if the
-    total weight is 0)."""
-    values, weights = np.asarray(values, dtype=np.float64), np.asarray(weights, dtype=np.float64)
-    order = np.argsort(values, kind="stable")
-    return _median_sorted(values[order], weights[order])
-
-
-def _median_sorted(sorted_values: np.ndarray, sorted_weights: np.ndarray) -> float:
-    total = sorted_weights.sum()
-    if total <= 0:
-        return float("nan")
-    cum = np.cumsum(sorted_weights)
-    return float(sorted_values[np.searchsorted(cum, 0.5 * total, side="left")])
-
-
-def boot_median_over_links(values: np.ndarray, link_doc: np.ndarray, weights: np.ndarray,
-                           max_cells: float = 2e9) -> np.ndarray:
-    """Replicates of the median over links when DOCUMENTS are resampled.
-
-    ``values`` ``[n_links]`` (NaN = undefined for that link, ignored), ``link_doc`` ``[n_links]``
-    the document of each link.  A link gets the weight of its document.  If
-    ``n_links * reps`` exceeds ``max_cells`` only the first ``max_cells / n_links`` replicates
-    are computed; the returned array is shorter and its length says how many were used."""
-    values = np.asarray(values, dtype=np.float64)
-    link_doc = np.asarray(link_doc)
-    keep = ~np.isnan(values)
-    values, link_doc = values[keep], link_doc[keep]
-    if values.size == 0:
-        return np.full(weights.shape[0], np.nan)
-    order = np.argsort(values, kind="stable")
-    sv, sd = values[order], link_doc[order]
-    reps = int(min(weights.shape[0], max(1, max_cells // max(1, values.size))))
-    out = np.empty(reps)
-    for r in range(reps):
-        out[r] = _median_sorted(sv, weights[r, sd])
-    return out
-
-
 # --------------------------------------------------------------------------- estimates
 @dataclass
 class Estimate:
-    """Point estimate on all documents, percentile interval and bootstrap p-value."""
+    """Point estimate on all documents, 95 % percentile interval and two-sided p-value against
+    ``null``.  ``p`` is what a test uses; ``p_percentile`` and ``p_t`` are its two parts (``p_t``
+    is NaN for statistics without a bootstrap-t version).  ``n_invalid`` counts replicates
+    without a value; they are counted in BOTH tails, which can only raise ``p``.  A test that
+    cannot be computed has ``p = NaN`` and ``n_boot = 0``."""
 
     value: float
     lo: float
     hi: float
-    p: float  # two-sided: 2 * min(P*(theta* <= null), P*(theta* >= null)), with the +1 correction
+    p: float
     null: float
     n_boot: int
+    p_percentile: float = float("nan")
+    p_t: float = float("nan")
+    n_invalid: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
+def _two_sided(n_le: int, n_ge: int, n_invalid: int, reps: int) -> float:
+    """``2 * min(P(X <= x0), P(X >= x0))`` with the +1 correction; invalid replicates count in
+    both tails."""
+    below = (n_le + n_invalid + 1) / (reps + 1)
+    above = (n_ge + n_invalid + 1) / (reps + 1)
+    return float(min(1.0, 2.0 * min(below, above)))
+
+
+def not_computable(value: float = float("nan"), null: float = float("nan")) -> Estimate:
+    """The estimate of a test that could not be computed (stays in the Holm family)."""
+    return Estimate(float(value), float("nan"), float("nan"), float("nan"), float(null), 0)
+
+
 def estimate(value: float, boot: np.ndarray, null: float = 0.0, level: float = 0.95) -> Estimate:
-    boot = np.asarray(boot, dtype=np.float64)
-    boot = boot[~np.isnan(boot)]
-    if boot.size == 0 or np.isnan(value):
-        return Estimate(float(value), float("nan"), float("nan"), float("nan"), null, 0)
-    lo, hi = np.quantile(boot, [(1 - level) / 2, 1 - (1 - level) / 2])
-    below = (np.sum(boot <= null) + 1) / (boot.size + 1)
-    above = (np.sum(boot >= null) + 1) / (boot.size + 1)
-    return Estimate(float(value), float(lo), float(hi), float(min(1.0, 2 * min(below, above))), null, int(boot.size))
+    """Percentile interval and percentile p-value of any statistic from its replicates."""
+    boot = np.asarray(boot, dtype=np.float64).ravel()
+    if boot.size == 0 or np.isnan(value) or np.isnan(null):
+        return not_computable(value, null)
+    valid = boot[np.isfinite(boot)]
+    n_invalid = int(boot.size - valid.size)
+    if valid.size == 0:
+        return not_computable(value, null)
+    lo, hi = np.quantile(valid, [(1 - level) / 2, 1 - (1 - level) / 2])
+    p = _two_sided(int(np.sum(valid <= null)), int(np.sum(valid >= null)), n_invalid, boot.size)
+    return Estimate(float(value), float(lo), float(hi), p, float(null), int(boot.size), p, float("nan"),
+                    n_invalid)
 
 
-def holm(pvalues: dict[str, float], alpha: float = 0.05, family_size: int | None = None) -> dict[str, dict]:
-    """Holm step-down adjustment.
+def estimate_ratio(num_per_doc: np.ndarray, den_per_doc: np.ndarray | None, weights: np.ndarray,
+                   null: float = 0.0, level: float = 0.95) -> Estimate:
+    """``theta = mean_d(num) / mean_d(den)`` (``den_per_doc=None``: the plain mean of ``num``).
 
-    ``family_size`` is the number of PLANNED tests; if some were not run (NaN) the family is
-    not shrunk, so a partial analysis is never less strict than the complete one."""
+    ``p = max(percentile p, bootstrap-t p)``.  The standard error is the delta-method value
+    ``sqrt(mean_d((num_d - theta den_d)^2) / n) / |mean_d(den)|``, recomputed in every replicate
+    with the replicate's own weights."""
+    num = np.asarray(num_per_doc, dtype=np.float64)
+    if num.ndim != 1:
+        raise ValueError("per-document values must be a vector")
+    n = num.size
+    den = np.ones(n) if den_per_doc is None else np.asarray(den_per_doc, dtype=np.float64)
+    if den.shape != num.shape or weights.shape[1] != n:
+        raise ValueError("numerator, denominator and weights disagree on the number of documents")
+    if np.isnan(num).any() or np.isnan(den).any():
+        raise ValueError("NaN per document: every document needs a numerator and a denominator")
+    reps = weights.shape[0]
+    N, D = float(num.mean()), float(den.mean())
+    if D == 0 or np.isnan(null):
+        return not_computable(float("nan") if D == 0 else N / D, null)
+    theta = N / D
+    se = float(np.sqrt(np.mean((num - theta * den) ** 2) / n) / abs(D))
+
+    Nb, Db = weights @ num, weights @ den
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tb = np.where(Db != 0, Nb / Db, np.nan)
+        # sum_d w_d (num_d - t den_d)^2, expanded so that it is three matrix products
+        ss = weights @ (num * num) - 2.0 * tb * (weights @ (num * den)) + tb * tb * (weights @ (den * den))
+        seb = np.sqrt(np.clip(ss, 0.0, None) / n) / np.abs(Db)
+        tstat = (tb - theta) / seb
+    ok = np.isfinite(tb)
+    n_invalid = int(reps - ok.sum())
+    if not ok.any():
+        return not_computable(theta, null)
+    lo, hi = np.quantile(tb[ok], [(1 - level) / 2, 1 - (1 - level) / 2])
+    p_perc = _two_sided(int(np.sum(tb[ok] <= null)), int(np.sum(tb[ok] >= null)), n_invalid, reps)
+    if se > 0:
+        t0 = (theta - null) / se
+        ok_t = np.isfinite(tstat)
+        p_t = _two_sided(int(np.sum(tstat[ok_t] <= t0)), int(np.sum(tstat[ok_t] >= t0)),
+                         int(reps - ok_t.sum()), reps)
+    else:  # constant per-document values: the estimate has no sampling error
+        p_t = p_perc
+    return Estimate(theta, float(lo), float(hi), max(p_perc, p_t), float(null), reps, p_perc, p_t, n_invalid)
+
+
+def holm(pvalues: dict[str, float], *, family_size: int, alpha: float = 0.05) -> dict[str, dict]:
+    """Holm step-down adjustment over a family of ``family_size`` PLANNED tests.
+
+    Tests that could not be computed (NaN) stay in the family and establish nothing, so a
+    partial analysis is never less strict than the complete one.  ``reject`` needs
+    ``p_adj < alpha`` (strictly)."""
+    if len(pvalues) > family_size:
+        raise ValueError(f"{len(pvalues)} tests for a family of {family_size}")
     finite = {k: float(p) for k, p in pvalues.items() if p is not None and not np.isnan(p)}
-    m = max(len(finite), family_size or 0)
-    out: dict[str, dict] = {k: {"p": float("nan"), "p_adj": float("nan"), "reject": None}
+    out: dict[str, dict] = {k: {"p": float("nan"), "p_adj": float("nan"), "reject": False}
                             for k in pvalues if k not in finite}
     running = 0.0
-    for rank, (key, p) in enumerate(sorted(finite.items(), key=lambda kv: kv[1])):
-        running = max(running, min(1.0, (m - rank) * p))
-        out[key] = {"p": p, "p_adj": running, "reject": bool(running <= alpha)}
+    for rank, (key, p) in enumerate(sorted(finite.items(), key=lambda kv: (kv[1], kv[0]))):
+        running = max(running, min(1.0, (family_size - rank) * p))
+        out[key] = {"p": p, "p_adj": running, "reject": bool(running < alpha)}
     return out
 
 
-# --------------------------------------------------------------------------- seeds
-def seed_criterion(a: np.ndarray, b: np.ndarray, factor: float = 2.0) -> dict:
-    """Does the difference between two arms exceed the spread between seeds within an arm?
+def established(est: Estimate, holm_row: dict, side: str) -> bool:
+    """Is ``theta > null`` (``side='>'``) or ``theta < null`` (``side='<'``) established: the
+    Holm-adjusted test rejects AND the point estimate lies on that side."""
+    if side not in (">", "<"):
+        raise ValueError("side must be '>' or '<'")
+    if not holm_row.get("reject") or np.isnan(est.value):
+        return False
+    return bool(est.value > est.null) if side == ">" else bool(est.value < est.null)
 
-    ``a``, ``b``: one value per seed (same seeds, same order).  The criterion passes if every
-    per-seed difference has the sign of the mean difference AND
-    ``|mean(a) - mean(b)| > factor * s`` with ``s`` the pooled within-arm standard deviation
-    over seeds, ``s^2 = (var(a) + var(b)) / 2`` (sample variances).  With ``factor = 2`` and
-    three seeds this corresponds to a Welch t of about 2.45."""
+
+# --------------------------------------------------------------------------- medians over links
+def lower_median(values: np.ndarray, weights: np.ndarray | None = None) -> float:
+    """Lower weighted median: the smallest value up to which at least half of the weight lies.
+    Non-finite values and values without weight are ignored; NaN if nothing remains."""
+    values = np.asarray(values, dtype=np.float64).ravel()
+    w = np.ones(values.size) if weights is None else np.asarray(weights, dtype=np.float64).ravel()
+    keep = np.isfinite(values) & (w > 0)
+    values, w = values[keep], w[keep]
+    if values.size == 0:
+        return float("nan")
+    order = np.argsort(values, kind="stable")
+    cum = np.cumsum(w[order])
+    return float(values[order][np.searchsorted(cum, 0.5 * cum[-1] * (1 - 1e-12), side="left")])
+
+
+def boot_median_over_links(values: np.ndarray, link_doc: np.ndarray, weights: np.ndarray,
+                           max_bins: int = 8192, chunk: int = 2048) -> tuple[float, np.ndarray]:
+    """Lower median over links and its replicates when DOCUMENTS are resampled.
+
+    ``values`` ``[n_links]`` (non-finite = undefined for that link, ignored), ``link_doc``
+    ``[n_links]`` the document index of each link.  A link gets the weight of its document.
+    Values are grouped into at most ``max_bins`` bins: the distinct values if there are few
+    enough (exact, e.g. for counts), otherwise equally filled bins represented by their largest
+    value (the median is then exact up to one bin, i.e. 1 / ``max_bins`` of the links).
+    Returns ``(point estimate, replicates [reps])``; EVERY replicate is computed, a replicate
+    that draws no link is NaN."""
+    values = np.asarray(values, dtype=np.float64).ravel()
+    link_doc = np.asarray(link_doc).ravel()
+    reps, n_docs = weights.shape
+    keep = np.isfinite(values)
+    values, link_doc = values[keep], link_doc[keep].astype(np.int64)
+    if values.size == 0:
+        return float("nan"), np.full(reps, np.nan)
+    if link_doc.min() < 0 or link_doc.max() >= n_docs:
+        raise ValueError("link_doc holds a document index outside the bootstrap weights")
+    uniq, inv = np.unique(values, return_inverse=True)
+    if uniq.size <= max_bins:
+        bin_values, bin_of = uniq, inv
+    else:
+        order = np.argsort(values, kind="stable")
+        rank = np.empty(values.size, dtype=np.int64)
+        rank[order] = np.arange(values.size)
+        bin_of = (rank * max_bins) // values.size
+        bin_values = np.full(max_bins, -np.inf)
+        np.maximum.at(bin_values, bin_of, values)
+    hist = np.zeros((n_docs, bin_values.size))
+    np.add.at(hist, (link_doc, bin_of), 1.0)
+
+    def medians(w: np.ndarray) -> np.ndarray:
+        cum = np.cumsum(w @ hist, axis=1)
+        total = cum[:, -1]
+        idx = (cum >= (0.5 * total * (1 - 1e-12))[:, None]).argmax(axis=1)
+        return np.where(total > 0, bin_values[idx], np.nan)
+
+    point = float(medians(np.full((1, n_docs), 1.0 / n_docs))[0])
+    out = np.empty(reps)
+    for lo in range(0, reps, chunk):
+        out[lo:lo + chunk] = medians(weights[lo:lo + chunk])
+    return point, out
+
+
+# --------------------------------------------------------------------------- seeds
+def seed_criterion(a: np.ndarray, b: np.ndarray) -> dict:
+    """Does the difference between two series of per-seed values count against the spread
+    between seeds?
+
+    ``a``, ``b``: one value per seed (same seeds, same order; arms of one seed share data order
+    and starting basis).  With ``d = a - b`` per seed the criterion is met if all three hold:
+
+    1. ``consistent_sign``: every ``d`` has the sign of the mean difference;
+    2. ``exceeds_within_sd``: ``|mean(d)|`` is larger than the pooled standard deviation over
+       seeds WITHIN the two series, ``sqrt((var(a) + var(b)) / 2)`` (the wording of the brief);
+    3. ``paired_t``: ``|mean(d)| > t(0.975, n - 1) * sd(d) / sqrt(n)``, the paired t-test over
+       seeds at the two-sided 5 % level.
+
+    ``met`` is ``True``/``False``, or ``None`` if it cannot be evaluated (fewer than two seeds,
+    a missing value).  An unmet criterion means "not shown", never "refuted"."""
     a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
     if a.shape != b.shape or a.ndim != 1:
         raise ValueError("seed-level values must be two vectors of equal length")
     n = a.size
-    diff_seed = a - b
-    diff = float(diff_seed.mean()) if n else float("nan")
-    out = {"n_seeds": int(n), "diff": diff, "diff_per_seed": diff_seed.tolist(), "factor": factor}
-    if n < 2 or np.isnan(diff_seed).any():
-        return {**out, "sd_pooled": float("nan"), "sd_paired": float("nan"), "consistent_sign": None,
-                "exceeds": None, "state": NA}
-    sd_pooled = float(np.sqrt((a.var(ddof=1) + b.var(ddof=1)) / 2))
-    consistent = bool(diff != 0 and np.all(np.sign(diff_seed) == np.sign(diff)))
-    exceeds = bool(abs(diff) > factor * sd_pooled)
-    return {**out, "sd_pooled": sd_pooled, "sd_paired": float(diff_seed.std(ddof=1)),
-            "consistent_sign": consistent, "exceeds": exceeds, "state": PASS if consistent and exceeds else FAIL}
+    d = a - b
+    out = {"n_seeds": int(n), "diff": float(d.mean()) if n else float("nan"), "diff_per_seed": d.tolist(),
+           "sd_within": float("nan"), "sd_paired": float("nan"), "t_critical": float("nan"),
+           "consistent_sign": None, "exceeds_within_sd": None, "paired_t": None, "met": None}
+    if n < 2 or np.isnan(d).any():
+        return out
+    diff = out["diff"]
+    sd_within = float(np.sqrt((a.var(ddof=1) + b.var(ddof=1)) / 2))
+    sd_paired = float(d.std(ddof=1))
+    tcrit = t_critical(n - 1)
+    consistent = bool(diff != 0 and np.all(np.sign(d) == np.sign(diff)))
+    exceeds = bool(abs(diff) > sd_within)
+    paired = bool(abs(diff) > tcrit * sd_paired / np.sqrt(n))
+    return {**out, "sd_within": sd_within, "sd_paired": sd_paired, "t_critical": tcrit,
+            "consistent_sign": consistent, "exceeds_within_sd": exceeds, "paired_t": paired,
+            "met": bool(consistent and exceeds and paired)}
 
 
-# --------------------------------------------------------------------------- tri-state helpers
-def all_states(states: list[str]) -> str:
-    """Conjunction of tri-state results: any fail -> fail; else any unclear/na -> unclear; else pass."""
-    if not states:
-        return NA
-    if FAIL in states:
-        return FAIL
-    if UNCLEAR in states or NA in states:
-        return UNCLEAR
-    return PASS
+def every_seed(values: np.ndarray, side: str, threshold: float | np.ndarray) -> bool | None:
+    """Is the per-seed value on the given side of ``threshold`` (a number or one value per
+    seed) in EVERY seed?  ``None`` if a seed has no value: the clause can then not be evaluated."""
+    values = np.asarray(values, dtype=np.float64).ravel()
+    thr = np.broadcast_to(np.asarray(threshold, dtype=np.float64), values.shape)
+    if side not in (">", "<", ">=", "<="):
+        raise ValueError("side must be one of > < >= <=")
+    if values.size == 0 or np.isnan(values).any() or np.isnan(thr).any():
+        return None
+    cmp = {">": np.greater, "<": np.less, ">=": np.greater_equal, "<=": np.less_equal}[side]
+    return bool(np.all(cmp(values, thr)))

@@ -1,0 +1,1580 @@
+"""Known-answer tests of the multi-arm trainer (tiny random models, no network)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import shutil
+import types
+
+import pytest
+import torch
+
+from conftest import make_pool, make_session, tiny_arms, tiny_cfg
+from dauerfeuer import losses, measure, train
+from dauerfeuer.config import ArmSpec, TrainCfg
+from dauerfeuer.init_ica import build_student, fit_basis
+from dauerfeuer.neurons import PIN_EPS, FoldedQK, FoldedSide, load_folded, save_folded
+from dauerfeuer.utils import as_float, read_json, sha256_file, torch_load, write_json
+
+SIDES = ("q", "k")
+
+
+def _model(arch, tiny_neox, tiny_qwen):
+    return tiny_neox if arch == "neox" else tiny_qwen
+
+
+def _stream_x(sess):
+    """Layer inputs of the whole held-out stream, captured in one batch (the trainer uses several)."""
+    return sess.adapter.capture_x(sess.model, sess.pool.stream_val_ids())
+
+
+def _rates(folded, x):
+    """Brute force: fraction of tokens on which each neuron fires, float64 [H, M] per side."""
+    return {"q": (folded.q.acts(x) > 0).double().mean(dim=(0, 1)),
+            "k": (folded.k.acts(x) > 0).double().mean(dim=(0, 1))}
+
+
+def _count_steps(monkeypatch):
+    """List of (step, arm) of every optimiser step the trainer takes from now on."""
+    steps = []
+    real_step = train._arm_step
+
+    def counting(arm, *args):
+        steps.append((args[6], arm.spec.name))
+        return real_step(arm, *args)
+
+    monkeypatch.setattr(train, "_arm_step", counting)
+    return steps
+
+
+def _snapshot(sess):
+    """Relative path -> SHA-256 of the bytes, for every file of the run directory."""
+    return {str(p.relative_to(sess.paths.root)): sha256_file(p) for p in sess.paths.root.rglob("*") if p.is_file()}
+
+
+def _fake_pool_hashes(pool, letter):
+    """Give an in-memory pool the content hashes a pool on disk has (one letter per pool)."""
+    pool.manifest["content_sha256"] = {name: letter * 64 for name in ("train", "stream_val", "eval_docs")}
+    return pool
+
+
+def _two_phase_cfg(**train_fields):
+    """A1 (cap 0.2) and the budget arm A2 started dense (its hinge is active), one seed."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5)]
+    cfg = tiny_cfg(arms=arms, seeds=(0,))
+    for name, value in train_fields.items():
+        setattr(cfg.train, name, value)
+    return cfg
+
+
+def _n_parameters(geometry, spec):
+    """Parameter count from the architecture: per head and side M * (d_model + 1 + d_head) + 1
+    (encoder, threshold, decoder, gain), plus d_head (static bias) and r * (d_model + d_head)."""
+    m = 2 * geometry.d_head + spec.extra_neurons
+    per_head = m * (geometry.d_model + 1 + geometry.d_head) + 1
+    per_head += geometry.d_head * spec.static_bias + spec.dense_rank * (geometry.d_model + geometry.d_head)
+    return (geometry.n_q_heads + geometry.n_k_heads) * per_head
+
+
+# ---------------------------------------------------------------------------- a complete run
+@pytest.fixture(scope="module", params=["neox", "qwen"])
+def full_run(request, tmp_path_factory, tiny_neox, tiny_qwen):
+    """Phase 1 + 2 of the standard tiny experiment (7 arms, 2 seeds, 4 steps)."""
+    cfg = tiny_cfg()
+    sess = make_session(tmp_path_factory.mktemp(f"full_{request.param}"), arch=request.param, cfg=cfg,
+                        model=_model(request.param, tiny_neox, tiny_qwen))
+    result = train.run_training(sess)
+    return sess, result
+
+
+def test_full_run_writes_all_outputs(full_run):
+    sess, result = full_run
+    cfg, paths, g = sess.cfg, sess.paths, sess.adapter.geometry
+    assert result == {"seeds": [0, 1], "phases": [1, 2], "skipped": [],
+                      "trained": ["seed0/phase1", "seed0/phase2", "seed1/phase1", "seed1/phase2"]}
+    steps, tokens = 4, 4 * cfg.train.batch_seqs * cfg.data.seq_len
+    for seed in cfg.seeds:
+        assert paths.basis(seed).exists() and paths.budgets(seed).exists()
+        # the basis file records the inputs it was fitted from (next to the state of the basis)
+        stored_basis = torch_load(paths.basis(seed))
+        assert set(stored_basis) == {"M_k", "D_k", "M_q", "D_q", "info", "experiment", "config_sha256", "pool_sha256"}
+        assert (stored_basis["experiment"], stored_basis["config_sha256"], stored_basis["pool_sha256"]) == (
+            cfg.name, sess.sha, None)
+        sources_sha = read_json(paths.budgets(seed))["weights_sha256"]
+        for phase in (1, 2):
+            names = [a.name for a in cfg.arms_in_phase(phase)]
+            done = read_json(paths.train_done(seed, phase))
+            assert done["arms"] == names and done["steps"] == steps and done["tokens_seen"] == tokens
+            assert done["seed"] == seed and done["phase"] == phase and done["config_sha256"] == sess.sha
+            assert done["experiment"] == cfg.name and done["pool_sha256"] is None
+            # checkpoint: exactly the documented layout, plain data (weights_only load)
+            ckpt = torch_load(paths.train_ckpt(seed, phase))
+            assert set(ckpt) == {"step", "seed", "phase", "experiment", "config_sha256", "pool_sha256",
+                                 "budget_sources_sha256", "wall_seconds", "arms"}
+            assert (ckpt["step"], ckpt["seed"], ckpt["phase"], ckpt["config_sha256"]) == (steps, seed, phase, sess.sha)
+            assert (ckpt["experiment"], ckpt["pool_sha256"]) == (cfg.name, None)
+            assert ckpt["budget_sources_sha256"] == (sources_sha if phase == 2 else None)
+            assert sorted(ckpt["arms"]) == sorted(names)
+            assert all(set(entry) == {"model", "opt"} for entry in ckpt["arms"].values())
+            # log: one record per step and arm (log_every = 1), in step order
+            records = train.read_log(paths.train_log(seed, phase))
+            assert [(r["step"], r["arm"]) for r in records] == [(s, n) for s in range(steps) for n in names]
+            for r in records:
+                assert set(r) == {"step", "arm", "lr_factor", "loss", "loss_pattern", "loss_output", "hinge_q",
+                                  "hinge_k", "grad_norm", "q", "k", "tokens_per_s"}
+                assert all(set(r[s]) == {"rate_mean", "rate_max", "n_over", "n_dead", "n_dense"} for s in SIDES)
+                assert r["tokens_per_s"] > 0 and r["grad_norm"] > 0 and math.isfinite(r["loss"])
+        for spec in cfg.arms:
+            folded, st_meta = load_folded(str(paths.weights(seed, spec.name)))
+            meta = read_json(paths.arm_meta(seed, spec.name))
+            want_params = _n_parameters(g, spec)
+            assert st_meta["arm"] == spec.name and st_meta["seed"] == str(seed)
+            assert st_meta["n_parameters"] == str(want_params) and st_meta["steps"] == str(steps)
+            assert st_meta["activation"] == spec.activation and st_meta["config_sha256"] == sess.sha
+            assert st_meta["experiment"] == cfg.name and st_meta["pool_sha256"] == "null"  # JSON of None
+            assert folded.q.W.shape == (g.n_q_heads, 2 * g.d_head + spec.extra_neurons, g.d_model)
+            assert folded.k.W.shape == (g.n_k_heads, 2 * g.d_head + spec.extra_neurons, g.d_model)
+            assert (folded.q.dp_bias is not None) == spec.static_bias
+            assert (folded.q.dp_A is not None) == (spec.dense_rank > 0)
+            assert meta["seed"] == seed and meta["arm"] == spec.name and meta["phase"] == spec.phase
+            assert meta["experiment"] == cfg.name and meta["config_sha256"] == sess.sha and "provenance" in meta
+            assert meta["arm_spec"]["name"] == spec.name and meta["arm_spec"]["rate_cap"] == spec.rate_cap
+            assert meta["steps"] == steps and meta["tokens_seen"] == tokens and meta["n_parameters"] == want_params
+            assert meta["optimizer"] == "adamw" and meta["lr"] == {"matrices": 1e-2, "vectors": 1e-2}
+            assert meta["cap_coef"] == 10.0 and meta["wall_seconds"] > 0 and meta["pool_sha256"] is None
+            assert meta["prefix_autocast"] == "float32" and meta["matmul_tf32"] is False
+            assert meta["heldout_matmul_tf32"] is False
+            assert meta["sparsity"] == ("cap" if spec.rate_cap is not None
+                                        else "budget" if spec.budget_from else "none")
+            assert meta["constraint"]["kind"] == meta["sparsity"]
+            if spec.budget_from:  # the budget-source weights this arm was trained against
+                assert meta["budget"]["source_weights_sha256"] == sources_sha[spec.budget_from]
+            assert meta["last_log"] == [r for r in train.read_log(paths.train_log(seed, spec.phase))
+                                        if r["arm"] == spec.name][-1]
+            assert meta["last_log"]["step"] == steps - 1
+            assert ("q_init_rate" in meta["init"]) == (spec.activation == "relu") and "q_gain_mean" in meta["init"]
+    # seeds are different runs
+    a, _ = load_folded(str(paths.weights(0, "A1")))
+    b, _ = load_folded(str(paths.weights(1, "A1")))
+    assert not torch.allclose(a.q.W, b.q.W)
+
+
+def test_arms_of_a_seed_start_from_the_same_point(full_run):
+    """Capacity-control neurons (zero decoder) and the dense path (zero at init) do not change
+    the initial function, and all arms see the same batch and the same native targets: at
+    step 0 the fidelity terms of A1, A3, A4r2 and K2 are identical."""
+    sess, _ = full_run
+    for seed in sess.cfg.seeds:
+        first = {r["arm"]: r for r in train.read_log(sess.paths.train_log(seed, 1)) if r["step"] == 0}
+        for name in ("A3", "A4r2", "K2"):
+            assert first[name]["loss_pattern"] == pytest.approx(first["A1"]["loss_pattern"], rel=1e-5)
+            assert first[name]["loss_output"] == pytest.approx(first["A1"]["loss_output"], rel=1e-5)
+        assert first["LIN"]["loss_pattern"] != pytest.approx(first["A1"]["loss_pattern"], rel=1e-3)
+        # the linear control has no firing rates and no hinge
+        assert first["LIN"]["hinge_q"] == 0.0 and first["LIN"]["hinge_k"] == 0.0
+        assert all(math.isnan(as_float(v)) for s in SIDES for v in first["LIN"][s].values())
+        # n_over: a count of neurons for cap arms, the largest budget excess of a head for budget arms
+        assert all(isinstance(first["A1"][s]["n_over"], int) and first["A1"][s]["n_over"] >= 0 for s in SIDES)
+        second = {r["arm"]: r for r in train.read_log(sess.paths.train_log(seed, 2)) if r["step"] == 0}
+        assert all(isinstance(second["A2"][s]["n_over"], float) and abs(second["A2"][s]["n_over"]) < 1 for s in SIDES)
+
+
+def test_budget_equals_stream_val_rates_of_the_source_arm(full_run):
+    sess, _ = full_run
+    cfg, paths = sess.cfg, sess.paths
+    x = _stream_x(sess)
+    for seed in cfg.seeds:
+        budgets = read_json(paths.budgets(seed))
+        assert set(budgets) == {"A1", "seed", "n_tokens", "weights_sha256", "matmul_tf32", *sess.stamp()}
+        assert budgets["seed"] == seed and budgets["n_tokens"] == x.shape[0] * x.shape[1]
+        assert budgets["matmul_tf32"] is False
+        assert set(budgets["weights_sha256"]) == {"A1"} and len(budgets["weights_sha256"]["A1"]) == 64
+        folded, _ = load_folded(str(paths.weights(seed, "A1")))
+        want = _rates(folded, x)
+        for side in SIDES:
+            entry = budgets["A1"][side]
+            assert torch.tensor(entry["rate_head"], dtype=torch.float64).shape == (folded.side(side).n_heads,)
+            assert entry["rate_head"] == pytest.approx(want[side].mean(dim=1).tolist(), abs=1e-12)
+            assert entry["rate_mean"] == pytest.approx(float(want[side].mean()), abs=1e-12)
+            for arm in ("A2", "A2dense"):  # what the budget arms were trained against
+                meta = read_json(paths.arm_meta(seed, arm))
+                assert meta["budget"]["source"] == "A1"
+                assert meta["budget"][side]["target"] == pytest.approx(entry["rate_head"], abs=1e-7)
+        assert read_json(paths.arm_meta(seed, "A1"))["budget"] is None
+        # start of the ramp: the arm's own mean rate per head at initialisation (calibration tokens)
+        meta = read_json(paths.arm_meta(seed, "A2"))
+        assert meta["budget"]["ramp_frac"] == 0.0
+        for side in SIDES:  # quantile init at the default 7 %
+            assert meta["budget"][side]["start"] == pytest.approx([0.07] * len(meta["budget"][side]["start"]), abs=0.01)
+        dense = read_json(paths.arm_meta(seed, "A2dense"))
+        assert dense["budget"]["ramp_frac"] == 0.5
+        for side in SIDES:  # identity init: every +/- pair fires on complementary halves
+            start = dense["budget"][side]["start"]
+            assert start == pytest.approx([0.5] * len(start), abs=0.02)
+
+
+def test_heldout_numbers_match_brute_force(full_run):
+    sess, _ = full_run
+    cfg, paths, ad = sess.cfg, sess.paths, sess.adapter
+    x = _stream_x(sess)
+    nat = ad.attend_native(x)
+    for seed in cfg.seeds:
+        for spec in cfg.arms:
+            folded, _ = load_folded(str(paths.weights(seed, spec.name)))
+            meta = read_json(paths.arm_meta(seed, spec.name))
+            att = folded.attend(ad, x)
+            kl = float(measure.pattern_kl64(nat["logp"], att["logp"]).mean())  # all sequences, heads, positions
+            nmse = float((att["out"] - nat["out"]).double().pow(2).sum() / nat["out"].double().pow(2).sum())
+            assert meta["heldout_n_tokens"] == x.shape[0] * x.shape[1]
+            # float64 KL as in every measurement (a float32 KL is off by about 1e-7 relative)
+            assert meta["heldout_pattern_kl"] == pytest.approx(kl, rel=1e-12)
+            assert meta["heldout_output_nmse"] == pytest.approx(nmse, rel=1e-5)
+            assert meta["heldout_loss"] == pytest.approx(cfg.train.w_pattern * kl + cfg.train.w_output * nmse, rel=1e-5)
+            assert meta["dense_threshold"] == cfg.eval.dense_primary and meta["cap_tolerance"] == 1.15
+            rates = _rates(folded, x)
+            constraint = meta["constraint"]
+            assert constraint["tolerance"] == 1.15
+            if spec.activation != "relu":
+                assert constraint["kind"] == "none" and constraint["met"] is None
+                assert all(math.isnan(as_float(v)) for v in constraint["max_ratio"].values())
+            else:  # the worst neuron against its cap, or the worst head against its budget target
+                if spec.rate_cap is not None:
+                    ratio = {side: float(rates[side].max()) / spec.rate_cap for side in SIDES}
+                else:
+                    ratio = {side: float((rates[side].mean(dim=1)
+                                          / torch.tensor(meta["budget"][side]["target"], dtype=torch.float64)).max())
+                             for side in SIDES}
+                assert constraint["max_ratio"] == pytest.approx(ratio, rel=1e-12)
+                assert constraint["met"] == (max(ratio.values()) <= 1.15)
+            for side in SIDES:
+                got, r = meta["heldout_rates"][side], rates[side]
+                assert got["n_neurons"] == r.numel()
+                if spec.activation != "relu":
+                    undefined = [got[k] for k in ("rate_mean", "rate_max", "frac_over_cap", "n_dense")]
+                    assert all(math.isnan(as_float(v)) for v in undefined + got["rate_head"])
+                    assert len(got["rate_head"]) == r.shape[0]
+                    continue
+                assert got["rate_mean"] == pytest.approx(float(r.mean()), abs=1e-12)
+                assert got["rate_max"] == pytest.approx(float(r.max()), abs=1e-12)
+                assert got["rate_head"] == pytest.approx(r.mean(dim=1).tolist(), abs=1e-12)
+                assert got["n_dense"] == int((r >= cfg.eval.dense_primary).sum())
+                if spec.rate_cap is None:
+                    assert math.isnan(as_float(got["frac_over_cap"]))
+                else:
+                    over = float((r > 1.15 * spec.rate_cap).double().mean())
+                    assert got["frac_over_cap"] == pytest.approx(over, abs=1e-12)
+
+
+def test_finished_phases_are_skipped_and_force_retrains(tmp_path, tiny_neox, monkeypatch):
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "A2")], seeds=(0,))
+    sess = make_session(tmp_path, cfg=cfg, model=tiny_neox)
+    assert train.run_training(sess, phases=(1,))["trained"] == ["seed0/phase1"]
+    assert not sess.paths.train_done(0, 2).exists()
+    assert train.run_training(sess, phases=[2, 1]) == {"seeds": [0], "phases": [1, 2], "skipped": ["seed0/phase1"],
+                                                       "trained": ["seed0/phase2"]}
+    before = {name: load_folded(str(sess.paths.weights(0, name)))[0] for name in ("A1", "A2")}
+    basis_before = sess.paths.basis(0).read_bytes()
+    steps_run = []
+    real_step = train._arm_step
+    monkeypatch.setattr(train, "_arm_step", lambda arm, *args: (steps_run.append((args[6], arm.spec.name)),
+                                                                real_step(arm, *args))[1])
+    assert train.run_training(sess)["trained"] == [] and steps_run == []
+    again = train.run_training(sess, force=True)
+    assert again["trained"] == ["seed0/phase1", "seed0/phase2"] and again["skipped"] == []
+    assert steps_run == [(s, "A1") for s in range(4)] + [(s, "A2") for s in range(4)]  # from step 0
+    assert sess.paths.basis(0).read_bytes() == basis_before  # the basis of a seed is kept
+    for name in ("A1", "A2"):  # training is deterministic
+        after = load_folded(str(sess.paths.weights(0, name)))[0]
+        assert torch.equal(after.q.W, before[name].q.W) and torch.equal(after.k.dec, before[name].k.dec)
+    assert len(train.read_log(sess.paths.train_log(0, 1))) == 4  # the log was restarted, not appended
+    # phase 1 alone trained again with the same result: its phase 2 stays valid
+    assert train.run_training(sess, phases=(1,), force=True)["trained"] == ["seed0/phase1"]
+    assert train.run_training(sess)["skipped"] == ["seed0/phase1", "seed0/phase2"]
+    # a forced retraining that crashes leaves the phase unfinished (no done marker of the old run);
+    # the next call continues it from its checkpoint after step 2
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, phases=(1,), force=True, _stop_after=3)
+    assert not sess.paths.train_done(0, 1).exists()
+    steps_run.clear()
+    assert train.run_training(sess, phases=(1,))["trained"] == ["seed0/phase1"]
+    assert steps_run == [(2, "A1"), (3, "A1")] and sess.paths.train_done(0, 1).exists()
+    assert torch.equal(load_folded(str(sess.paths.weights(0, "A1")))[0].q.W, before["A1"].q.W)
+    # a phase with a missing result file is not finished: finalised again from its last checkpoint,
+    # and the weight file, which already holds exactly these weights, keeps its bytes
+    steps_run.clear()
+    file_before = sha256_file(sess.paths.weights(0, "A2"))
+    sess.paths.arm_meta(0, "A2").unlink()
+    assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "skipped": ["seed0/phase1"],
+                                        "trained": ["seed0/phase2"]}
+    assert steps_run == [] and sess.paths.arm_meta(0, "A2").exists()
+    assert torch.equal(load_folded(str(sess.paths.weights(0, "A2")))[0].q.W, before["A2"].q.W)
+    assert sha256_file(sess.paths.weights(0, "A2")) == file_before
+    with pytest.raises(ValueError):
+        train.run_training(sess, seeds=[5])
+    with pytest.raises(ValueError):
+        train.run_training(sess, phases=(3,))
+
+
+# ---------------------------------------------------------------------------- the procedure, a second time
+MATRICES = ("enc_w", "dec", "dp_A", "dp_B")  # parameter group of the work-package text; the rest are vectors
+
+
+def _fold_by_hand(student):
+    """Inference weights written out: a pinned side has ``W = enc_w / sqrt(pin_var + eps)`` and
+    ``b = enc_b - pin_mean / sqrt(pin_var + eps)`` (EMA statistics), every side
+    ``dec = dec * gain``; the dense path is copied."""
+    sides = {}
+    for name in SIDES:
+        sd = student.side(name)
+        W, b = sd.enc_w.detach().clone(), sd.enc_b.detach().clone()
+        if sd.pin:
+            c = 1.0 / torch.sqrt(sd.pin_var + PIN_EPS)
+            W, b = W * c[..., None], b - sd.pin_mean * c
+        sides[name] = FoldedSide(W=W, b=b, dec=sd.dec.detach() * sd.gain.detach()[:, None, None],
+                                 activation=student.spec.activation,
+                                 dp_bias=sd.dp_bias.detach().clone() if sd.static_bias else None,
+                                 dp_A=sd.dp_A.detach().clone() if sd.dense_rank > 0 else None,
+                                 dp_B=sd.dp_B.detach().clone() if sd.dense_rank > 0 else None)
+    return FoldedQK(q=sides["q"], k=sides["k"], activation=student.spec.activation)
+
+
+def _side_output_by_hand(f, x):
+    """``(y [B, T, H, d_head], pre-activations [B, T, H, M])`` of hand-folded tensors."""
+    pre = torch.einsum("btm,hnm->bthn", x, f.W) + f.b
+    z = torch.relu(pre) if f.activation == "relu" else pre
+    y = torch.einsum("bthn,hnd->bthd", z, f.dec)
+    if f.dp_bias is not None:
+        y = y + f.dp_bias
+    if f.dp_A is not None:
+        y = y + torch.einsum("bthr,hdr->bthd", torch.einsum("btm,hrm->bthr", x, f.dp_A), f.dp_B)
+    return y, pre
+
+
+def _heldout_by_hand(ad, folded, x):
+    """Held-out numbers of hand-folded weights on the whole stream (one batch): float64 KL from
+    the scores (masked, log_softmax in float64), float64 output NMSE, firing rates [H, M]."""
+    yq, pre_q = _side_output_by_hand(folded.q, x)
+    yk, pre_k = _side_output_by_hand(folded.k, x)
+    nat = ad.attend(x, ad.native_q(x), ad.native_k(x))
+    att = ad.attend(x, yq, yk)
+    T = x.shape[1]
+    causal = torch.ones(T, T, dtype=torch.bool).tril()
+    a = torch.log_softmax(nat["scores"].double().masked_fill(~causal, -math.inf), dim=-1)
+    b = torch.log_softmax(att["scores"].double().masked_fill(~causal, -math.inf), dim=-1)
+    kl = float((a.exp() * (a - b).masked_fill(~causal, 0.0)).sum(-1).mean())
+    nmse = float((att["out"] - nat["out"]).double().pow(2).sum() / nat["out"].double().pow(2).sum())
+    return {"kl": kl, "nmse": nmse, "q": (pre_q > 0).double().mean(dim=(0, 1)), "k": (pre_k > 0).double().mean(dim=(0, 1))}
+
+
+def _reference_training(sess, seed, specs, budgets, factors):
+    """The training procedure of the work-package text written out plainly, independently of
+    ``train.py``, ``optim.py`` and ``losses.py``.  Shared are only the forward pass of the
+    student, its initialisation (ICA basis, ``build_student``) and the attention arithmetic of
+    the adapter.  Written out here: calibration tokens and data order, KL and NMSE, the hinge
+    VALUES and their straight-through GRADIENTS added by hand to the thresholds (a cap pushes
+    threshold j with ``2 coef relu(r_j - cap)``, a budget every threshold of head h with
+    ``2 coef relu(mean_j r_hj - budget_h)``), the budget ramp, the gradient norm and clipping
+    (``scale = min(1, clip / (norm + 1e-6))``), AdamW (bias-corrected moments, decoupled weight
+    decay on the matrices, eps 1e-8), the retraction to the initial per-head norms and the fold.
+
+    ``factors`` are the hand-computed learning-rate factors of the steps.  Returns the
+    hand-folded final weights, the final ``state_dict`` (parameters and buffers) and one record
+    per (step, arm)."""
+    cfg, t, ad, pool, model = sess.cfg, sess.cfg.train, sess.adapter, sess.pool, sess.model
+    B = t.batch_seqs
+    idx = pool.calib_indices(seed, t.calib_seqs)
+    xc = ad.capture_x(model, pool.train_batch(idx))[:, t.calib_min_pos:].reshape(-1, ad.geometry.d_model)
+    basis = fit_basis(ad, xc, seed)
+    total = len(factors)
+    order = pool.order(seed)
+    causal = torch.ones(pool.seq_len, pool.seq_len, dtype=torch.bool).tril()
+    b1, b2 = t.betas
+    lr_vec = t.lr if t.lr_vec is None else t.lr_vec
+    state = []
+    for spec in specs:
+        s, _ = build_student(spec, ad, basis, xc, seed, t.pin_momentum)
+        start = None
+        if spec.budget_from:
+            s.eval()
+            with torch.no_grad():
+                qo, ko = s(xc[None])
+            start = {"q": qo.fired.float().mean(dim=(0, 1)).mean(dim=1),
+                     "k": ko.fired.float().mean(dim=(0, 1)).mean(dim=1)}
+            s.train()
+        radius = {(side, n): getattr(s.side(side), n).detach().flatten(1).norm(dim=1).clone()
+                  for side in SIDES for n in ("enc_w", "dec")}
+        state.append((spec, s, start, radius, {}))
+    records = {}
+    for step in range(total):
+        ids = pool.train_batch(order[step * B:(step + 1) * B])
+        x = ad.capture_x(model, ids)
+        nat = ad.attend_native(x)
+        p_nat = nat["logp"].exp()
+        for spec, s, start, radius, adam in state:
+            relu = spec.activation == "relu"
+            coef = t.cap_coef if spec.cap_coef is None else spec.cap_coef
+            qo, ko = s(x)
+            att = ad.attend(x, qo.y, ko.y)
+            diff = (nat["logp"] - att["logp"]).masked_fill(~causal, 0.0)
+            kl = (p_nat * diff).sum(-1).mean()
+            nmse = (att["out"] - nat["out"]).pow(2).sum(-1).mean() / nat["out"].pow(2).sum(-1).mean()
+            params = dict(s.named_parameters())
+            for p in params.values():
+                p.grad = None
+            (t.w_pattern * kl + t.w_output * nmse).backward()
+            hinge, stats = {}, {}
+            for side, so in (("q", qo), ("k", ko)):
+                if not relu:
+                    hinge[side] = 0.0
+                    stats[side] = {k: math.nan for k in ("rate_mean", "rate_max", "n_over", "n_dead", "n_dense")}
+                    continue
+                grad_b = params[f"{side}.enc_b"].grad
+                r = so.fired.float().mean(dim=(0, 1))  # batch firing rates [H, M]
+                if spec.rate_cap is not None:
+                    excess = torch.relu(r - spec.rate_cap)
+                    hinge[side] = float(excess.double().pow(2).sum())
+                    grad_b += 2.0 * coef * excess
+                    n_over = int((r > spec.rate_cap).sum())
+                else:
+                    limit = budgets[spec.budget_from][side]
+                    if spec.budget_ramp_frac > 0:
+                        w = max(0.0, 1.0 - step / (spec.budget_ramp_frac * total))
+                        limit = limit + w * (start[side] - limit).clamp(min=0)
+                    excess = torch.relu(r.mean(dim=1) - limit)  # per head
+                    hinge[side] = float((r.shape[1] * excess.double().pow(2)).sum())
+                    grad_b += 2.0 * coef * excess[:, None]
+                    n_over = float((r.mean(dim=1) - limit).max())
+                stats[side] = {"rate_mean": float(r.mean()), "rate_max": float(r.max()), "n_over": n_over,
+                               "n_dead": int((r == 0).sum()), "n_dense": int((r >= cfg.eval.dense_primary).sum())}
+            norm = math.sqrt(sum(float(p.grad.double().pow(2).sum()) for p in params.values()))
+            if t.grad_clip:
+                scale = min(1.0, t.grad_clip / (norm + 1e-6))
+                for p in params.values():
+                    p.grad.mul_(scale)
+            n = step + 1
+            with torch.no_grad():
+                for name, p in params.items():
+                    matrix = name.split(".")[-1] in MATRICES
+                    lr = (t.lr if matrix else lr_vec) * spec.lr_scale * factors[step]
+                    m = adam.setdefault(f"{name}.m", torch.zeros_like(p)).mul_(b1).add_((1 - b1) * p.grad)
+                    v = adam.setdefault(f"{name}.v", torch.zeros_like(p)).mul_(b2).add_((1 - b2) * p.grad * p.grad)
+                    p.mul_(1.0 - lr * (t.weight_decay if matrix else 0.0))
+                    p.sub_(lr * (m / (1 - b1 ** n)) / ((v / (1 - b2 ** n)).sqrt() + 1e-8))
+                if t.retract:
+                    for (side, key), rad in radius.items():
+                        p = getattr(s.side(side), key)
+                        p.mul_((rad / p.flatten(1).norm(dim=1))[:, None, None])
+            records[(step, spec.name)] = {
+                "lr_factor": factors[step], "loss": float(t.w_pattern * kl + t.w_output * nmse) + coef * (
+                    hinge["q"] + hinge["k"]), "loss_pattern": float(kl), "loss_output": float(nmse),
+                "hinge_q": hinge["q"], "hinge_k": hinge["k"], "grad_norm": norm, **stats}
+    for _, s, _, _, _ in state:
+        s.eval()
+    return ({spec.name: _fold_by_hand(s) for spec, s, _, _, _ in state},
+            {spec.name: s.state_dict() for spec, s, _, _, _ in state}, records)
+
+
+def _same(a, b, rel):
+    a, b = as_float(a), as_float(b)
+    return (math.isnan(a) and math.isnan(b)) or a == pytest.approx(b, rel=rel, abs=1e-9)
+
+
+def _assert_close_weights(got, want, name, null_dims):
+    """``got`` equals the reference ``want`` up to float32 rounding of two implementations:
+    max |got - want| <= 1e-6 + 2e-4 * max |want|.  ``null_dims`` (NeoX: the head dimensions
+    without rotation) are left out of the static bias of the keys: a constant added to every
+    key of a head shifts all scores of a query equally, so their gradient is zero up to
+    rounding and Adam turns that rounding into steps of size lr -- a value without function."""
+    if name.endswith("k.dp_bias") and null_dims:
+        got, want = got[:, :-null_dims], want[:, :-null_dims]
+    assert got.shape == want.shape, name
+    diff = float((got - want).abs().max()) if got.numel() else 0.0
+    assert diff <= 1e-6 + 2e-4 * float(want.abs().max()), (name, diff, float(want.abs().max()))
+
+
+@pytest.mark.parametrize("arch, grad_clip, retract", [("neox", 1.0, True), ("qwen", 1.0, True),
+                                                      ("neox", 1e-7, True), ("qwen", None, False)])
+def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, tiny_qwen, arch, grad_clip, retract):
+    """Five steps of every kind of arm against the independent re-implementation above: data
+    order, shared targets, loss weights, hinge values and straight-through gradients with the
+    per-arm coefficient, two budget sources and the ramp, gradient clipping (1e-7 makes the
+    Adam update depend on the clipping threshold), the schedule (hand-computed factors),
+    per-group learning rates and weight decay, AdamW, retraction, folding, budgets and held-out
+    numbers."""
+    arms = [
+        ArmSpec(name="A1", rate_cap=0.2),
+        ArmSpec(name="A1c", rate_cap=0.1, lr_scale=0.5),
+        ArmSpec(name="A4", rate_cap=0.2, static_bias=True, dense_rank=2, extra_neurons=3, lr_scale=2.0, cap_coef=3.0),
+        ArmSpec(name="QP", rate_cap=0.2, q_pin=True, k_pin=False),
+        ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
+        ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5),
+        ArmSpec(name="A2c", rate_cap=None, budget_from="A1c", init_rate=0.4, extra_neurons=2),
+        ArmSpec(name="A2d", rate_cap=None, budget_from="A1", init="ica_identity", budget_ramp_frac=0.5),
+    ]
+    cfg = tiny_cfg(arms=arms, seeds=(1,))
+    t = cfg.train
+    # no value the trainer reads from the config is left at its default
+    t.max_steps, t.warmup_frac, t.decay_start_frac = 5, 0.5, 0.6
+    t.lr_vec, t.weight_decay, t.w_output, t.grad_clip, t.retract = 3e-2, 0.01, 0.5, grad_clip, retract
+    t.pin_momentum, t.betas, t.cap_coef, t.w_pattern = 0.3, (0.8, 0.95), 7.0, 1.5
+    t.batch_seqs = 4 if arch == "neox" else 3
+    cfg.eval.dense_primary = 0.10
+    sess = make_session(tmp_path, arch=arch, cfg=cfg, model=_model(arch, tiny_neox, tiny_qwen))
+    g = sess.adapter.geometry
+    null_dims = g.d_head - g.rotary_dims if arch == "neox" else 0
+    train.run_training(sess)
+    # warm-up over 2.5 steps: 1/2.5, 2/2.5, then 1; decay from f = 0.6: at f = 0.8 u = 0.5
+    factors = [0.4, 0.8, 1.0, 1.0, math.sqrt(0.6 / 0.8) * (1 - math.sqrt(0.5))]
+    x_val = _stream_x(sess)
+    n_tokens = x_val.shape[0] * x_val.shape[1]
+    budgets = None
+    for phase in (1, 2):
+        specs = cfg.arms_in_phase(phase)
+        want_weights, want_state, want_records = _reference_training(sess, 1, specs, budgets, factors)
+        got_records = {(r["step"], r["arm"]): r for r in train.read_log(sess.paths.train_log(1, phase))}
+        assert set(got_records) == set(want_records)
+        for key, want in want_records.items():
+            got = got_records[key]
+            for name in ("lr_factor", "loss", "loss_pattern", "loss_output", "hinge_q", "hinge_k", "grad_norm"):
+                assert _same(got[name], want[name], 1e-4), (key, name, got[name], want[name])
+            for side in SIDES:
+                for name, value in want[side].items():
+                    assert _same(got[side][name], value, 1e-5), (key, side, name, got[side][name], value)
+        ckpt = torch_load(sess.paths.train_ckpt(1, phase))
+        for spec in specs:
+            # raw state after the last step (parameters and pinning buffers), and the stored folded weights
+            got_state = ckpt["arms"][spec.name]["model"]
+            assert set(got_state) == set(want_state[spec.name])
+            for name, value in want_state[spec.name].items():
+                _assert_close_weights(got_state[name], value, f"{spec.name}.{name}", null_dims)
+            got, _ = load_folded(str(sess.paths.weights(1, spec.name)))
+            want_fold = want_weights[spec.name]
+            assert set(got.state()) == set(want_fold.state())
+            for name, value in want_fold.state().items():
+                _assert_close_weights(got.state()[name], value, f"{spec.name}.{name}", null_dims)
+            # held-out numbers against the reference's own weights, measured by hand
+            meta = read_json(sess.paths.arm_meta(1, spec.name))
+            held = _heldout_by_hand(sess.adapter, want_fold, x_val)
+            assert meta["heldout_pattern_kl"] == pytest.approx(held["kl"], rel=1e-4)
+            assert meta["heldout_output_nmse"] == pytest.approx(held["nmse"], rel=1e-4)
+            assert meta["heldout_loss"] == pytest.approx(1.5 * held["kl"] + 0.5 * held["nmse"], rel=1e-4)
+            if spec.activation == "relu":  # equal up to a few tokens at the threshold
+                for side in SIDES:
+                    rate_max = as_float(meta["heldout_rates"][side]["rate_max"])
+                    assert abs(rate_max - float(held[side].max())) <= 3.0 / n_tokens
+            assert meta["cap_coef"] == (3.0 if spec.name == "A4" else 7.0) and meta["dense_threshold"] == 0.10
+            assert meta["lr"] == pytest.approx({"matrices": 1e-2 * spec.lr_scale, "vectors": 3e-2 * spec.lr_scale})
+            assert meta["tokens_seen"] == 5 * t.batch_seqs * 32
+        if phase == 1:  # the budgets of phase 2: held-out head rates of the reference's own A1 and A1c
+            stored = read_json(sess.paths.budgets(1))
+            budgets = {}
+            for source in ("A1", "A1c"):
+                held = _heldout_by_hand(sess.adapter, want_weights[source], x_val)
+                budgets[source] = {side: held[side].mean(dim=1).float() for side in SIDES}
+                for side in SIDES:
+                    assert torch.allclose(torch.tensor(stored[source][side]["rate_head"], dtype=torch.float64),
+                                          held[side].mean(dim=1), rtol=0, atol=3.0 / n_tokens)
+            # the two sources differ, so a budget taken from the wrong one is visible
+            assert float((budgets["A1"]["q"] - budgets["A1c"]["q"]).abs().max()) > 0.05
+    # the hinges of the budget arms were really active in this run (otherwise the test is blind to them)
+    assert want_records[(0, "A2")]["hinge_q"] > 0.1 and want_records[(4, "A2d")]["hinge_k"] > 0.1
+    assert want_records[(0, "A2c")]["hinge_q"] > 0.1 and want_records[(0, "A2c")]["hinge_k"] > 0.1
+    assert want_records[(0, "A2d")]["hinge_q"] < want_records[(4, "A2d")]["hinge_q"]  # the ramp tightens
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_the_hinges_alone_move_exactly_the_thresholds_above_their_limit(tmp_path, tiny_neox, tiny_qwen, arch):
+    """Known answer.  Without the fidelity terms (w_pattern = w_output = 0), weight decay,
+    clipping and retraction, the only gradient of one step is the hinge's straight-through
+    gradient on the thresholds of the neurons above their limit (cap arm: the neuron's batch
+    rate above the cap; budget arm: every neuron of a head whose mean batch rate is above its
+    budget).  The first AdamW step moves such a threshold by exactly
+    ``-lr_vec * lr_scale * lr_factor`` (bias-corrected m / sqrt(v) = 1 for a positive
+    gradient) and leaves every other parameter bit-identical."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2, init_rate=0.2, lr_scale=0.5),
+            ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.2)]
+    cfg = tiny_cfg(arms=arms, seeds=(0,))
+    t = cfg.train
+    t.max_steps, t.w_pattern, t.w_output, t.weight_decay = 1, 0.0, 0.0, 0.0
+    t.grad_clip, t.retract, t.lr_vec, t.warmup_frac = None, False, 0.05, 0.0
+    sess = make_session(tmp_path, arch=arch, cfg=cfg, model=_model(arch, tiny_neox, tiny_qwen))
+    train.run_training(sess)
+    ad = sess.adapter
+    x_calib = train.calibration_inputs(sess, 0)
+    basis = train.load_or_fit_basis(sess, 0, x_calib)
+    x = ad.capture_x(sess.model, sess.pool.train_batch(sess.pool.order(0)[:t.batch_seqs]))
+    budgets = read_json(sess.paths.budgets(0))["A1"]
+    for name, phase in (("A1", 1), ("A2", 2)):
+        spec = cfg.arm(name)
+        student, _ = build_student(spec, ad, basis, x_calib, 0, t.pin_momentum)
+        before = {k: v.clone() for k, v in student.state_dict().items()}
+        qo, ko = student(x)  # the forward of the step: batch rates and the pinning statistics it updates
+        after = torch_load(sess.paths.train_ckpt(0, phase))["arms"][name]["model"]
+        params = {k for k, _ in student.named_parameters()}
+        kinds = set()
+        for side, so in (("q", qo), ("k", ko)):
+            r = so.fired.float().mean(dim=(0, 1))
+            if name == "A1":
+                pushed = r > 0.2
+            else:
+                pushed = (r.mean(dim=1) > torch.tensor(budgets[side]["rate_head"]))[:, None].expand_as(r)
+            kinds |= set(pushed.flatten().tolist())
+            want = before[f"{side}.enc_b"] - 0.05 * spec.lr_scale * pushed.float()
+            assert torch.allclose(after[f"{side}.enc_b"], want, rtol=0, atol=1e-6), (name, side)
+            assert torch.equal(after[f"{side}.enc_b"][~pushed], before[f"{side}.enc_b"][~pushed])
+        assert kinds == {True, False}, name  # thresholds above and below their limit were present
+        for key, value in student.state_dict().items():
+            if key not in ("q.enc_b", "k.enc_b"):  # parameters untouched, buffers as after the forward
+                assert torch.equal(after[key], value if key not in params else before[key]), (name, key)
+
+
+# ---------------------------------------------------------------------------- the constraints act
+@pytest.fixture(scope="module", params=["neox", "qwen"])
+def behaviour_run(request, tmp_path_factory, tiny_neox, tiny_qwen):
+    """100 steps of: A1 (cap 0.2, usual start); two cap arms started dense (every neuron fires
+    on half of the tokens) with hinge coefficient 0 and 100; the linear control; two budget
+    arms started dense with coefficient 100 and 0."""
+    steps = 100
+    arms = [ArmSpec(name="A1", rate_cap=0.2),
+            ArmSpec(name="free", rate_cap=0.2, init_rate=0.5, cap_coef=0.0),
+            ArmSpec(name="capped", rate_cap=0.2, init_rate=0.5, cap_coef=100.0),
+            ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
+            ArmSpec(name="B", rate_cap=None, budget_from="A1", init_rate=0.5, cap_coef=100.0),
+            ArmSpec(name="B0", rate_cap=None, budget_from="A1", init_rate=0.5, cap_coef=0.0)]
+    cfg = tiny_cfg(arms=arms, seeds=(0,))
+    cfg.data.train_tokens = steps * cfg.train.batch_seqs * cfg.data.seq_len
+    cfg.train.max_steps, cfg.train.lr_vec, cfg.train.ckpt_every = steps, 5e-2, 1000
+    sess = make_session(tmp_path_factory.mktemp(f"behaviour_{request.param}"), arch=request.param, cfg=cfg,
+                        model=_model(request.param, tiny_neox, tiny_qwen))
+    train.run_training(sess)
+    return request.param, sess
+
+
+def test_the_cap_acts(behaviour_run):
+    arch, sess = behaviour_run
+    first = {r["arm"]: r for r in train.read_log(sess.paths.train_log(0, 1)) if r["step"] == 0}
+    free, capped = first["free"], first["capped"]
+    # same start: every neuron 0.3 over the cap.  Coefficient 0: the hinge is logged, not trained on
+    for side in ("hinge_q", "hinge_k"):
+        assert free[side] == pytest.approx(capped[side], rel=1e-6) and free[side] > 1.0
+    assert free["loss"] == pytest.approx(free["loss_pattern"] + free["loss_output"], rel=1e-6)
+    assert capped["loss"] == pytest.approx(capped["loss_pattern"] + capped["loss_output"]
+                                           + 100.0 * (capped["hinge_q"] + capped["hinge_k"]), rel=1e-6)
+    assert free["q"]["n_over"] == capped["q"]["n_over"] == free["q"]["n_dense"] > 0  # cap = dense threshold = 0.2
+    over = {name: {side: read_json(sess.paths.arm_meta(0, name))["heldout_rates"][side]["frac_over_cap"]
+                   for side in SIDES} for name in ("free", "capped")}
+    # held-out fraction of neurons above 1.15 x cap after training
+    assert over["free"]["k"] > 0.9 and over["capped"]["k"] < 0.1
+    assert over["capped"]["q"] < over["free"]["q"] - 0.05
+    assert sum(over["capped"].values()) < 0.5 * sum(over["free"].values())
+    if arch == "qwen":  # the tiny NeoX query side follows slowly (its encoder can offset the thresholds)
+        assert over["free"]["q"] > 0.9 and over["capped"]["q"] < 0.1
+
+
+def test_budget_arm_approaches_the_budget_per_head_not_per_neuron(behaviour_run):
+    arch, sess = behaviour_run
+    x = _stream_x(sess)
+    with_hinge, _ = load_folded(str(sess.paths.weights(0, "B")))
+    without, _ = load_folded(str(sess.paths.weights(0, "B0")))
+    rates, rates_free = _rates(with_hinge, x), _rates(without, x)
+    meta = read_json(sess.paths.arm_meta(0, "B"))
+    for side in SIDES:
+        target = torch.tensor(meta["budget"][side]["target"], dtype=torch.float64)
+        start = torch.tensor(meta["budget"][side]["start"], dtype=torch.float64)
+        assert ((start - 0.5).abs() < 0.01).all() and (target < 0.3).all()  # the gap to close: 0.2 or more
+        gap = start - target
+        head = rates[side].mean(dim=1)
+        # with the hinge every head ends at (or under) its budget, without it the heads stay dense
+        assert (head - target <= 0.25 * gap).all(), (side, head, target)
+        assert (rates_free[side].mean(dim=1) - target >= 0.6 * gap).all()
+    if arch == "neox":
+        # ... and "at the budget" is a statement about the head mean only: two-sided within a
+        # quarter of the initial gap, while many single neurons fire far above the 0.2 cap of A1
+        for side in SIDES:
+            target = torch.tensor(meta["budget"][side]["target"], dtype=torch.float64)
+            start = torch.tensor(meta["budget"][side]["start"], dtype=torch.float64)
+            assert ((rates[side].mean(dim=1) - target).abs() <= 0.25 * (start - target)).all()
+        assert int((rates["q"] > 1.15 * 0.2).sum()) >= 10 and float(rates["q"].max()) > 0.5
+        assert meta["heldout_rates"]["q"]["n_dense"] >= 10
+        assert math.isnan(as_float(meta["heldout_rates"]["q"]["frac_over_cap"]))  # no per-neuron cap to exceed
+
+
+def test_linear_control_learns(behaviour_run):
+    _, sess = behaviour_run
+    lin = [r for r in train.read_log(sess.paths.train_log(0, 1)) if r["arm"] == "LIN"]
+    assert len(lin) == 100
+    first, last = lin[0]["loss"], sum(r["loss"] for r in lin[-5:]) / 5
+    assert last < 0.4 * first
+    assert read_json(sess.paths.arm_meta(0, "LIN"))["heldout_loss"] < 0.4 * first
+    assert all(r["hinge_q"] == 0.0 and r["hinge_k"] == 0.0 for r in lin)
+
+
+def test_constraint_check_by_hand():
+    """Known answers of ``_constraint``: the worst neuron against the cap, the worst head
+    against its budget target (x / 0 = inf, 0 / 0 = 0), tolerance 1.15 inclusive."""
+    cap = ArmSpec(name="C", rate_cap=0.25)
+    rates = {"q": {"rate_max": 0.25, "rate_head": [0.1]}, "k": {"rate_max": 0.3125, "rate_head": [0.2]}}
+    assert train._constraint(cap, rates, None) == {"kind": "cap", "tolerance": 1.15, "met": False,
+                                                   "max_ratio": {"q": 1.0, "k": 1.25}}
+    rates["k"]["rate_max"] = 0.28125
+    assert train._constraint(cap, rates, None)["met"] is True
+    assert train._constraint(cap, rates, None)["max_ratio"] == {"q": 1.0, "k": 1.125}
+    budget = ArmSpec(name="B", rate_cap=None, budget_from="C")
+    target = {"q": torch.tensor([0.25, 0.5]), "k": torch.tensor([0.25, 0.5])}
+    rates = {"q": {"rate_max": 0.9, "rate_head": [0.25, 0.5625]}, "k": {"rate_max": 0.9, "rate_head": [0.0, 0.125]}}
+    assert train._constraint(budget, rates, target) == {"kind": "budget", "tolerance": 1.15, "met": True,
+                                                        "max_ratio": {"q": 1.125, "k": 0.25}}
+    rates["q"]["rate_head"] = [0.25, 0.6]
+    got = train._constraint(budget, rates, target)
+    assert got["met"] is False and got["max_ratio"]["q"] == pytest.approx(1.2, rel=1e-15)
+    zero = {"q": torch.tensor([0.0, 0.5]), "k": torch.tensor([0.0, 0.5])}
+    rates = {"q": {"rate_max": 0.5, "rate_head": [0.0, 0.25]}, "k": {"rate_max": 0.5, "rate_head": [0.125, 0.25]}}
+    got = train._constraint(budget, rates, zero)
+    assert got["max_ratio"] == {"q": 0.5, "k": math.inf} and got["met"] is False
+    lin = ArmSpec(name="L", activation="identity", init="random", rate_cap=None)
+    got = train._constraint(lin, rates, None)
+    assert (got["kind"], got["met"]) == ("none", None) and all(math.isnan(v) for v in got["max_ratio"].values())
+    with pytest.raises(ValueError, match="needs rate_cap or a budget"):
+        train._constraint(ArmSpec(name="F", rate_cap=None), rates, None)
+    with pytest.raises(RuntimeError, match="2 head rates against 3 budget targets"):
+        train._constraint(budget, rates, {"q": torch.zeros(3), "k": torch.zeros(3)})
+
+
+def test_a_violated_constraint_is_recorded_and_warned(tmp_path, tiny_neox, capsys):
+    """An arm started dense without hinge ("free") ends far above its cap: meta.json says so
+    and the run log carries a WARNING.  A cap of 0.9 cannot be violated (a rate is at most
+    1 < 1.15 x 0.9): no warning."""
+    arms = [ArmSpec(name="free", rate_cap=0.2, init_rate=0.5, cap_coef=0.0), ArmSpec(name="loose", rate_cap=0.9)]
+    sess = make_session(tmp_path, cfg=tiny_cfg(arms=arms, seeds=(0,)), model=tiny_neox)
+    capsys.readouterr()
+    train.run_training(sess)
+    warnings = [line for line in capsys.readouterr().out.splitlines() if "WARNING" in line]
+    assert len(warnings) == 1 and "WARNING arm free does not keep its cap on the held-out stream" in warnings[0]
+    x = _stream_x(sess)
+    for name, cap in (("free", 0.2), ("loose", 0.9)):
+        meta = read_json(sess.paths.arm_meta(0, name))
+        rates = _rates(load_folded(str(sess.paths.weights(0, name)))[0], x)
+        ratio = {side: float(rates[side].max()) / cap for side in SIDES}
+        assert meta["constraint"] == {"kind": "cap", "tolerance": 1.15, "met": name == "loose",
+                                      "max_ratio": pytest.approx(ratio, rel=1e-12)}
+        assert min(ratio.values()) > 1.15 if name == "free" else max(ratio.values()) <= 1 / 0.9
+
+
+# ---------------------------------------------------------------------------- resumption
+def _files(sess):
+    root = sess.paths.root
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+def _without_timing(obj):
+    """The same structure without wall-clock entries (they differ between otherwise equal runs)."""
+    if isinstance(obj, dict):
+        return {k: _without_timing(v) for k, v in obj.items()
+                if k not in ("wall_seconds", "tokens_per_s", "provenance")}
+    if isinstance(obj, list):
+        return [_without_timing(v) for v in obj]
+    return obj
+
+
+def _same_tree(a, b):
+    if isinstance(a, torch.Tensor):
+        return isinstance(b, torch.Tensor) and a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b)
+    if isinstance(a, dict):
+        return isinstance(b, dict) and a.keys() == b.keys() and all(_same_tree(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return type(a) is type(b) and len(a) == len(b) and all(_same_tree(u, v) for u, v in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
+def _assert_same_results(sess, ref):
+    """The run directory of ``sess`` holds the same files with the same results as ``ref``:
+    bit-identical weights, checkpoints (model and optimiser state) and basis; JSON files and
+    logs equal apart from wall-clock entries."""
+    assert _files(sess) == _files(ref)
+    for rel in _files(ref):
+        a, b = sess.paths.root / rel, ref.paths.root / rel
+        if rel.endswith(".json"):
+            assert _without_timing(read_json(a)) == _without_timing(read_json(b)), rel
+        elif rel.endswith(".jsonl"):
+            assert _without_timing(train.read_log(a)) == _without_timing(train.read_log(b)), rel
+        elif rel.endswith(".safetensors"):
+            (fa, ma), (fb, mb) = load_folded(str(a)), load_folded(str(b))
+            assert ma == mb and _same_tree(fa.state(), fb.state()), rel
+        else:
+            assert _same_tree(_without_timing(torch_load(a)), _without_timing(torch_load(b))), rel
+
+
+def _resume_cfg():
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "A4r2", "LIN", "A2", "A2dense")], seeds=(0,))
+    cfg.train.max_steps = 5  # with ckpt_every = 2: checkpoints after steps 2, 4 and 5
+    return cfg
+
+
+@pytest.fixture(scope="module")
+def uninterrupted(tmp_path_factory, tiny_neox):
+    sess = make_session(tmp_path_factory.mktemp("uninterrupted"), cfg=_resume_cfg(), model=tiny_neox)
+    train.run_training(sess)
+    return sess
+
+
+@pytest.mark.parametrize("phase, stop, ckpt_step", [(1, 3, 2), (1, 5, 5), (1, 1, None), (2, 3, 2), (2, 4, 4)])
+def test_interrupted_run_resumes_to_the_same_result(tmp_path, tiny_neox, uninterrupted, monkeypatch,
+                                                    phase, stop, ckpt_step):
+    sess = make_session(tmp_path, cfg=_resume_cfg(), model=tiny_neox)
+    paths = sess.paths
+    assert sess.sha == uninterrupted.sha
+    if phase == 2:
+        train.run_training(sess, phases=(1,))
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, phases=(phase,), _stop_after=stop)
+    # what a crash leaves behind: no results, the log up to the crash, the last checkpoint
+    names = [a.name for a in sess.cfg.arms_in_phase(phase)]
+    assert not paths.train_done(0, phase).exists()
+    assert not any(paths.weights(0, n).exists() or paths.arm_meta(0, n).exists() for n in names)
+    assert [(r["step"], r["arm"]) for r in train.read_log(paths.train_log(0, phase))] == [
+        (s, n) for s in range(stop) for n in names]
+    if ckpt_step is None:
+        assert not paths.train_ckpt(0, phase).exists()
+    else:
+        assert torch_load(paths.train_ckpt(0, phase))["step"] == ckpt_step
+    with open(paths.train_log(0, phase), "a", encoding="utf-8") as f:
+        f.write('{"arm": "A1", "step": 3, "lo')  # a line cut off by the crash
+    # the next call continues at the checkpoint (steps after it are done again, once) ...
+    done_steps = []
+    real_step = train._arm_step
+
+    def counting(arm, adapter, tcfg, x, v, nat_logp, nat_out, step, *rest):
+        done_steps.append((step, arm.spec.name))
+        return real_step(arm, adapter, tcfg, x, v, nat_logp, nat_out, step, *rest)
+
+    monkeypatch.setattr(train, "_arm_step", counting)
+    result = train.run_training(sess)
+    expected = [(s, n) for s in range(ckpt_step or 0, 5) for n in names]
+    if phase == 1:
+        expected += [(s, n) for s in range(5) for n in ("A2", "A2dense")]
+    assert done_steps == expected
+    assert result["trained"] == [f"seed0/phase{p}" for p in range(phase, 3)]
+    assert result["skipped"] == [f"seed0/phase{p}" for p in range(1, phase)]
+    # ... and ends exactly where the uninterrupted run ended
+    _assert_same_results(sess, uninterrupted)
+    for p in (1, 2):
+        records = train.read_log(paths.train_log(0, p))
+        assert len({(r["step"], r["arm"]) for r in records}) == len(records) == 5 * len(sess.cfg.arms_in_phase(p))
+
+
+def test_only_a_fitting_checkpoint_is_continued(tmp_path, tiny_neox, uninterrupted):
+    sess = make_session(tmp_path, cfg=_resume_cfg(), model=tiny_neox)
+    path = sess.paths.train_ckpt(0, 1)
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, phases=(1,), _stop_after=2)
+    good = torch_load(path)
+    # same config hash but other arms or another seed: refuse instead of guessing
+    torch.save({**good, "arms": {k: v for k, v in good["arms"].items() if k != "LIN"}}, path)
+    with pytest.raises(RuntimeError, match="does not fit"):
+        train.run_training(sess, phases=(1,))
+    torch.save({**good, "seed": 1}, path)
+    with pytest.raises(RuntimeError, match="does not fit"):
+        train.run_training(sess, phases=(1,))
+    path.write_bytes(b"not a checkpoint")
+    with pytest.raises(RuntimeError, match="cannot read checkpoint"):
+        train.run_training(sess, phases=(1,))
+    # a checkpoint of another config is not continued: its (here: zeroed) weights are never
+    # used, training starts at step 0 and reaches the result of the uninterrupted run
+    zeroed = {name: {"model": {k: torch.zeros_like(v) for k, v in entry["model"].items()}, "opt": entry["opt"]}
+              for name, entry in good["arms"].items()}
+    torch.save({**good, "config_sha256": "0" * 64, "arms": zeroed}, path)
+    assert train.run_training(sess, phases=(1,))["trained"] == ["seed0/phase1"]
+    for name in ("A1", "A4r2", "LIN"):
+        got, _ = load_folded(str(sess.paths.weights(0, name)))
+        want, _ = load_folded(str(uninterrupted.paths.weights(0, name)))
+        assert _same_tree(got.state(), want.state()), name
+    assert _without_timing(train.read_log(sess.paths.train_log(0, 1))) == _without_timing(
+        train.read_log(uninterrupted.paths.train_log(0, 1)))
+
+
+def _one_arm_cfg():
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name == "A1"], seeds=(0,))
+    cfg.train.ckpt_every = 1
+    return cfg
+
+
+@pytest.mark.parametrize("what", ["loss", "gradient"])
+def test_non_finite_values_never_reach_a_checkpoint(tmp_path, tiny_neox, monkeypatch, what):
+    ref = make_session(tmp_path / "ref", cfg=_one_arm_cfg(), model=tiny_neox)
+    train.run_training(ref)
+    sess = make_session(tmp_path / "poisoned", cfg=_one_arm_cfg(), model=tiny_neox)
+    calls = {"n": 0}
+    real_nmse, real_kl = losses.output_nmse, losses.pattern_kl
+
+    def nmse(pred, target):  # third training step: NaN loss
+        calls["n"] += 1
+        return real_nmse(pred, target) * (float("nan") if calls["n"] == 3 else 1.0)
+
+    def kl(nat_logp, logp):  # third training step: the same finite value, but a gradient of 0 * inf
+        calls["n"] += 1
+        value = real_kl(nat_logp, logp)
+        return value + (logp.exp().sum() * 0.0).sqrt() if calls["n"] == 3 else value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(losses, "output_nmse" if what == "loss" else "pattern_kl", nmse if what == "loss" else kl)
+        with pytest.raises(FloatingPointError, match=f"step 2: non-finite {what}"):
+            train.run_training(sess)
+    ckpt = torch_load(sess.paths.train_ckpt(0, 1))
+    assert ckpt["step"] == 2
+    assert all(bool(torch.isfinite(v).all()) for v in ckpt["arms"]["A1"]["model"].values())
+    assert [r["step"] for r in train.read_log(sess.paths.train_log(0, 1))] == [0, 1]
+    assert not sess.paths.train_done(0, 1).exists() and not sess.paths.weights(0, "A1").exists()
+    # the failed step left no trace: the run continues to the result of an undisturbed run
+    train.run_training(sess)
+    _assert_same_results(sess, ref)
+
+
+# ---------------------------------------------------------------------------- budgets and phases
+def test_budget_arms_are_never_paired_with_other_phase1_weights(tmp_path, tiny_neox):
+    # the budget arm starts dense, so its hinge is active and its weights depend on the budget
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5)]
+    sess = make_session(tmp_path, cfg=tiny_cfg(arms=arms, seeds=(0,)), model=tiny_neox)
+    paths = sess.paths
+    train.run_training(sess)
+    first = {name: load_folded(str(paths.weights(0, name)))[0].state() for name in ("A1", "A2")}
+    first_budgets = read_json(paths.budgets(0))
+    # the same weights in another file (other metadata, so other bytes) are the same weights:
+    # nothing is stale
+    folded, st_meta = load_folded(str(paths.weights(0, "A1")))
+    file_before = sha256_file(paths.weights(0, "A1"))
+    save_folded(str(paths.weights(0, "A1")), folded, {**st_meta, "note": "written again"})
+    assert sha256_file(paths.weights(0, "A1")) != file_before
+    assert train._stale_phase2(sess, 0, train._source_hashes(sess, 0)) == []
+    assert train.run_training(sess)["trained"] == []
+    # one weight changed in the last bit: stale
+    nudged, _ = load_folded(str(paths.weights(0, "A1")))
+    nudged.k.dec[0, 0, 0] = torch.nextafter(nudged.k.dec[0, 0, 0], torch.tensor(float("inf")))
+    save_folded(str(paths.weights(0, "A1")), nudged, st_meta)
+    assert train._stale_phase2(sess, 0, train._source_hashes(sess, 0)) == ["train/budgets.json",
+                                                                          "arms/A2/meta.json"]
+    # the phase-1 weights on disk are replaced (all biases raised: more firing)
+    folded.q.b.add_(0.5)
+    folded.k.b.add_(0.5)
+    save_folded(str(paths.weights(0, "A1")), folded, st_meta)
+    want = _rates(folded, _stream_x(sess))
+    # -> phase 2 is not "finished" any more; budgets are measured again and A2 is retrained
+    assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "skipped": ["seed0/phase1"],
+                                        "trained": ["seed0/phase2"]}
+    budgets = read_json(paths.budgets(0))
+    assert budgets["weights_sha256"] != first_budgets["weights_sha256"]
+    for side in SIDES:
+        assert budgets["A1"][side]["rate_head"] == pytest.approx(want[side].mean(dim=1).tolist(), abs=1e-12)
+        raised = [b - a for a, b in zip(first_budgets["A1"][side]["rate_head"], budgets["A1"][side]["rate_head"])]
+        assert min(raised) > 0.05
+        assert read_json(paths.arm_meta(0, "A2"))["budget"][side]["target"] == pytest.approx(
+            budgets["A1"][side]["rate_head"], abs=1e-7)
+    assert not _same_tree(load_folded(str(paths.weights(0, "A2")))[0].state(), first["A2"])
+    assert train.run_training(sess)["trained"] == []
+    # phase 1 is trained again: as soon as its weights are rewritten, everything of phase 2 goes
+    assert train.run_training(sess, phases=(1,), force=True)["trained"] == ["seed0/phase1"]
+    assert _same_tree(load_folded(str(paths.weights(0, "A1")))[0].state(), first["A1"])
+    for gone in (paths.budgets(0), paths.train_done(0, 2), paths.train_ckpt(0, 2), paths.train_log(0, 2),
+                 paths.weights(0, "A2"), paths.arm_meta(0, "A2")):
+        assert not gone.exists(), gone
+    assert train.run_training(sess)["trained"] == ["seed0/phase2"]
+    assert _same_tree(load_folded(str(paths.weights(0, "A2")))[0].state(), first["A2"])
+    assert _without_timing(read_json(paths.budgets(0))) == _without_timing(first_budgets)
+
+
+def test_phase_2_needs_phase_1_and_an_empty_phase_is_marked(tmp_path, tiny_neox):
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "A2")], seeds=(0,))
+    sess = make_session(tmp_path / "a", cfg=cfg, model=tiny_neox)
+    with pytest.raises(FileNotFoundError, match="train phase 1 first"):
+        train.run_training(sess, phases=(2,))
+    assert not sess.paths.budgets(0).exists() and not sess.paths.train_ckpt(0, 2).exists()
+    assert not sess.paths.train_done(0, 2).exists()
+    # no budget arms: phase 2 is recorded as done without training anything
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "LIN")], seeds=(0,))
+    sess = make_session(tmp_path / "b", cfg=cfg, model=tiny_neox)
+    assert train.run_training(sess, phases=(2,)) == {"seeds": [0], "phases": [2], "trained": [],
+                                                     "skipped": ["seed0/phase2"]}
+    assert _files(sess) == ["config.json", "seed0/train/phase2.done.json"]  # nothing was computed for it
+    assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase1"],
+                                        "skipped": ["seed0/phase2"]}
+    done = read_json(sess.paths.train_done(0, 2))
+    assert done["arms"] == [] and done["steps"] == 0 and done["config_sha256"] == sess.sha
+    assert not sess.paths.budgets(0).exists()
+    assert train.run_training(sess)["skipped"] == ["seed0/phase1", "seed0/phase2"]
+    assert train.run_training(sess, force=True) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase1"],
+                                                    "skipped": ["seed0/phase2"]}
+    assert sess.paths.train_done(0, 2).exists()
+
+
+# ---------------------------------------------------------------------------- lost and foreign files
+def _without(snapshot, *names):
+    return {k: v for k, v in snapshot.items() if k not in names}
+
+
+def test_a_lost_file_never_costs_trained_arms(tmp_path, tiny_neox, monkeypatch):
+    """Missing files of a finished run are never a reason to delete or retrain finished arms.
+    Missing source weights stop phase 2 before anything is touched (also with ``force``); a
+    lost ``budgets.json`` is measured again and accepted only if it equals the budgets the
+    trained arms recorded; a budget arm whose recorded budget differs is refused; only a
+    record of other source weights removes the phase-2 products."""
+    sess = make_session(tmp_path, cfg=_two_phase_cfg(), model=tiny_neox)
+    paths = sess.paths
+    train.run_training(sess)
+    steps = _count_steps(monkeypatch)
+    first = _snapshot(sess)
+    first_budgets = read_json(paths.budgets(0))
+    first_a2 = load_folded(str(paths.weights(0, "A2")))[0].state()
+    weights_a1, budgets_json = "seed0/arms/A1/weights.safetensors", "seed0/train/budgets.json"
+    # the weights of the budget source are gone
+    kept = paths.weights(0, "A1").read_bytes()
+    paths.weights(0, "A1").unlink()
+    for force in (False, True):
+        with pytest.raises(FileNotFoundError, match=r"weights of \['A1'\] \(train phase 1 first\)"):
+            train.run_training(sess, phases=(2,), force=force)
+    assert _snapshot(sess) == _without(first, weights_a1) and steps == []
+    paths.weights(0, "A1").write_bytes(kept)
+    assert train.run_training(sess)["skipped"] == ["seed0/phase1", "seed0/phase2"]
+    assert _snapshot(sess) == first and steps == []
+    # budgets.json is gone: measured again, equal to the recorded budgets, nothing else touched
+    paths.budgets(0).unlink()
+    assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": [],
+                                        "skipped": ["seed0/phase1", "seed0/phase2"]}
+    assert steps == [] and _without(_snapshot(sess), budgets_json) == _without(first, budgets_json)
+    assert _without_timing(read_json(paths.budgets(0))) == _without_timing(first_budgets)
+    # budgets.json is gone and the budget arm records another budget: refused, nothing changes
+    paths.budgets(0).unlink()
+    meta = read_json(paths.arm_meta(0, "A2"))
+    meta["budget"]["k"]["target"][1] += 1e-3
+    write_json(paths.arm_meta(0, "A2"), meta)
+    tampered = _snapshot(sess)
+    with pytest.raises(RuntimeError, match="arm A2 was trained against other budgets"):
+        train.run_training(sess)
+    assert _snapshot(sess) == tampered and steps == []
+    # the remedy named in the message: phase 2 again from step 0, with the same result as before
+    assert train.run_training(sess, phases=(2,), force=True)["trained"] == ["seed0/phase2"]
+    assert steps == [(s, "A2") for s in range(4)]
+    assert _without_timing(read_json(paths.budgets(0))) == _without_timing(first_budgets)
+    assert _same_tree(load_folded(str(paths.weights(0, "A2")))[0].state(), first_a2)
+    # budgets.json is gone and the source weights were replaced: the phase-2 products recorded
+    # against the old weights go, budgets are measured on the new ones, A2 is trained again
+    steps.clear()
+    paths.budgets(0).unlink()
+    folded, st_meta = load_folded(str(paths.weights(0, "A1")))
+    folded.q.b.add_(0.5)
+    folded.k.b.add_(0.5)
+    save_folded(str(paths.weights(0, "A1")), folded, st_meta)
+    assert train.run_training(sess)["trained"] == ["seed0/phase2"]
+    assert steps == [(s, "A2") for s in range(4)]
+    want = _rates(folded, _stream_x(sess))
+    budgets = read_json(paths.budgets(0))
+    for side in SIDES:
+        assert budgets["A1"][side]["rate_head"] == pytest.approx(want[side].mean(dim=1).tolist(), abs=1e-12)
+        assert read_json(paths.arm_meta(0, "A2"))["budget"][side]["target"] == pytest.approx(
+            budgets["A1"][side]["rate_head"], abs=1e-7)
+
+
+def test_a_lost_result_file_is_finalised_again_never_retrained(tmp_path, tiny_neox, monkeypatch):
+    """A finished phase with a missing output is finalised again from its final checkpoint:
+    no training step, every weight file keeps its bytes, the other phase stays.  Without a
+    final checkpoint the run stops with a RuntimeError instead of retraining every arm."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A3", rate_cap=0.2, static_bias=True),
+            ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5)]
+    sess = make_session(tmp_path, cfg=tiny_cfg(arms=arms, seeds=(0,)), model=tiny_neox)
+    paths = sess.paths
+    train.run_training(sess)
+    steps = _count_steps(monkeypatch)
+    first = _snapshot(sess)
+    first_meta = read_json(paths.arm_meta(0, "A3"))
+    first_log = train.read_log(paths.train_log(0, 1))
+    rewritten = {"seed0/arms/A1/meta.json", "seed0/arms/A3/meta.json", "seed0/train/phase1.done.json"}
+    paths.arm_meta(0, "A3").unlink()
+    assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase1"],
+                                        "skipped": ["seed0/phase2"]}
+    now = _snapshot(sess)
+    assert steps == [] and set(now) == set(first)
+    assert {k for k in first if now[k] != first[k]} <= rewritten  # meta files and done marker only
+    assert _without_timing(read_json(paths.arm_meta(0, "A3"))) == _without_timing(first_meta)
+    # the meta file and the final checkpoint are gone: nothing to finalise from
+    paths.arm_meta(0, "A3").unlink()
+    paths.train_ckpt(0, 1).unlink()
+    before = _snapshot(sess)
+    with pytest.raises(RuntimeError, match=r"seed 0 phase 1 is finished \(done marker\) but "
+                                           r"\['arms/A3/meta.json'\] are missing"):
+        train.run_training(sess)
+    assert _snapshot(sess) == before and steps == []
+    # the remedy named in the message: phase 1 from step 0; the same tensors, so the weight
+    # files keep their bytes and phase 2 stays valid
+    assert train.run_training(sess, phases=(1,), force=True)["trained"] == ["seed0/phase1"]
+    assert steps == [(s, name) for s in range(4) for name in ("A1", "A3")]
+    now = _snapshot(sess)
+    assert set(now) == set(first)  # besides those rewritten, checkpoint and log differ in wall-clock entries
+    assert {k for k in first if now[k] != first[k]} <= rewritten | {"seed0/train/phase1.ckpt.pt",
+                                                                    "seed0/train/phase1.log.jsonl"}
+    assert _without_timing(train.read_log(paths.train_log(0, 1))) == _without_timing(first_log)
+    assert train.run_training(sess)["skipped"] == ["seed0/phase1", "seed0/phase2"]
+
+
+def test_products_of_other_inputs_are_refused(tmp_path, tiny_neox, monkeypatch):
+    """Every product records experiment, config hash and token-pool hashes; nothing of other
+    inputs is skipped, continued or paired with (here: pools "a" and "b" of equal tokens,
+    which only their recorded hashes tell apart, and a seed directory of another config)."""
+    sess = make_session(tmp_path / "run", cfg=_two_phase_cfg(ckpt_every=1), model=tiny_neox)
+    paths = sess.paths
+    _fake_pool_hashes(sess.pool, "a")
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, phases=(1,), _stop_after=2)
+    steps = _count_steps(monkeypatch)
+    # pool b while phase 1 is unfinished: neither the basis nor the checkpoint of pool a is used
+    _fake_pool_hashes(sess.pool, "b")
+    before = _snapshot(sess)
+    with pytest.raises(RuntimeError, match=r"basis.pt was fitted for other inputs \(pool_sha256 differ\)"):
+        train.run_training(sess)
+    assert _snapshot(sess) == before
+    paths.basis(0).unlink()
+    with pytest.raises(RuntimeError, match=r"phase1.ckpt.pt was written for other inputs \(pool_sha256 differ\)"):
+        train.run_training(sess)
+    assert steps == [] and torch_load(paths.basis(0))["pool_sha256"] == {k: "b" * 64 for k in
+                                                                         ("train", "stream_val", "eval_docs")}
+    assert train.run_training(sess, force=True)["trained"] == ["seed0/phase1", "seed0/phase2"]
+    assert steps == [(s, "A1") for s in range(4)] + [(s, "A2") for s in range(4)]
+    # finished on pool b; pool a again: refused for both phases, also when phase 2 alone is forced
+    steps.clear()
+    _fake_pool_hashes(sess.pool, "a")
+    finished = _snapshot(sess)
+    for phases, force in (((1, 2), False), ((2,), False), ((2,), True)):
+        with pytest.raises(RuntimeError, match="made from other inputs") as err:
+            train.run_training(sess, phases=phases, force=force)
+        for name in ("train/phase1.done.json", "arms/A1/meta.json", "arms/A1/weights.safetensors"):
+            assert f"{name} (pool_sha256)" in str(err.value)
+        assert ("train/budgets.json (pool_sha256)" in str(err.value)) == (not force)
+    assert _snapshot(sess) == finished and steps == []
+    # a seed directory of another config copied into the run directory
+    other_cfg = _two_phase_cfg()
+    other_cfg.train.lr = 2e-2
+    other = make_session(tmp_path / "other", cfg=other_cfg, model=tiny_neox)
+    train.run_training(other)
+    fresh = make_session(tmp_path / "fresh", cfg=_two_phase_cfg(), model=tiny_neox)
+    shutil.copytree(other.paths.seed_dir(0), fresh.paths.seed_dir(0))
+    steps.clear()
+    with pytest.raises(RuntimeError, match=r"arms/A2/weights.safetensors \(config_sha256\)"):
+        train.run_training(fresh)
+    with pytest.raises(RuntimeError, match=r"basis.pt was fitted for other inputs \(config_sha256 differ\)"):
+        train.run_training(fresh, force=True)  # force retrains, but never on a foreign basis
+    assert steps == []
+    fresh.paths.basis(0).unlink()
+    assert train.run_training(fresh, force=True)["trained"] == ["seed0/phase1", "seed0/phase2"]
+    assert train._foreign_products(fresh, 0, train._identity(fresh), set()) == []
+    ref = make_session(tmp_path / "ref", cfg=_two_phase_cfg(), model=tiny_neox)
+    train.run_training(ref)
+    _assert_same_results(fresh, ref)
+
+
+@pytest.mark.parametrize("case", ["empty held-out stream", "linear budget source", "ReLU arm without constraint",
+                                  "reserved budget source name", "pool of another length"])
+def test_unusable_inputs_are_refused_before_any_work(tmp_path, tiny_neox, monkeypatch, case):
+    """Inputs that cannot give a complete result fail before the first token is processed."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="A1")]
+    if case == "linear budget source":
+        arms = [ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
+                ArmSpec(name="A2", rate_cap=None, budget_from="LIN")]
+    elif case == "ReLU arm without constraint":
+        arms = [arms[0], ArmSpec(name="free", rate_cap=None)]
+    elif case == "reserved budget source name":
+        arms = [ArmSpec(name="n_tokens", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="n_tokens")]
+    sess = make_session(tmp_path, cfg=tiny_cfg(arms=arms, seeds=(0,)), model=tiny_neox)
+    if case == "empty held-out stream":
+        sess.pool.stream_val = sess.pool.stream_val[:0]
+    elif case == "pool of another length":
+        sess.pool = make_pool(seq_len=16, n_train=48, n_val=6, n_docs=5, eval_len=64)
+    message = {"empty held-out stream": r"held-out stream \(pool.stream_val\) is empty",
+               "linear budget source": r"budget sources \['LIN'\] have no firing rates",
+               "ReLU arm without constraint": r"arms \['free'\]: a ReLU arm needs rate_cap or budget_from",
+               "reserved budget source name": r"arm names \['n_tokens'\] collide with reserved keys",
+               "pool of another length": "token pool has seq_len 16, the config says 32"}[case]
+    captured = []
+    real_capture = sess.adapter.capture_x
+    monkeypatch.setattr(sess.adapter, "capture_x",
+                        lambda *args, **kwargs: (captured.append(1), real_capture(*args, **kwargs))[1])
+    with pytest.raises(ValueError, match=message):
+        train.run_training(sess)
+    with pytest.raises(ValueError, match=message):
+        train.benchmark(sess, steps=1)
+    assert captured == [] and _files(sess) == ["config.json"]
+
+
+def test_total_steps(tmp_path, tiny_neox):
+    sess = make_session(tmp_path, cfg=tiny_cfg(seeds=(0,)), model=tiny_neox)
+    assert sess.pool.n_train == 24
+    t = sess.cfg.train
+    for batch, limit, want in [(4, None, 6), (4, 100, 6), (4, 4, 4), (5, None, 4), (24, None, 1)]:
+        t.batch_seqs, t.max_steps = batch, limit
+        assert train.total_steps(sess) == want
+    for batch, limit in [(25, None), (4, 0), (0, None)]:
+        t.batch_seqs, t.max_steps = batch, limit
+        with pytest.raises(ValueError):
+            train.total_steps(sess)
+
+
+# ---------------------------------------------------------------------------- calibration, small helpers
+def test_calibration_inputs_brute_force_and_subsample(tmp_path, tiny_qwen, monkeypatch):
+    sess = make_session(tmp_path, arch="qwen", cfg=tiny_cfg(seeds=(0, 1)), model=tiny_qwen)
+    t, pool, ad = sess.cfg.train, sess.pool, sess.adapter
+    d_model = ad.geometry.d_model
+    n_all = t.calib_seqs * (pool.seq_len - t.calib_min_pos)  # 8 sequences x 28 positions
+    full = {}
+    for seed in (0, 1):
+        ids = pool.train_batch(pool.calib_indices(seed, t.calib_seqs))
+        want = ad.capture_x(sess.model, ids)[:, t.calib_min_pos:].reshape(-1, d_model)
+        full[seed] = train.calibration_inputs(sess, seed)
+        assert full[seed].shape == (n_all, d_model) and full[seed].dtype == torch.float32
+        assert torch.allclose(full[seed], want, atol=1e-5)
+    # more rows than the limit: a random subset drawn with the seed, in the original order
+    for limit in (50, n_all - 1):
+        monkeypatch.setattr(train, "CALIB_MAX_TOKENS", limit)
+        for seed in (0, 1):
+            keep = torch.randperm(n_all, generator=torch.Generator().manual_seed(seed))[:limit].sort().values
+            assert len(set(keep.tolist())) == limit
+            sub = train.calibration_inputs(sess, seed)
+            assert sub.shape == (limit, d_model) and torch.equal(sub, full[seed][keep])
+    monkeypatch.setattr(train, "CALIB_MAX_TOKENS", n_all)  # exactly at the limit: everything
+    assert torch.equal(train.calibration_inputs(sess, 0), full[0])
+    sess.cfg.train.calib_min_pos = pool.seq_len
+    with pytest.raises(ValueError):
+        train.calibration_inputs(sess, 0)
+
+
+def test_stored_basis_is_reused_and_checked(tmp_path, tiny_neox):
+    sess = make_session(tmp_path, cfg=tiny_cfg(seeds=(0, 1)), model=tiny_neox)
+    x = train.calibration_inputs(sess, 0)
+    assert not sess.paths.basis(0).exists()
+    unsaved = train.load_or_fit_basis(sess, 0, x, save=False)
+    assert not sess.paths.basis(0).exists()
+    fitted = train.load_or_fit_basis(sess, 0, x)
+    want = fit_basis(sess.adapter, x, 0)
+    assert _same_tree(fitted.state(), want.state()) and _same_tree(unsaved.state(), want.state())
+    # the stored basis wins over a new fit (here: on other data)
+    loaded = train.load_or_fit_basis(sess, 0, torch.randn(300, x.shape[1], generator=torch.Generator().manual_seed(0)))
+    assert _same_tree(loaded.state(), want.state())
+    # a basis file of another seed is refused
+    sess.paths.basis(1).parent.mkdir(parents=True, exist_ok=True)
+    sess.paths.basis(1).write_bytes(sess.paths.basis(0).read_bytes())
+    with pytest.raises(RuntimeError, match="fitted for seed 0"):
+        train.load_or_fit_basis(sess, 1, x)
+
+
+def test_tf32_only_inside_training_and_autocast_only_on_cuda():
+    cpu, cuda = torch.device("cpu"), torch.device("cuda")
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with train._tf32_matmul(cpu):
+            assert torch.backends.cuda.matmul.allow_tf32 is False
+        with train._tf32_matmul(cuda):
+            assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.backends.cuda.matmul.allow_tf32 is False
+        with pytest.raises(KeyError):
+            with train._tf32_matmul(cuda):
+                raise KeyError("crash inside training")
+        assert torch.backends.cuda.matmul.allow_tf32 is False
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+    for name, dtype in (("bfloat16", torch.bfloat16), ("float16", torch.float16), ("float32", None)):
+        assert train.prefix_autocast_dtype(TrainCfg(prefix_autocast=name), cuda) is dtype
+        assert train.prefix_autocast_dtype(TrainCfg(prefix_autocast=name), cpu) is None
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_heldout_kl_of_an_exact_copy_is_zero_up_to_float64_rounding(tmp_path, tiny_neox, tiny_qwen, arch):
+    """A student initialised as the identity map of the native projections (``ica_identity``)
+    reproduces q and k up to float32 rounding; its pattern KL is about 1e-13.  The held-out KL
+    must show that: not negative and below 1e-11 (a float32 KL is off by about 1e-9, with
+    either sign)."""
+    spec = ArmSpec(name="ID", rate_cap=0.2, init="ica_identity")
+    sess = make_session(tmp_path, arch=arch, cfg=tiny_cfg(arms=[spec], seeds=(0,)),
+                        model=_model(arch, tiny_neox, tiny_qwen))
+    ad = sess.adapter
+    x_calib = train.calibration_inputs(sess, 0)
+    student, _ = build_student(spec, ad, fit_basis(ad, x_calib, 0), x_calib, 0, sess.cfg.train.pin_momentum)
+    student.eval()
+    folded = _fold_by_hand(student)
+    x = _stream_x(sess)
+    for side, native in (("q", ad.native_q(x)), ("k", ad.native_k(x))):  # the copy is exact up to rounding
+        y, _ = _side_output_by_hand(getattr(folded, side), x)
+        assert float((y - native).abs().max()) <= 1e-5 * float(native.abs().max()), side
+    by_hand = _heldout_by_hand(ad, folded, x)["kl"]
+    got = train._stream_val_pass(sess, {"ID": student.fold()}, fidelity=True)["ID"]["pattern_kl"]
+    assert 0.0 <= by_hand < 1e-11 and 0.0 <= got < 1e-11, (by_hand, got)
+
+
+def _tf32_state():
+    """Both TF32 switches and the float32 matmul precision (None where torch refuses to tell)."""
+    try:
+        precision = torch.get_float32_matmul_precision()
+    except RuntimeError:
+        precision = None
+    return torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32, precision
+
+
+def _restore_tf32(state):
+    torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = state[:2]
+    if state[2] is not None:
+        torch.set_float32_matmul_precision(state[2])
+
+
+def test_measurements_run_without_tf32_and_autocast_whatever_the_process_set(tmp_path, tiny_qwen, monkeypatch):
+    """The process allows TF32 (matmul and cuDNN).  Every capture of layer inputs for a
+    measurement (calibration, budgets, held-out numbers; also in the benchmark) must run
+    without autocast and without TF32; the captures of the training steps get the autocast
+    dtype inside the TF32 block.  CUDA is simulated: the TF32 block of the training steps sets
+    the switch as ``_tf32_matmul`` does on CUDA, ``prefix_autocast_dtype`` returns bfloat16."""
+    sess = make_session(tmp_path, arch="qwen", cfg=_two_phase_cfg(), model=tiny_qwen)
+    seen = []
+    in_training = []
+    real_capture = sess.adapter.capture_x
+
+    def capture(model, ids, autocast_dtype=None):
+        seen.append(("train" if in_training else "measure", autocast_dtype,
+                     torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32))
+        return real_capture(model, ids)  # plain float32 on the CPU
+
+    @contextlib.contextmanager
+    def tf32_as_on_cuda(device):
+        old = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = True
+        in_training.append(True)
+        try:
+            yield
+        finally:
+            in_training.clear()
+            torch.backends.cuda.matmul.allow_tf32 = old
+
+    monkeypatch.setattr(sess.adapter, "capture_x", capture)
+    monkeypatch.setattr(train, "_tf32_matmul", tf32_as_on_cuda)
+    monkeypatch.setattr(train, "prefix_autocast_dtype", lambda tcfg, device: torch.bfloat16)
+    old = _tf32_state()
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+        train.run_training(sess)
+        n_run = len(seen)
+        train.benchmark(sess, steps=1)
+        flags_after = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    finally:
+        _restore_tf32(old)
+    assert flags_after == (True, True)  # the process setting is back
+    measure_ok, train_ok = ("measure", None, False, False), ("train", torch.bfloat16, True, False)
+    for part in (seen[:n_run], seen[n_run:]):
+        assert set(part) == {measure_ok, train_ok}
+    # run: calibration (8 sequences in batches of 4), budgets and two held-out passes (6 each),
+    # 2 x 4 training steps; benchmark: calibration, 3 + 1 steps
+    assert [s[0] for s in seen].count("train") == 8 + 4 and len(seen) == 2 + 3 * 2 + 8 + 2 + 4
+
+
+def test_tf32_switches_and_the_matmul_precision_are_restored_by_name():
+    """``_measurement_precision`` switches TF32 off for matmul and cuDNN, ``_tf32_matmul``
+    on CUDA switches the matmul on inside it; afterwards switches and precision are what they
+    were, also a precision ("medium") that the switch alone cannot express."""
+    cuda = torch.device("cuda")
+    old = _tf32_state()
+    try:
+        for precision, cudnn in (("medium", True), ("high", False), ("highest", True)):
+            torch.set_float32_matmul_precision(precision)
+            torch.backends.cudnn.allow_tf32 = cudnn
+            with pytest.raises(KeyError):
+                with train._measurement_precision():
+                    assert (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) == (False, False)
+                    with train._tf32_matmul(cuda):
+                        assert (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) == (True,
+                                                                                                          False)
+                    assert torch.backends.cuda.matmul.allow_tf32 is False
+                    raise KeyError("crash inside a measurement")
+            assert torch.get_float32_matmul_precision() == precision
+            assert torch.backends.cuda.matmul.allow_tf32 is (precision != "highest")
+            assert torch.backends.cudnn.allow_tf32 is cudnn
+    finally:
+        _restore_tf32(old)
+
+
+def test_log_lines_encode_undefined_values_and_survive_a_torn_line(tmp_path):
+    path = tmp_path / "train" / "phase1.log.jsonl"
+    records = [{"step": s, "arm": "A", "loss": 0.5 * s, "q": {"n_over": float("nan"), "rate_max": float("inf")},
+                "k": {"n_dead": 3, "x": [float("-inf"), 1.5]}} for s in range(4)]
+    train._append_log(path, records[:2])
+    train._append_log(path, records[2:])
+    lines = path.read_text().splitlines()
+    assert len(lines) == 4
+
+    def bare_constant(name):
+        raise AssertionError(f"bare {name} in a JSON line")
+
+    for line in lines:  # strict JSON: non-finite numbers are strings
+        json.loads(line, parse_constant=bare_constant)
+    back = train.read_log(path)
+    assert [(r["step"], r["arm"], r["loss"], r["k"]["n_dead"]) for r in back] == [
+        (s, "A", 0.5 * s, 3) for s in range(4)]
+    assert math.isnan(as_float(back[0]["q"]["n_over"])) and as_float(back[0]["q"]["rate_max"]) == math.inf
+    assert as_float(back[3]["k"]["x"][0]) == -math.inf and back[3]["k"]["x"][1] == 1.5
+    with open(path, "a", encoding="utf-8") as f:
+        f.write('{"arm": "A", "step": 4, "lo')
+    assert train.read_log(path) == back
+    train._truncate_log(path, 2)
+    assert train.read_log(path) == back[:2] and path.read_text().count("\n") == 2
+    train._truncate_log(path, 0)
+    assert not path.exists()
+    train._truncate_log(path, 0)
+    assert train.read_log(path) == []
+
+
+# ---------------------------------------------------------------------------- benchmark
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_benchmark_reports_positive_timings_and_writes_only_bench_json(tmp_path, tiny_neox, tiny_qwen, arch):
+    sess = make_session(tmp_path, arch=arch, cfg=tiny_cfg(), model=_model(arch, tiny_neox, tiny_qwen))
+    before = _files(sess)
+    out = train.benchmark(sess, steps=3)
+    assert _files(sess) == sorted(before + ["bench.json"])
+    stored = read_json(sess.paths.bench_json)
+    assert stored["seconds_per_step_arm"] == out["seconds_per_step_arm"] and stored["config_sha256"] == sess.sha
+    assert math.isnan(as_float(stored["peak_memory_bytes"])) and stored["device_type"] == "cpu"
+    assert set(out["seconds_per_step_arm"]) == {"A1", "A3", "A4r2", "K2", "LIN"}
+    assert out["seconds_per_step_prefix"] > 0 and all(v > 0 for v in out["seconds_per_step_arm"].values())
+    assert out["seconds_per_step"] == pytest.approx(out["seconds_per_step_prefix"]
+                                                    + sum(out["seconds_per_step_arm"].values()))
+    assert out["tokens_per_s"] > 0 and out["hours_phase1_per_seed"] > 0 and out["hours_phase2_per_seed"] > 0
+    with pytest.raises(ValueError):
+        train.benchmark(sess, steps=0)
+
+
+def test_benchmark_arithmetic_with_a_known_clock(tmp_path, tiny_neox, monkeypatch):
+    """A clock that only advances by known amounts: 0.25 s per shared prefix, a different time
+    per arm, and 1000 s for everything during the three warm-up steps (which must not count)."""
+    cfg = tiny_cfg(seeds=(1, 0))
+    sess = make_session(tmp_path, cfg=cfg, model=tiny_neox)
+    cost = {"A1": 2.0, "A3": 3.0, "A4r2": 5.0, "K2": 7.0, "LIN": 11.0}
+    clock = {"now": 0.0, "prefix_calls": 0, "steps": []}
+    real_targets, real_step = train._native_targets, train._arm_step
+
+    def warm_up():
+        return clock["prefix_calls"] <= train.BENCH_WARMUP_STEPS
+
+    def targets(adapter, x):
+        clock["prefix_calls"] += 1
+        clock["now"] += 1000.0 if warm_up() else 0.25
+        return real_targets(adapter, x)
+
+    def step(arm, *args):
+        clock["now"] += 1000.0 if warm_up() else cost[arm.spec.name]
+        clock["steps"].append(args[6])
+        return real_step(arm, *args)
+
+    monkeypatch.setattr(train, "_native_targets", targets)
+    monkeypatch.setattr(train, "_arm_step", step)
+    monkeypatch.setattr(train, "time", types.SimpleNamespace(perf_counter=lambda: clock["now"]))
+    out = train.benchmark(sess, steps=4)
+    assert clock["prefix_calls"] == 7 and out["steps_timed"] == 4 and out["steps_warmup"] == 3
+    assert sorted(set(clock["steps"])) == [0, 1, 2, 3]  # never a step index beyond the schedule (4 steps)
+    assert out["seed"] == 1 and out["optimizer"] == "adamw" and out["device"] == "cpu"
+    assert out["seconds_per_step_prefix"] == pytest.approx(0.25)
+    assert out["seconds_per_step_arm"] == pytest.approx(cost)
+    assert out["seconds_per_step"] == pytest.approx(28.25)
+    assert (out["tokens_per_step"], out["batch_seqs"], out["seq_len"]) == (128, 4, 32)
+    assert out["tokens_per_s"] == pytest.approx(128 / 28.25)
+    assert (out["steps_full"], out["n_arms_phase1"], out["n_arms_phase2"]) == (4, 5, 2)
+    assert out["hours_phase1_per_seed"] == pytest.approx(4 * 28.25 / 3600)
+    # phase 2: its 2 arms at the mean cost of a phase-1 arm
+    assert out["hours_phase2_per_seed"] == pytest.approx(4 * (0.25 + 2 * 28.0 / 5) / 3600)
+    assert out["prefix_autocast"] == "float32" and out["matmul_tf32"] is False
+    assert not sess.paths.basis(1).exists() and not sess.paths.seed_dir(1).exists()
+
+
+# ---------------------------------------------------------------------------- experimental optimiser
+def test_normuonh_trains_resumes_and_keeps_the_spheres(tmp_path, tiny_qwen):
+    def make(sub):
+        cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "A4r2", "A2")], seeds=(0,))
+        cfg.train.optimizer, cfg.train.retract = "normuonh", False
+        return make_session(tmp_path / sub, arch="qwen", cfg=cfg, model=tiny_qwen)
+
+    ref = make("ref")
+    train.run_training(ref)
+    sess = make("resumed")
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, phases=(1,), _stop_after=3)
+    train.run_training(sess)
+    _assert_same_results(sess, ref)
+    meta = read_json(ref.paths.arm_meta(0, "A4r2"))
+    assert meta["optimizer"] == "normuonh" and meta["lr"] == {"sphere": 1e-2, "matrices": 1e-2, "vectors": 1e-2}
+    assert read_json(ref.paths.arm_meta(0, "A1"))["lr"] == {"sphere": 1e-2, "vectors": 1e-2}
+    # encoder and decoder of every head keep the Frobenius norm of the initialisation (the
+    # trainer's own retraction is switched off here), although the weights have moved
+    x_calib = train.calibration_inputs(ref, 0)
+    basis = train.load_or_fit_basis(ref, 0, x_calib)
+    for phase, name in ((1, "A1"), (1, "A4r2"), (2, "A2")):
+        student, _ = build_student(ref.cfg.arm(name), ref.adapter, basis, x_calib, 0, ref.cfg.train.pin_momentum)
+        state = torch_load(ref.paths.train_ckpt(0, phase))["arms"][name]["model"]
+        for key, init in student.state_dict().items():
+            if key in ("q.enc_w", "q.dec", "k.enc_w", "k.dec"):
+                assert torch.allclose(state[key].flatten(1).norm(dim=1), init.flatten(1).norm(dim=1), rtol=1e-5), key
+                assert float((state[key] - init).abs().max()) > 1e-3, key
+
+
+# ---------------------------------------------------------------------------- statistics, cadence
+def test_rate_statistics_by_hand():
+    cap = ArmSpec(name="c", rate_cap=0.25)
+    budget = ArmSpec(name="b", rate_cap=None, budget_from="c")
+    linear = ArmSpec(name="l", activation="identity", init="random", rate_cap=None)
+    # batch rates of 2 heads x 4 neurons (all exactly representable)
+    rates = torch.tensor([[0.0, 0.25, 0.5, 0.75], [0.0, 0.0, 0.25, 0.125]])
+    assert train._batch_rate_stats(cap, rates, None, 0.25) == {
+        "rate_mean": 0.234375, "rate_max": 0.75, "n_over": 2, "n_dead": 3, "n_dense": 4}  # > cap, == 0, >= threshold
+    # head means 0.375 and 0.09375 against budgets 0.25 and 0.125: excesses +0.125 and -0.03125
+    assert train._batch_rate_stats(budget, rates, torch.tensor([0.25, 0.125]), 0.5) == {
+        "rate_mean": 0.234375, "rate_max": 0.75, "n_over": 0.125, "n_dead": 3, "n_dense": 2}
+    assert train._batch_rate_stats(budget, rates, torch.tensor([0.5, 0.125]), 0.5)["n_over"] == -0.03125
+    got = train._batch_rate_stats(linear, rates, None, 0.25)
+    assert set(got) == {"rate_mean", "rate_max", "n_over", "n_dead", "n_dense"}
+    assert all(math.isnan(v) for v in got.values())
+    # held-out rates, cap 0.2: above 1.15 x 0.2 = 0.23 are 0.24, 0.9, 0.5; at least 0.2 are six
+    held = torch.tensor([[0.0, 0.22, 0.24, 0.9], [0.1, 0.2, 0.225, 0.5]], dtype=torch.float64)
+    got = train._heldout_side(ArmSpec(name="c", rate_cap=0.2), held, 2, 4, 0.2)
+    assert got == {"rate_mean": pytest.approx(0.298125), "rate_max": 0.9, "frac_over_cap": 0.375, "n_dense": 6,
+                   "n_neurons": 8, "rate_head": pytest.approx([0.34, 0.25625])}
+    assert math.isnan(train._heldout_side(budget, held, 2, 4, 0.2)["frac_over_cap"])
+    none = train._heldout_side(linear, None, 2, 4, 0.2)
+    assert none["n_neurons"] == 8 and len(none["rate_head"]) == 2
+    assert all(math.isnan(v) for v in [none["rate_mean"], none["rate_max"], none["frac_over_cap"], none["n_dense"],
+                                       *none["rate_head"]])
+    with pytest.raises(RuntimeError):
+        train._heldout_side(cap, held, 4, 2, 0.2)
+
+
+def test_log_cadence_seeding_and_wall_clock(tmp_path, tiny_neox, monkeypatch):
+    """``log_every = 3`` over 5 steps: records at steps 0, 3 and at the last step.  With a
+    clock that advances 2 s per step, the throughput of a record is (tokens since the previous
+    record) / (seconds since then) = 64 tokens/s throughout, a phase takes 10 s, and the time
+    of an interrupted phase adds up over the restart (the repeated step counts once)."""
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "LIN")], seeds=(0, 1))
+    cfg.train.max_steps, cfg.train.log_every = 5, 3
+    sess = make_session(tmp_path, cfg=cfg, model=tiny_neox)
+    clock, seeded = {"now": 100.0}, []
+    real_targets, real_seed = train._native_targets, train.seed_everything
+
+    def targets(adapter, x):
+        clock["now"] += 2.0
+        return real_targets(adapter, x)
+
+    monkeypatch.setattr(train, "_native_targets", targets)
+    monkeypatch.setattr(train, "time", types.SimpleNamespace(perf_counter=lambda: clock["now"]))
+    monkeypatch.setattr(train, "seed_everything", lambda seed: (seeded.append(seed), real_seed(seed))[1])
+    train.run_training(sess, seeds=[0])
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, seeds=[1], _stop_after=3)  # checkpoint after step 2 (4 s), step 3 is lost
+    assert torch_load(sess.paths.train_ckpt(1, 1))["wall_seconds"] == 4.0
+    train.run_training(sess, seeds=[1])
+    assert seeded == [0, 1, 1]
+    for seed in (0, 1):
+        records = train.read_log(sess.paths.train_log(seed, 1))
+        assert [(r["step"], r["arm"]) for r in records] == [(s, n) for s in (0, 3, 4) for n in ("A1", "LIN")]
+        assert all(r["tokens_per_s"] == 64.0 for r in records)
+        assert read_json(sess.paths.train_done(seed, 1))["wall_seconds"] == 10.0
+        for name in ("A1", "LIN"):
+            meta = read_json(sess.paths.arm_meta(seed, name))
+            assert meta["wall_seconds"] == 10.0 and meta["last_log"]["step"] == 4

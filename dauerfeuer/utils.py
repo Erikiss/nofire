@@ -158,10 +158,18 @@ def git_revision(repo_dir: str | os.PathLike | None = None) -> str:
         return "unknown"
 
 
+def prereg_sha256() -> str | None:
+    """Hash of the preregistration in this checkout (None if the file is not there): every
+    result file records under which version of the preregistration it was produced."""
+    path = Path(__file__).resolve().parent.parent / "docs" / "praeregistrierung.md"
+    return sha256_file(path) if path.exists() else None
+
+
 def provenance() -> dict[str, Any]:
     """Environment facts stored next to every result file."""
     info: dict[str, Any] = {
         "git": git_revision(),
+        "prereg_sha256": prereg_sha256(),
         "python": sys.version.split()[0],
         "torch": torch.__version__,
         "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

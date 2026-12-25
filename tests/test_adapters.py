@@ -15,8 +15,46 @@ def test_self_check_matches_library(which, layer, tiny_neox, tiny_qwen, ids):
     adapter = make_adapter(model, layer)
     report = adapter.self_check(model, ids, rtol=1e-4)
     assert report["rel_err_attn_out"] < 1e-4
-    assert report["rel_err_logits"] < 1e-4
+    assert report["rel_err_hook"] < 1e-6  # the library's own output hooked back in
+    assert report["rel_err_logits"] < 1e-4  # tiny models barely amplify rounding differences
     assert abs(report["kl_native_vs_rehooked"]) < 1e-9
+    assert 0.0 <= report["kl_noise"] < 1e-9 and report["rel_err_logits_noise"] < 1e-4
+
+
+@pytest.mark.parametrize("which", ["neox", "qwen"])
+def test_self_check_judges_each_part(which, tiny_neox, tiny_qwen, ids, monkeypatch):
+    """Each judged part of the self-check must be able to fail on its own."""
+    model = tiny_neox if which == "neox" else tiny_qwen
+    adapter = make_adapter(model, 1)
+    with pytest.raises(AssertionError, match="self-check failed"):  # part 3: the KL is judged
+        adapter.self_check(model, ids, kl_tol=-1.0)
+
+    true_attend = adapter.attend_native
+
+    def off_by_a_permille(x):  # part 1: our block 0.1 % off
+        out = dict(true_attend(x))
+        out["out"] = out["out"] * 1.001
+        return out
+
+    monkeypatch.setattr(adapter, "attend_native", off_by_a_permille)
+    with pytest.raises(AssertionError, match="self-check failed"):
+        adapter.self_check(model, ids)
+    monkeypatch.setattr(adapter, "attend_native", true_attend)
+
+    true_replaced = adapter.replaced
+
+    def leaky_hook(fn, record=None):  # part 2: a hook that is not transparent
+        # (not a constant offset: LayerNorm would remove that before the logits)
+        def leak(x):
+            out = fn(x)
+            return out + 0.1 * out.flip(-1)
+        return true_replaced(leak, record)
+
+    monkeypatch.setattr(adapter, "replaced", leaky_hook)
+    with pytest.raises(AssertionError, match="self-check failed"):
+        adapter.self_check(model, ids)
+    monkeypatch.setattr(adapter, "replaced", true_replaced)
+    adapter.self_check(model, ids)  # and the intact adapter passes
 
 
 @pytest.mark.parametrize("which", ["neox", "qwen"])
@@ -88,3 +126,5 @@ def test_pythia70m_self_check():
     for layer in (0, 3, 5):
         report = make_adapter(model, layer).self_check(model, ids)
         assert report["rel_err_attn_out"] < 2e-4
+        assert report["rel_err_hook"] < 2e-4
+        assert report["kl_native_vs_rehooked"] < 1e-6
