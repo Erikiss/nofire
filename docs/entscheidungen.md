@@ -177,8 +177,10 @@ beiden umgegangen wird.
   liefert 1/256 der Tokens. Zwei der 256 Dokumente stammen aus Gutenberg (Nummer 1 451 und
   1 584). Die Zusammensetzung nach Teilmengen unterscheidet sich nicht erkennbar von der der
   Auswertungsdokumente (Chi-Quadrat 12,1 bei 12 Freiheitsgraden, p = 0,44, nachgerechnet
-  aus den Häufigkeiten im Manifest). Für Qwen3-1.7B steht
-  der Neubau noch aus.
+  aus den Häufigkeiten im Manifest). Qwen3-1.7B: Strom aus Nummer 1 414 bis
+  3 608 (2 203 Dokumente nach dem letzten Auswertungsdokument gelesen); dieselben fünf
+  Dokumente werden als Kopien ausgelassen; 11 der 200 Auswertungsdokumente teilen eine Folge
+  von mindestens 50 Tokens mit dem Trainingspool, die längste 372 Tokens (Nummer 390).
 - **Einschränkung**: Dokumente mit mindestens 2 048 Tokens sind keine Zufallsstichprobe von
   The Pile (mehr PubMed Central, GitHub, FreeLaw, ArXiv). Die Zusammensetzung steht im
   Manifest des Pools.

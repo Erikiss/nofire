@@ -34,11 +34,14 @@ data:
   # same text as for Pythia. Whether Qwen3 was trained on it is not known.
   dataset: monology/pile-uncopyrighted
   revision: 3be90335b66f24456a5d6659d9c8d208c0357119  # VERIFIED: commit of branch main
-  # VERIFIED, counted with the Qwen3 tokenizer: the pool of 100 M tokens is the first 69,865 documents
-  # of val.jsonl.zst; the 200 evaluation documents are found among the first 1,406 documents of
-  # test.jsonl.zst, and the held-out stream is the 159 documents after them. Two of these 1,565
-  # documents are exact copies of a document of the training pool (documents 32 and 597, both far
-  # shorter than 2,048 tokens) and are passed over (configs/pythia410m_core.yaml explains the rule).
+  # VERIFIED, counted with the Qwen3 tokenizer (manifest of the pool built on 2026-12-25, format 2):
+  # the pool of 100 M tokens is the first 69,865 documents of val.jsonl.zst; the 200 evaluation
+  # documents are found among the first 1,406 documents of test.jsonl.zst, and the held-out stream
+  # is the next 256 documents with at least 2,048 tokens, documents 1,414 to 3,608. Five of the 3,609
+  # documents read are exact copies of a document of the training pool and are passed over: 32, 597,
+  # 1,960, 3,175 and 3,178 (371, 1, 39, 1 and 3,283 tokens; configs/pythia410m_core.yaml explains the
+  # rule). 11 of the 200 evaluation documents share a run of at least 50 tokens with the training
+  # pool (recorded, not excluded; the longest 372 tokens, test document 390, GitHub).
   train_files: [val.jsonl.zst]  # VERIFIED: 338,045,152 bytes, 179,996 documents
   eval_files: [test.jsonl.zst]  # VERIFIED: 337,771,483 bytes, 180,378 documents
   text_column: text
