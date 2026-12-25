@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dauerfeuer"
+version = "0.1.0"
+description = "What do dense (always-on) query/key neurons compute, and what does capping them cost?"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "transformers>=4.51",
+    "datasets>=2.19",
+    "huggingface_hub>=0.23",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "matplotlib>=3.8",
+    "pyyaml>=6.0",
+    "safetensors>=0.4",
+    "zstandard>=0.22",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "nbformat>=5.9", "scikit-learn>=1.4"]
+
+[project.scripts]
+dauerfeuer = "dauerfeuer.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dauerfeuer*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "network: needs Hugging Face access (model or dataset download)",
+    "slow: takes more than a few seconds on CPU",
+]
+addopts = "-q"

@@ -1,0 +1,322 @@
+"""The replacement for the query and key maps: a layer of ReLU neurons per head and side.
+
+Per head and side (query or key), following the original recipe:
+
+    pre = W x + b                       (queries)
+    pre = (W x - mu) / sqrt(var + eps) + b    (keys, "K-pinning": batch statistics while
+                                               training, an EMA of them at inference)
+    z   = ReLU(pre)
+    y   = gain * sum_a z_a D_a          (no decoder bias, no linear skip)
+
+Arms 3 and 4 of the experiment add a *dense path* next to the neurons:
+
+    y  +=  c  +  B (A x)                (c: static bias, B A: linear map of rank r)
+
+``fold()`` turns a trained side into plain inference tensors ``z = act(W x + b)``,
+``y = sum_a z_a d_a (+ dense path)`` which is what evaluation and analysis use.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .adapters.base import AttentionAdapter, Geometry
+from .config import ArmSpec
+
+PIN_EPS = 1e-5
+
+
+@dataclass
+class SideOut:
+    y: torch.Tensor  # [B, T, H, d]  what goes into the attention (neurons + dense path)
+    neuron: torch.Tensor  # [B, T, H, d]  neuron part only
+    pre: torch.Tensor  # [B, T, H, M]
+    z: torch.Tensor  # [B, T, H, M]
+    fired: torch.Tensor  # [B, T, H, M] bool
+
+
+class QKSide(nn.Module):
+    """All heads of one side (query or key) of one layer."""
+
+    def __init__(self, n_heads: int, n_neurons: int, d_model: int, d_head: int, *, activation: str = "relu",
+                 pin: bool = False, static_bias: bool = False, dense_rank: int = 0,
+                 pin_momentum: float = 0.05) -> None:
+        super().__init__()
+        self.n_heads, self.n_neurons, self.d_model, self.d_head = n_heads, n_neurons, d_model, d_head
+        self.activation = activation
+        self.pin = pin
+        self.pin_momentum = pin_momentum
+        self.static_bias = static_bias
+        self.dense_rank = dense_rank
+        H, M = n_heads, n_neurons
+        self.enc_w = nn.Parameter(torch.zeros(H, M, d_model))
+        self.enc_b = nn.Parameter(torch.zeros(H, M))
+        self.dec = nn.Parameter(torch.zeros(H, M, d_head))
+        self.gain = nn.Parameter(torch.ones(H))
+        if static_bias:
+            self.dp_bias = nn.Parameter(torch.zeros(H, d_head))
+        if dense_rank > 0:
+            self.dp_A = nn.Parameter(torch.zeros(H, dense_rank, d_model))
+            self.dp_B = nn.Parameter(torch.zeros(H, d_head, dense_rank))
+        self.register_buffer("pin_mean", torch.zeros(H, M))
+        self.register_buffer("pin_var", torch.ones(H, M))
+        self.register_buffer("radius_w", torch.ones(H))
+        self.register_buffer("radius_dec", torch.ones(H))
+
+    # ------------------------------------------------------------------ forward
+    def preact(self, x: torch.Tensor) -> torch.Tensor:
+        H, M = self.n_heads, self.n_neurons
+        raw = F.linear(x, self.enc_w.view(H * M, self.d_model)).view(*x.shape[:-1], H, M)
+        if not self.pin:
+            return raw + self.enc_b
+        if self.training:
+            # batch statistics over all tokens except position 0 (as in the original recipe)
+            body = raw[:, 1:] if raw.shape[1] > 1 else raw
+            flat = body.reshape(-1, H, M)
+            mean = flat.mean(0)
+            var = flat.var(0, unbiased=False)
+            with torch.no_grad():
+                m = self.pin_momentum
+                self.pin_mean.mul_(1 - m).add_(m * mean)
+                self.pin_var.mul_(1 - m).add_(m * var)
+        else:
+            mean, var = self.pin_mean, self.pin_var
+        return (raw - mean) * torch.rsqrt(var + PIN_EPS) + self.enc_b
+
+    def dense_path(self, x: torch.Tensor) -> torch.Tensor | None:
+        out = None
+        if self.static_bias:
+            out = self.dp_bias.expand(*x.shape[:-1], self.n_heads, self.d_head)
+        if self.dense_rank > 0:
+            a = torch.einsum("...m,hrm->...hr", x, self.dp_A)
+            lr = torch.einsum("...hr,hdr->...hd", a, self.dp_B)
+            out = lr if out is None else out + lr
+        return out
+
+    def forward(self, x: torch.Tensor, neuron_mask: torch.Tensor | None = None) -> SideOut:
+        """``neuron_mask`` ([H, M], 0/1) silences neurons (used by ablations)."""
+        pre = self.preact(x)
+        if self.activation == "relu":
+            z = torch.relu(pre)
+            fired = pre > 0
+        else:
+            z = pre
+            fired = torch.ones_like(pre, dtype=torch.bool)
+        if neuron_mask is not None:
+            z = z * neuron_mask.to(z.dtype)
+        neuron = torch.einsum("...hm,hmd->...hd", z, self.dec) * self.gain[:, None]
+        dense = self.dense_path(x)
+        y = neuron if dense is None else neuron + dense
+        return SideOut(y=y, neuron=neuron, pre=pre, z=z, fired=fired)
+
+    # ------------------------------------------------------------------ constraints / export
+    @torch.no_grad()
+    def set_radii(self) -> None:
+        self.radius_w.copy_(self.enc_w.flatten(1).norm(dim=1))
+        self.radius_dec.copy_(self.dec.flatten(1).norm(dim=1))
+
+    @torch.no_grad()
+    def retract(self) -> None:
+        """Rescale encoder and decoder of every head back to their initial Frobenius norm."""
+        for p, r in ((self.enc_w, self.radius_w), (self.dec, self.radius_dec)):
+            n = p.flatten(1).norm(dim=1).clamp_min(1e-12)
+            p.mul_((r / n).view(-1, 1, 1))
+
+    @torch.no_grad()
+    def fold(self) -> "FoldedSide":
+        """Inference form with gains and pinning statistics folded in (EMA statistics)."""
+        if self.pin:
+            c = torch.rsqrt(self.pin_var + PIN_EPS)
+            W = self.enc_w * c[..., None]
+            b = self.enc_b - self.pin_mean * c
+        else:
+            W, b = self.enc_w.clone(), self.enc_b.clone()
+        dec = self.dec * self.gain[:, None, None]
+        return FoldedSide(
+            W=W.detach().clone(), b=b.detach().clone(), dec=dec.detach().clone(), activation=self.activation,
+            dp_bias=self.dp_bias.detach().clone() if self.static_bias else None,
+            dp_A=self.dp_A.detach().clone() if self.dense_rank > 0 else None,
+            dp_B=self.dp_B.detach().clone() if self.dense_rank > 0 else None,
+        )
+
+    def param_groups(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+        """(matrices, vectors): the two groups get separate learning rates / optimisers."""
+        mats = [self.enc_w, self.dec]
+        vecs = [self.enc_b, self.gain]
+        if self.static_bias:
+            vecs.append(self.dp_bias)
+        if self.dense_rank > 0:
+            mats += [self.dp_A, self.dp_B]
+        return mats, vecs
+
+
+@dataclass
+class FoldedSide:
+    """Plain tensors of one trained side: ``z = act(W x + b)``, ``y = z @ dec + dense path``."""
+
+    W: torch.Tensor  # [H, M, d_model]
+    b: torch.Tensor  # [H, M]
+    dec: torch.Tensor  # [H, M, d_head]  (gain folded in)
+    activation: str = "relu"
+    dp_bias: torch.Tensor | None = None  # [H, d_head]
+    dp_A: torch.Tensor | None = None  # [H, r, d_model]
+    dp_B: torch.Tensor | None = None  # [H, d_head, r]
+
+    @property
+    def n_heads(self) -> int:
+        return self.W.shape[0]
+
+    @property
+    def n_neurons(self) -> int:
+        return self.W.shape[1]
+
+    def to(self, device: torch.device | str) -> "FoldedSide":
+        return FoldedSide(**{k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+                             for k, v in self.__dict__.items()})
+
+    def preact(self, x: torch.Tensor) -> torch.Tensor:
+        H, M, m = self.W.shape
+        return F.linear(x, self.W.view(H * M, m), self.b.view(H * M)).view(*x.shape[:-1], H, M)
+
+    def acts(self, x: torch.Tensor) -> torch.Tensor:
+        pre = self.preact(x)
+        return torch.relu(pre) if self.activation == "relu" else pre
+
+    def dense_path(self, x: torch.Tensor) -> torch.Tensor | None:
+        out = None
+        if self.dp_bias is not None:
+            out = self.dp_bias.expand(*x.shape[:-1], *self.dp_bias.shape)
+        if self.dp_A is not None:
+            a = torch.einsum("...m,hrm->...hr", x, self.dp_A)
+            lr = torch.einsum("...hr,hdr->...hd", a, self.dp_B)
+            out = lr if out is None else out + lr
+        return out
+
+    def forward_parts(self, x: torch.Tensor, neuron_mask: torch.Tensor | None = None
+                      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Returns ``(z, neuron_part, dense_part)``."""
+        z = self.acts(x)
+        if neuron_mask is not None:
+            z = z * neuron_mask.to(z.dtype)
+        neuron = torch.einsum("...hm,hmd->...hd", z, self.dec)
+        return z, neuron, self.dense_path(x)
+
+    def __call__(self, x: torch.Tensor, neuron_mask: torch.Tensor | None = None) -> torch.Tensor:
+        _, neuron, dense = self.forward_parts(x, neuron_mask)
+        return neuron if dense is None else neuron + dense
+
+    def state(self, prefix: str) -> dict[str, torch.Tensor]:
+        out = {f"{prefix}W": self.W, f"{prefix}b": self.b, f"{prefix}dec": self.dec}
+        for k in ("dp_bias", "dp_A", "dp_B"):
+            v = getattr(self, k)
+            if v is not None:
+                out[f"{prefix}{k}"] = v
+        return out
+
+    @staticmethod
+    def from_state(state: dict[str, torch.Tensor], prefix: str, activation: str) -> "FoldedSide":
+        return FoldedSide(W=state[f"{prefix}W"], b=state[f"{prefix}b"], dec=state[f"{prefix}dec"],
+                          activation=activation, dp_bias=state.get(f"{prefix}dp_bias"),
+                          dp_A=state.get(f"{prefix}dp_A"), dp_B=state.get(f"{prefix}dp_B"))
+
+
+class QKNeurons(nn.Module):
+    """Query side and key side of one layer for one experimental arm."""
+
+    def __init__(self, geometry: Geometry, spec: ArmSpec, pin_momentum: float = 0.05) -> None:
+        super().__init__()
+        self.geometry = geometry
+        self.spec = spec
+        M = 2 * geometry.d_head + spec.extra_neurons
+        common = dict(n_neurons=M, d_model=geometry.d_model, d_head=geometry.d_head,
+                      activation=spec.activation, static_bias=spec.static_bias, dense_rank=spec.dense_rank,
+                      pin_momentum=pin_momentum)
+        relu = spec.activation == "relu"
+        self.q = QKSide(geometry.n_q_heads, pin=spec.q_pin and relu, **common)
+        self.k = QKSide(geometry.n_k_heads, pin=spec.k_pin and relu, **common)
+
+    def side(self, which: str) -> QKSide:
+        return self.q if which == "q" else self.k
+
+    def forward(self, x: torch.Tensor) -> tuple[SideOut, SideOut]:
+        return self.q(x), self.k(x)
+
+    @torch.no_grad()
+    def retract(self) -> None:
+        self.q.retract()
+        self.k.retract()
+
+    def fold(self) -> "FoldedQK":
+        return FoldedQK(q=self.q.fold(), k=self.k.fold(), activation=self.spec.activation)
+
+    def n_parameters(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+
+@dataclass
+class FoldedQK:
+    q: FoldedSide
+    k: FoldedSide
+    activation: str = "relu"
+
+    def to(self, device: torch.device | str) -> "FoldedQK":
+        return FoldedQK(q=self.q.to(device), k=self.k.to(device), activation=self.activation)
+
+    def side(self, which: str) -> FoldedSide:
+        return self.q if which == "q" else self.k
+
+    def state(self) -> dict[str, torch.Tensor]:
+        return {**self.q.state("q."), **self.k.state("k.")}
+
+    @staticmethod
+    def from_state(state: dict[str, torch.Tensor], activation: str = "relu") -> "FoldedQK":
+        return FoldedQK(q=FoldedSide.from_state(state, "q.", activation),
+                        k=FoldedSide.from_state(state, "k.", activation), activation=activation)
+
+    def attend(self, adapter: AttentionAdapter, x: torch.Tensor,
+               q_mask: torch.Tensor | None = None, k_mask: torch.Tensor | None = None,
+               q_add: torch.Tensor | None = None, k_add: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """Attention block with this replacement; ``*_mask`` silence neurons, ``*_add`` is added
+        to the raw queries/keys (used when a block of neurons is replaced by an approximation)."""
+        q_raw = self.q(x, q_mask)
+        k_raw = self.k(x, k_mask)
+        if q_add is not None:
+            q_raw = q_raw + q_add
+        if k_add is not None:
+            k_raw = k_raw + k_add
+        return adapter.attend(x, q_raw, k_raw)
+
+
+def save_folded(path: str, folded: FoldedQK, meta: dict[str, str]) -> None:
+    """Final weights of an arm as safetensors (metadata values must be strings)."""
+    import os
+    import tempfile
+
+    from safetensors.torch import save_file
+
+    state = {k: v.detach().cpu().contiguous() for k, v in folded.state().items()}
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=".tmp")
+    os.close(fd)
+    try:
+        save_file(state, tmp, metadata={**{k: str(v) for k, v in meta.items()}, "activation": folded.activation})
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def load_folded(path: str, device: torch.device | str = "cpu") -> tuple[FoldedQK, dict[str, str]]:
+    from safetensors import safe_open
+
+    state = {}
+    with safe_open(path, framework="pt", device="cpu") as f:
+        meta = dict(f.metadata() or {})
+        for key in f.keys():
+            state[key] = f.get_tensor(key)
+    folded = FoldedQK.from_state(state, activation=meta.get("activation", "relu")).to(device)
+    return folded, meta
