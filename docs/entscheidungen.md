@@ -47,7 +47,8 @@ Warmup, Plateau bis 75 %, 1/√Schritt, am Ende (1 − √u)“.
 |---|---|---|
 | Koeffizient der Deckel-Loss | `cap_coef`, gewählt nach der vorab festgelegten Pilot-Regel (Präregistrierung, Abschnitt 10): unter den Einstellungen, bei denen der Deckel auf zurückgehaltenen Daten hält, die mit dem kleinsten zurückgehaltenen Trainingsziel | **[Annahme]**, Regel vorab fixiert |
 | Zählregel für „feuert“ | Aktivierung > 0 | **[Annahme]**; die Quelle legt sie nahe (Schwelle am 93. Perzentil „so neurons start right at the target 7% firing rate“), schreibt sie aber nicht aus |
-| Straight-Through-Ersatzgradient | Vorwärts die harte Rate; rückwärts die Identität über die Voraktivierung: ∂r_j/∂pre_jt := 1/N für jeden der N Tokens des Batches. Der Gradient erreicht damit Schwelle und Gewichte (entlang des Batch-Mittels der Eingabe) | **[Annahme]**. Die erste Fassung ließ ihn nur in die Schwelle fließen. Dann können die Gewichte den Versatz über den Mittelwert der Eingabe wieder aufbauen: In der Prüfung von Welle 1 lagen bei A1 auf dem kleinen NeoX-Testmodell am Ende 36 % der Query-Neuronen über dem 1,15-Fachen des Deckels, mit Koeffizient 10 wie 100. Bei den Keys ändert sich fast nichts, weil die Standardisierung den Mittelwert ohnehin abzieht. |
+| Straight-Through-Ersatzgradient | Vorwärts die harte Rate; rückwärts die Identität über die Voraktivierung: ∂r_j/∂pre_jt := 1/N für jeden der N Tokens des Batches. Der Gradient erreicht damit Schwelle und Gewichte (entlang des Batch-Mittels der Eingabe) | **[Annahme]**. Die erste Fassung ließ ihn nur in die Schwelle fließen. Dann können die Gewichte den Versatz über den Mittelwert der Eingabe wieder aufbauen: In der Prüfung von Welle 1 lagen bei A1 auf dem kleinen NeoX-Testmodell am Ende 36 % der Query-Neuronen über dem 1,15-Fachen des Deckels, mit Koeffizient 10 wie 100. **[gemessen]** Auf Pythia-410m ebenso (Sondierung 1, Schicht 8, Lernrate ×3, sonst wie in der nächsten Zeile): Mit der Schwelle allein lagen nach 150 Schritten 21 % der Query-Neuronen über dem 1,15-Fachen des Deckels, 260 von 2 048 feuerten auf mindestens 20 % der Tokens. Bei den Keys ändert sich fast nichts, weil die Standardisierung den Mittelwert ohnehin abzieht. Die Identität allein lässt dafür die Query-Neuronen verstummen; dagegen hilft die Zentrierung in der nächsten Zeile. |
+| Eingabe der Query-Neuronen | Die Query-Neuronen lesen x − c statt x. c ist fest: das Mittel der Kalibrierungseingaben, aus denen auch die Initialisierung rechnet. Beim Start übernimmt die Schwelle W c, die Funktion bleibt also gleich; der Export faltet c zurück in die Schwelle, die exportierten Neuronen haben die Form der Quelle, z = ReLU(W x + b). Für alle Arme gleich | **[Entscheidung]**, Abweichung vom Rezept, das nur die Keys zentriert (durch das K-Pinning). **[gemessen]** Die Eingabe der Schicht hat einen großen Mittelwert: \|Mittel von x\| / Effektivwert von x = 0,45 in Schicht 8 von Pythia-410m. Mit dem Straight-Through-Gradienten der Zeile davor wirkt die Hinge über dieses Mittel auf alle 1 024 Gewichte eines Neurons, und AdamW bewegt jedes Gewicht um etwa die Lernrate, gleich wie groß sein Gradient ist. Ein Schritt verschiebt die Voraktivierung so um die Lernrate mal die Summe der Beträge des Mittels über 1 024 Dimensionen, nicht um die Lernrate; das Momentum schießt über, Neuronen fallen weit unter den Deckel, und ein stummes Neuron bekommt aus dem Trainingsziel keinen Gradienten mehr. Sondierung 2 auf Pythia-410m (`checks/sondierung_deckel/cap_probe2.py`: CPU, Schicht 8, Seed 0, 2 Sequenzen zu 1 024 Tokens je Schritt aus 64 Trainingssequenzen, 240 Schritte mit dem Lernratenplan, Koeffizient 10, Raten auf 6 zurückgehaltenen Sequenzen): Ohne Zentrierung feuerten bei Lernrate ×1 nach 20 Schritten 67 % der Query-Neuronen auf weniger als 1 % der Tokens, nach 240 Schritten 65 % (19 % nie); mittlere Rate 1,4 % statt 7 %, Muster-Loss über die letzten 20 Schritte 2,07. Mit Zentrierung: 3,6 % unter 1 %, keines stumm, mittlere Rate 5,0 %, Muster-Loss 1,73. Bei Lernrate ×3 hilft die Zentrierung nur teilweise (30 % unter 1 %, 5 % stumm, Muster-Loss 2,47); die Pilot-Regel wählt die Lernrate ohnehin nach dem Trainingsziel. Die Budget-Arme kollabieren auch ohne Zentrierung nicht (Muster-Loss 1,12 ohne, 1,23 mit Zentrierung; ein Seed, kurze Läufe, der Unterschied ist nicht belastbar). Die Zentrierung gilt trotzdem für alle Arme, damit sich die Arme nur in Deckel, Budget und Pfad unterscheiden. Auf der Key-Seite ändert sie nichts, weil das Pinning den Batch-Mittelwert abzieht; dort bleibt c null. |
 | Summe oder Mittel über Neuronen | Summe über alle Neuronen der Schicht | **[Annahme]** |
 | Form des lokalen Ziels | KL(natives Muster ‖ Ersatzmuster), gemittelt über Heads und Query-Positionen, plus normierter quadratischer Fehler des Attention-Outputs, Gewichte 1 : 1 | **[Annahme]** |
 | Lernrate, Batchgröße | Batch 16 Sequenzen × 1 024 Tokens; Lernrate über `lr_scale` nach der Pilot-Regel | **[Annahme]**, Regel vorab fixiert |
@@ -134,11 +135,18 @@ beiden umgegangen wird.
   das nicht, weil gemessen wird, wie treu der Ersatz dem nativen Modell auf demselben Text
   folgt, und nicht, wie gut Pythia generalisiert. Getrennt sein müssen Trainings- und
   Messtext der Neuronen; das prüft `prepare-data` und schreibt es ins Manifest (Schlüssel
-  `text_separation`). Gefunden werden nur wortgleiche Kopien ganzer Dokumente; sie werden
-  ausgelassen. In den gebauten Pools sind das zwei Dokumente aus `test.jsonl.zst` (Nummer 32
-  mit 426 Pythia-Tokens und Nummer 597 mit einem Token). Beide sind zu kurz für ein
-  Auswertungsdokument und liegen vor dem letzten Auswertungsdokument, ändern also weder die
-  200 Auswertungsdokumente noch den zurückgehaltenen Strom.
+  `text_separation`). Ausgelassen werden wortgleiche Kopien ganzer Dokumente (eines
+  Dokuments des Trainingspools oder eines schon gewählten Auswertungs- oder Strom-Dokuments).
+  Im Pool von Pythia-410m (Format 2) sind das fünf Dokumente aus `test.jsonl.zst`, alle Kopien
+  eines Trainingsdokuments: Nummer 32 (426 Pythia-Tokens), 597 (1), 1 960 (43), 3 175 (1) und
+  3 178 (3 092). Die ersten beiden liegen vor dem letzten Auswertungsdokument; Nummer 3 178
+  wäre sonst ein Dokument des zurückgehaltenen Stroms geworden, an seine Stelle tritt das
+  nächste. **[gemessen, Manifest]** Teilweise Überschneidungen werden nicht ausgelassen, aber
+  festgehalten (Schlüssel `eval_train_overlap`, 64-Bit-Hashes aller Folgen von 50 Tokens): 15
+  der 200 Auswertungsdokumente teilen mindestens eine Folge von 50 Tokens mit dem
+  Trainingspool, 7 davon eine von mindestens 100. Die längste umfasst 394 Tokens (Nummer 390,
+  GitHub, Lizenztext); unter den sechs längsten sind fünf GitHub-Dokumente. Die Auswertung
+  zeigt KN und KA ohne diese Dokumente explorativ.
 - **[gemessen am 25.12.2026]** `val.jsonl.zst`: 179 996 Dokumente, 255,7 M Pythia-Tokens.
   `test.jsonl.zst`: 180 378 Dokumente, 254,3 M Tokens, davon 23 578 Dokumente mit
   mindestens 2 048 Tokens. 100 M Trainingstokens sind also ohne Wiederholung gedeckt.
@@ -163,8 +171,14 @@ beiden umgegangen wird.
 - **[gemessen am 25.12.2026, aus den Manifesten]** Pythia-410m: Trainingspool aus den ersten
   70 554 Dokumenten von `val.jsonl.zst`; die 200 Auswertungsdokumente liegen unter den ersten
   1 385 Dokumenten von `test.jsonl.zst`. Qwen3-1.7B (anderer Tokenizer): Trainingspool aus
-  den ersten 69 865 Dokumenten, Auswertungsdokumente unter den ersten 1 406. Die Lage der
-  Dokumente des neuen zurückgehaltenen Stroms steht nach dem Neubau der Pools im Manifest.
+  den ersten 69 865 Dokumenten, Auswertungsdokumente unter den ersten 1 406. Neuer
+  zurückgehaltener Strom bei Pythia-410m: Nummer 1 386 bis 3 490 von `test.jsonl.zst` (2 106
+  Dokumente gelesen, 256 gewählt, 2 074 bis 124 750 Tokens, Median 4 542,5); jedes Dokument
+  liefert 1/256 der Tokens. Zwei der 256 Dokumente stammen aus Gutenberg (Nummer 1 451 und
+  1 584). Die Zusammensetzung nach Teilmengen unterscheidet sich nicht erkennbar von der der
+  Auswertungsdokumente (Chi-Quadrat 12,1 bei 12 Freiheitsgraden, p = 0,44, nachgerechnet
+  aus den Häufigkeiten im Manifest). Für Qwen3-1.7B steht
+  der Neubau noch aus.
 - **Einschränkung**: Dokumente mit mindestens 2 048 Tokens sind keine Zufallsstichprobe von
   The Pile (mehr PubMed Central, GitHub, FreeLaw, ArXiv). Die Zusammensetzung steht im
   Manifest des Pools.
@@ -350,6 +364,33 @@ gelten nur unter diesen Annahmen.
   übrig, bei 20 % 51 %, bei 50 % 18 %, bei 80 % 3 %. Ein Neuron, das oft feuert, ist schon
   deshalb besser linear zu nähern. Der Vergleich mit den Nachbarn ist für die Ersetzbarkeit
   deshalb schwach; er steht in der Präregistrierung unter den Grenzen.
+- **Prüfung des Regelcodes [geprüft]**: Sechs Prüfer mit frischem Kontext haben den Code der
+  Entscheidungsregel gegen den Text gestellt: drei schrieben Szenario-Tests mit gepflanzten
+  Antworten (630 Tests), drei griffen an (Klauseln, Robustheit gegen fehlende Werte,
+  Kennlinie). Wo der Text recht hatte, wurde der Code angepasst; wo der Text schwieg oder
+  sich widersprach, wurde der Text präzisiert, bevor er festgeschrieben wird. Die
+  wichtigsten Folgen:
+  - **Deckel 5 % muss für ein Ja erfüllt sein [Entscheidung, gemessen]**: Vorher genügte es,
+    dass die Variante nicht widerspricht. In einer simulierten Welt, in der der Deckel 5 %
+    nichts kostet, endete die Regel dann in 3 bis 24 % der Fälle mit Ja, weil E2 dort nur
+    „unklar“ war. Mit der Forderung in keinem Fall; bei wahrer Hypothese blieb die Ja-Rate
+    unverändert. Der Auftrag verlangt die Kernaussagen auch mit Deckel 5 %.
+  - **Fehlende Werte [Entscheidung]**: Der Robustheits-Angriff fand 21 Stellen, an denen
+    eine fehlende, gekürzte oder nicht endliche Größe still als „bestanden“ oder „widerlegt“
+    zählte, etwa eine fehlende Angabe ungedeckter Blöcke (las sich als 0), ein NaN im
+    Trainingsziel (las sich als „austrainiert“) oder Zahlen für zwei statt drei Seeds. Jetzt
+    gilt: Ein unbekannter Wert zählt nie für ein Bestehen oder ein Widerlegen.
+  - **Nicht austrainiertes A2 [Entscheidung]**: Es nimmt nur die Widerlegungen von E1, E2, E4
+    und des Blocks im Unterraum zurück. Eine Widerlegung von E3 oder der Kapazität bleibt
+    stehen, weil ein schlechter trainiertes A2 die Lücke nur kleiner macht und den Anteil,
+    den ein Pfad zurückholt, damit nur größer.
+  - **r* [Entscheidung]**: Der kleinste tragende Rang steht nur fest, wenn jeder kleinere
+    Rang gelaufen ist oder geplant gekürzt wurde. Sonst verschob ein fehlender Arm r* still
+    auf einen größeren Rang, und der Unterraum verglich einen anderen Pfad.
+  - **Seed-Kriterium nach Wortlaut bleibt [Entscheidung]**: Die Simulation zeigt, dass
+    Klausel (2) bei gemeinsam schwankenden Armen eines Seeds mit mehr Seeds nicht besser
+    wird (Präregistrierung, Abschnitt 14). Sie ist der Wortlaut des Auftrags; die
+    Alternative steht in Abschnitt 13 zur Wahl.
 
 ## 10. Abweichungen vom Auftrag
 
@@ -357,6 +398,7 @@ gelten nur unter diesen Annahmen.
 |---|---|
 | Repo heißt `dauegoodfire`, nicht `dauerfeuer-pythia` | Die Sitzung war bereits an dieses private Repo gebunden; ein zweites anzulegen hätte den Stand geteilt. |
 | AdamW statt NorMuonH | siehe Abschnitt 2 |
+| Query-Neuronen lesen die zentrierte Eingabe x − c mit festem c | Ohne sie verstummt mit AdamW und Straight-Through-Gradient die Mehrheit der Query-Neuronen von Arm 1 (Abschnitt 2, gemessen auf Pythia-410m). Die Funktionsklasse ist dieselbe, die exportierten Neuronen haben die Form der Quelle. |
 | 200 statt 24 Auswertungsdokumente | Bootstrap über Dokumente braucht mehr als 24 Einheiten |
 | zusätzliche Arme A2dense, A1c5, A2c5, K0, LIN | Kontrollen (Pfadabhängigkeit, Schwellen, Kapazität zu Arm 3, bekannte Antwort) |
 | Daten aus `monology/pile-uncopyrighted` statt aus VPDs tokenisiertem Datensatz | siehe Abschnitt 4 |
@@ -370,4 +412,5 @@ gelten nur unter diesen Annahmen.
 | „Derselbe Unterraum“ wird als gleiche Funktion geprüft | Abschnitt 7 |
 | „Paar oder Gleichlauf“: Auslöser = Token an der Key-Position | Lesart, Abschnitt 6 |
 | Vorlauf im Training in float16 (Pythia) | Abschnitt 5 |
+| Ein Ja verlangt E1, E2 und E4 auch mit Deckel 5 % erfüllt; ein Nein muss sich dort nicht wiederholen | Der Auftrag verlangt die Kernaussagen mit Deckel 5 %. Für ein Nein (etwa: Lücke bei 7 % im Rauschen) wäre eine Wiederholung bei 5 % eine andere Frage, weil der engere Deckel mehr kosten kann; die Variante steht daneben. Abschnitt 9 |
 | Pilot und Kalibrierung mit Seed 100 | getrennt von den Seeds des Hauptrasters, damit die Wahl der Einstellungen nicht auf denselben Läufen beruht wie das Ergebnis |

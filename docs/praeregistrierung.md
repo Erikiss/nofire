@@ -65,8 +65,11 @@ ist nicht bekannt (Annahme).
 | Auswertungsdokumente | `test.jsonl.zst`, die ersten 200 Dokumente mit mindestens 2 048 Tokens, ab ihrem ersten Token | Fenster von 1 024 Tokens ab Position 0 (primär), ab 512 und ab 1 024 | alle berichteten Größen |
 | zurückgehaltener Strom | `test.jsonl.zst`, die nächsten 256 Dokumente mit mindestens 2 048 Tokens nach dem letzten Auswertungsdokument (dieselbe Auswahlregel), je ab ihrem ersten Token | 256 Sequenzen zu 1 024 Tokens, eine je Dokument | Budgets, Mittelwerte, Regressionen, Trainingsziel |
 
-Dokumente aus `test.jsonl.zst`, die wörtlich im Trainingspool vorkommen, werden
-übersprungen.
+Ein Dokument aus `test.jsonl.zst`, das wörtlich einem Dokument des Trainingspools oder einem
+schon gewählten Auswertungs- oder Strom-Dokument gleicht, wird übersprungen. Teilweise
+Überschneidungen mit dem Trainingspool (gemeinsame Folgen von mindestens 50 Tokens) werden je
+Auswertungsdokument im Manifest festgehalten, aber nicht ausgeschlossen: Bei Pythia-410m
+betrifft das 15 der 200 Auswertungsdokumente, meist Lizenztexte in Quellcode (Abschnitt 9).
 
 **Arme.** Je 128 Neuronen pro Head und Seite, sofern nicht anders angegeben.
 
@@ -102,6 +105,11 @@ Batchgröße oder den Koeffizienten des Deckels. Gesetzt sind hier (Annahmen, be
   Schwelle und die Gewichte des Neurons. Budget-Arme: (r̄_h − Budget_h)² auf der mittleren
   Feuerrate r̄_h eines Heads, mal Zahl der Neuronen, in beide Richtungen: A2 soll pro Token
   so viele aktive Neuronen haben wie A1, nicht mehr und nicht weniger.
+- Die Query-Neuronen lesen x − c statt x, mit festem c: dem Mittel der Kalibrierungseingaben.
+  Beim Start übernimmt die Schwelle W c, die Funktion bleibt gleich; der Export faltet c
+  zurück in die Schwelle. Ohne diese Zentrierung verstummt mit AdamW die Mehrheit der
+  Query-Neuronen von Arm 1 (gemessen, `docs/entscheidungen.md`, Abschnitt 2). Die
+  Key-Neuronen zentriert schon das Pinning der Quelle. Das gilt für alle Arme.
 - 6 103 Schritte zu 16 × 1 024 Tokens. AdamW (Betas 0,9 und 0,99, kein Weight Decay,
   Gradienten-Clipping 1,0) mit Rückprojektion auf die Sphäre; Grundlernrate 1e-3;
   Lernratenplan der Quelle (2 % Aufwärmen, flach bis 75 %, danach Abfall). Die Quelle
@@ -174,9 +182,14 @@ Mittelwerte und Quotienten ist p der größere von zwei zweiseitigen p-Werten: d
 Perzentil-p-Wert (das Doppelte des kleineren Anteils der Ziehungen diesseits und jenseits
 von θ₀, mit +1 in Zähler und Nenner) und dem Bootstrap-t-p-Wert (dasselbe für die
 t-Statistik mit dem Standardfehler nach der Delta-Methode, in jeder Ziehung neu gerechnet).
-Für Mediane gilt der Perzentil-p-Wert. Liefert eine Ziehung keinen Wert, zählt sie in
-beiden Rändern. Ein Test, der sich nicht rechnen lässt, bleibt in seiner Familie und belegt
-nichts.
+Für Mediane gilt der Perzentil-p-Wert; bei mehr als 8 192 verschiedenen Werten werden die
+Mediane der Ziehungen über 8 192 gleich besetzte Klassen gerechnet (Fehler höchstens 1/8 192
+der Links, der Punktschätzer bleibt exakt). Ist der Standardfehler einer Größe null oder
+kleiner als 1e-12 des mittleren Betrags ihrer Dokumentwerte, gilt der Perzentil-p-Wert
+allein. Liefert eine Ziehung keinen Wert, zählt sie in beiden Rändern. Ein Test, der sich
+nicht rechnen lässt, bleibt in seiner Familie und belegt nichts. Die Tests eines Arms, der
+nicht gelaufen ist oder in einer Lesart als nicht gelaufen zählt, lassen sich dort nicht
+rechnen.
 
 **Belegt.** θ > θ₀ (oder θ < θ₀) ist belegt, wenn der p-Wert nach Holm-Korrektur in seiner
 Familie unter 0,05 liegt und die Schätzung auf dieser Seite. Die Hauptfamilie sind die 52
@@ -199,14 +212,30 @@ weil (2) allein bei drei Seeds ohne wahren Unterschied in 29 % der Vergleiche er
 In Tabelle 7 der Quelle kostet der Schritt von 7 % auf 5 % Deckel 19 % in beiden KL.
 
 **Gelaufen, austrainiert.** Ein Arm ist gelaufen, wenn für jeden Seed alle Ergebnisdateien
-vorliegen. Ein abgebrochener Lauf wird einmal wiederholt. A2, A3, A4r und K enthalten A1
-als Spezialfall. Ist das Trainingsziel eines solchen Arms höher als das von A1 und das
-Seed-Kriterium dafür erfüllt, ist er **nicht austrainiert**. Dasselbe gilt für A2, wenn
+vorliegen. Ein abgebrochener Lauf wird einmal wiederholt. A2, A2dense, A3, A4r und K
+enthalten A1 als Spezialfall, A2c5 enthält A1c5. Ist das Trainingsziel eines solchen Arms
+höher als das seines Spezialfalls und das Seed-Kriterium dafür erfüllt (bei einem Seed
+genügt ein höheres Trainingsziel), ist er **nicht austrainiert**. Dasselbe gilt für A2, wenn
 A2dense die Budget-Parität einhält und ein auf diese Weise kleineres Trainingsziel erreicht.
-Ein nicht austrainierter Arm widerlegt nichts; ein nicht austrainierter Pfad-Arm oder
-Kontroll-Arm zählt für seinen Rang als nicht gelaufen. E3 kann nur widerlegt sein, wenn A3,
-A4r1 und A4r8 gelaufen und austrainiert sind, die Kapazität nur, wenn das zusätzlich für K0,
-K1 und K8 gilt.
+Ist A2 nicht austrainiert, sind E1, E2, E4 und der Teil „Block“ von Unterraum nicht
+widerlegt; für A2c5 gilt das in der Variante Deckel 5 % ebenso. E3, Kapazität und der Teil
+„Pfad“ hängen nur an den dort genannten Armen: Ein schlechter trainiertes A2 macht die
+Lücke kleiner und R_m und d_m damit größer, eine Widerlegung dort gilt also erst recht. Ein
+nicht austrainierter Pfad-Arm oder Kontroll-Arm zählt für seinen Rang als nicht gelaufen.
+E3 kann nur widerlegt sein, wenn A3, A4r1 und A4r8 gelaufen und austrainiert sind, die
+Kapazität nur, wenn das zusätzlich für K0, K1 und K8 gilt.
+
+**Fehlende Werte.** Jede Größe muss in der geplanten Form vorliegen: für jeden Seed des
+Arms, für beide Maße und jede benutzte Lesart, für jedes der 200 Auswertungsdokumente (für F
+jedes der 48), mit 40 Nachbar-Ziehungen je Seed und 10 Nachbar-Werten von F je Seed-Paar,
+und endlich. Fehlt eine Größe ganz oder teilweise oder ist sie nicht endlich, ist sie
+unbekannt. Eine Prüfung der Messkette, die sie braucht, ist dann nicht bestanden; ein Test,
+der sie braucht, lässt sich nicht rechnen; eine Voraussetzung, die von ihr abhängt
+(gelaufen, austrainiert, Budget genutzt, Budget-Parität von A2dense), gilt als nicht
+gegeben, sodass nichts auf ihr ruhen kann; eine Variante, die sie braucht, ist nicht
+gelaufen. Ein unbekannter Wert zählt nie für ein Bestehen oder ein Widerlegen. Ausgenommen
+sind die Stufen der Zerlegung in einem Seed ohne dichten Block: Dort gibt es nichts zu
+ersetzen, und dieser Seed zählt nach den Regeln für Seeds ohne Block.
 
 **Zustände.** Jede Bedingung ist **erfüllt**, **widerlegt** oder **unklar**. Unklar ist sie
 auch, wenn sie sich nicht auswerten lässt, weil eine Voraussetzung fehlt. Wo beide Zeilen
@@ -238,6 +267,8 @@ Tests: L_m gegen 0 und l_m gegen 0,10, für beide Maße.
 | erfüllt | Es gibt ein Maß, für das L_m > 0 belegt ist, das Seed-Kriterium für KL_m(A1, σ) gegen KL_m(A2, σ) erfüllt ist und l_m ≥ 0,10 gilt. M* ist die Menge dieser Maße. Für kein Maß ist L_m < 0 belegt. |
 | widerlegt | Für beide Maße ist l_m < 0,10 belegt. A2 ist austrainiert und nutzt sein Budget: In jedem Seed hat es auf dem zurückgehaltenen Strom je Seite mindestens 95 % der aktiven Neuronen pro Token von A1. Für kein Maß ist L_m < 0 belegt. |
 
+Ist E2 nicht erfüllt, ist M* leer.
+
 ### E3 Rückgewinn
 
 Tests: R_m(a) gegen 0,5 für die fünf Pfad-Arme und beide Maße. Voraussetzung: E2 erfüllt.
@@ -259,7 +290,9 @@ Voraussetzung: E2 erfüllt und E3 nicht widerlegt.
 Ein Pfad-Arm **schlägt seine Kontrolle**, wenn für jedes Maß in M* gilt: D_m(r) > 0 ist
 belegt, das Seed-Kriterium für KL_m(Kontrolle, σ) gegen KL_m(Pfad-Arm, σ) ist erfüllt, und
 d_m(r) ≥ 0,10. Ein Rang **trägt**, wenn sein Pfad-Arm den Großteil zurückholt und seine
-Kontrolle schlägt. r* ist der kleinste tragende Rang.
+Kontrolle schlägt. r* ist der kleinste tragende Rang. Er steht nur fest, wenn jeder kleinere
+Rang gelaufen und auswertbar ist oder nach Abschnitt 12 gekürzt wurde. Sonst ist r*
+unbekannt, und der Teil „Pfad“ der Bedingung Unterraum ist unklar.
 
 | Zustand | Kriterium |
 |---|---|
@@ -291,8 +324,11 @@ S_m(j) / L_m. Fällt ρ_m(j) nicht mit j, nennt der Befund das.
 | widerlegt (nicht ersetzbar) | M_D ist nicht leer, und für jedes Maß in M_D ist ρ_m(8) > 0,10 belegt. |
 | erfüllt | A2 hat in jedem Seed einen dichten Block, M_D ist nicht leer, für jedes Maß in M_D ist ρ_m(8) < 0,10 belegt, und die Ersetzbarkeit ist spezifisch für die dichten Neuronen (Abschnitt 6, Nachbarn). |
 
-Die Zeilen gelten in dieser Reihenfolge. „In jedem Seed“ meint hier die Seeds mit dichtem
-Block.
+Die Zeilen gelten in dieser Reihenfolge. „A2 hat in jedem Seed einen dichten Block“ meint
+alle Seeds; in den übrigen Klauseln meint „in jedem Seed“ die Seeds mit dichtem Block. Für
+M_D genügt „belegt“; hat ein Maß in M_D in einem Seed mit dichtem Block S_m(nichts, σ) ≤ 0,
+ist E4 unklar. Ist M_D leer, ist c(σ) nicht definiert. Hat A2 in keinem Seed ein dichtes
+Neuron, ist jeder Schaden null (Abschnitt 3), und E4 ist widerlegt (verzichtbar).
 
 ### Unterraum
 
@@ -307,15 +343,17 @@ Schlüsselpositionen, gewichtet mit dem nativen Attention-Muster und summiert ü
 Query-Positionen. So gehen Abweichungen in zweiter Ordnung in die Attention-KL ein.
 F = Σ_h ⟨x_h, y_h⟩ / √(Σ_h ⟨x_h, x_h⟩ · Σ_h ⟨y_h, y_h⟩), summiert über die 16 Heads. Ein Head
 ohne dichten Teil trägt null bei. F hat ein Bootstrap-Intervall über die 48 Dokumente
-(`stats.bootstrap_weights(48, 10 000, seed=0)`).
+(`stats.bootstrap_weights(48, 10 000, seed=0)`). Liefert eine Ziehung für F keinen Wert, hat F
+für dieses Seed-Paar kein Intervall, und der Teil ist dort unklar.
 
 | Zustand | Kriterium |
 |---|---|
-| erfüllt | Für jedes Seed-Paar liegt die untere Intervallgrenze von F bei mindestens 0,7, für den Block und für den Pfad, und F des Blocks liegt über allen Werten der Nachbarn (Abschnitt 6). |
+| erfüllt | Für jedes Seed-Paar liegt die untere Intervallgrenze von F bei mindestens 0,7, für den Block und für den Pfad, und F des Blocks liegt in jedem Seed-Paar über allen Werten der Nachbarn desselben Paars (Abschnitt 6). |
 | widerlegt | Für jedes Seed-Paar liegt die obere Intervallgrenze von F bei höchstens 0,3, für den Block oder für den Pfad. |
 
-Voraussetzung für den Block: ein dichter Block in mindestens zwei Seeds. Voraussetzung für
-den Pfad: r* existiert. Die Schwellen 0,7 und 0,3 sind eigene Festlegungen.
+Voraussetzung für den Block: ein dichter Block in mindestens zwei Seeds; für den Block
+zählen in beiden Zeilen die Seed-Paare, in denen beide Seeds einen dichten Block haben.
+Voraussetzung für den Pfad: r* existiert. Die Schwellen 0,7 und 0,3 sind eigene Festlegungen.
 
 Bekannte Antwort für F: Alle Seeds bilden dasselbe native Muster nach, also muss dieselbe
 Größe für den Beitrag aller Neuronen und des Pfads zusammen (F_voll) zwischen den Seeds hoch
@@ -355,13 +393,13 @@ Jede dieser Prüfungen muss bestehen. Sonst wird nichts entschieden.
 | Prüfung | Kriterium |
 |---|---|
 | Adapter | Der nachgebaute Attention-Block reproduziert die Ausgabe der Bibliothek (relative Abweichung unter 2e-4). Die Ausgabe der Bibliothek selbst, an derselben Stelle eingehängt, lässt die Logits unverändert (relative Abweichung unter 2e-4). Mit dem nachgebauten Block eingehängt liegt KN unter 1e-6. |
-| Daten | Alle Ergebnisdateien stammen von derselben Konfiguration und denselben Tokens (Hashes). Kein Auswertungstext kommt wörtlich im Trainingspool vor. |
+| Daten | Alle Ergebnisdateien stammen von derselben Konfiguration und denselben Tokens (Hashes), und der Pool wurde mit der Prüfung auf Kopien gebaut: Kein Auswertungsdokument und kein Dokument des zurückgehaltenen Stroms gleicht wörtlich einem Dokument des Trainingspools. Gemeinsame Folgen innerhalb von Dokumenten (Abschnitt 2) sind festgehalten und keine Verletzung. |
 | bekannte Antwort, exakt | Die exakte Identitäts-Initialisierung ergibt KN < 1e-6 und KA < 1e-6. |
-| bekannte Antwort, linear | LIN erreicht in jedem Seed höchstens 10 % von KL_m(A1), für beide Maße. Verfehlt LIN das, wird es einmal mit doppelter Schrittzahl wiederholt. |
+| bekannte Antwort, linear | LIN erreicht in jedem Seed höchstens 10 % von KL_m(A1) (Mittel über die Seeds), für beide Maße. Verfehlt LIN das, wird es einmal mit doppelter Schrittzahl wiederholt. |
 | Credit-Arithmetik | In A1 und A2 summieren sich die Paarbeiträge auf jedem starken Link zum zentrierten Logit der Neuronen: Abweichung höchstens 1e-3 · Σ\|C_ab\|. |
 | Skala | In jedem Seed liegt KN(A1) unter dem Wert bei Mittelwert-Ablation der Attention-Schicht und KA(A1) unter dem Wert bei gleichverteilter Attention. |
-| Rauschboden | Dasselbe Modell, derselbe Text, andere Batch-Zusammenstellung. Natives Modell: Die KL zwischen den beiden Durchläufen (Mittel über die Auswertungsdokumente) liegt für die Next-Token-Verteilung und für das Attention-Muster unter 0,1 % von KL_m(A1). Jeder Arm der Bedingungen: Auf jedem der erneut gemessenen Dokumente ändert sich das Dokument-Mittel von KL_m um höchstens 0,1 % von KL_m(A1). Der kleinste Effekt, der hier etwas entscheidet, liegt bei 1 % von KL_m(A1). |
-| Deckel hält | In A1 tragen dichte Neuronen in jedem Seed höchstens 1 % des Credits je Seite, und auf dem zurückgehaltenen Strom liegen höchstens 1 % der Neuronen über dem 1,15-Fachen des Deckels. |
+| Rauschboden | Dasselbe Modell, derselbe Text, andere Batch-Zusammenstellung. Natives Modell: Die KL zwischen den beiden Durchläufen (Mittel über die Auswertungsdokumente) liegt für die Next-Token-Verteilung und für das Attention-Muster unter 0,1 % von KL_m(A1). Jeder Arm der Bedingungen (A1, A2, A3, A4r und K): Auf jedem der erneut gemessenen Dokumente ändert sich das Dokument-Mittel von KL_m um höchstens 0,1 % von KL_m(A1). Der kleinste Effekt, der hier etwas entscheidet, liegt bei 1 % von KL_m(A1). |
+| Deckel hält | In A1 tragen dichte Neuronen in jedem Seed höchstens 1 % des Credits je Seite, und auf dem zurückgehaltenen Strom liegen je Seite höchstens 1 % der Neuronen über dem 1,15-Fachen des Deckels. |
 | Budget-Parität | A2 hat in jedem Seed je Seite höchstens 102 % der aktiven Neuronen pro Token von A1 und je Head und Seite höchstens 110 % seines Budgets (zurückgehaltener Strom), und auf den Auswertungsdokumenten je Seite höchstens 110 % der aktiven Neuronen von A1. |
 | Vollständigkeit | A1 und A2 sind gelaufen. |
 | Kalibrierung | bestanden nach Abschnitt 10. |
@@ -392,12 +430,13 @@ der Menge werden je Block ausgewiesen. Eine Ziehung besteht aus einer Menge für
 die Attention-KL alle, für die Next-Token-KL die ersten 10.
 
 - **Ersetzbarkeit (E4).** Eine Ziehung zählt, wenn ihr Entfernen die Attention-KL um mehr
-  als 0,1 % von KA(A2) erhöht. Die Ersetzbarkeit ist spezifisch, wenn über alle Seeds
+  als 0,1 % von KA(A2) erhöht und ihr Restschaden bei c(σ) bekannt ist. Die Ersetzbarkeit ist spezifisch, wenn über alle Seeds
   weniger als 5 % und in keinem Seed mehr als 10 % der zählenden Ziehungen bei der Stufe
   c(σ) einen Restschaden ρ_KA haben, der höchstens so groß ist wie der der dichten Blöcke.
-  Zählt weniger als die Hälfte der Ziehungen, oder haben Blöcke mit mehr als der Hälfte des
-  dichten Credits keine Vergleichsmenge, ist die Spezifität nicht prüfbar und E4 nicht
-  erfüllt. Ein Block hat keine Vergleichsmenge, wenn in weniger als der Hälfte der
+  Zählt über die Seeds mit Block weniger als die Hälfte der geplanten Ziehungen oder in einem
+  dieser Seeds keine, ist c(σ) in einem Seed mit Block nicht definiert, oder haben in einem
+  Seed Blöcke mit mehr als der Hälfte seines dichten Credits keine Vergleichsmenge, ist die
+  Spezifität nicht prüfbar und E4 nicht erfüllt. Ein Block hat keine Vergleichsmenge, wenn in weniger als der Hälfte der
   Ziehungen eine Menge im Toleranzband seines Ziel-Credits gefunden wird (bis zu 200
   Versuche je Block und Ziehung); der Anteil wird am gepoolten Credit der dichten Neuronen
   beider Seiten gemessen. Fehlt diese Angabe, ist die Spezifität nicht prüfbar.
@@ -410,7 +449,16 @@ die Attention-KL alle, für die Next-Token-KL die ersten 10.
 
 Jede Variante wiederholt Bedingungen mit einer geänderten Festlegung, mit denselben Regeln.
 Eine Variante **widerspricht** einer Bedingung, wenn die Bedingung dort den
-entgegengesetzten Zustand hat (erfüllt gegen widerlegt).
+entgegengesetzten Zustand hat (erfüllt gegen widerlegt). Für ein Ja genügt bei der Variante
+Deckel 5 % nicht, dass sie nicht widerspricht: Dort müssen E1, E2 und E4 erfüllt sein
+(Abschnitt 7, Regel 4), weil der Auftrag die Kernaussagen mit Deckel 5 % wiederholt sehen
+will. Ohne diese Forderung endete eine Simulation, in der der Deckel 5 % nichts kostet, in 3
+bis 24 % der Fälle mit einem Ja (Abschnitt 14).
+
+Eine Variante ist **gelaufen**, wenn ihre eigenen Arme gelaufen sind (Deckel 5 %: A1c5 und
+A2c5, mit bestandenem „Deckel hält“ und „Budget-Parität“; Startpunkt: A2dense) und jede
+Größe vorliegt, die ihre Lesarten von den Armen lesen, die gelaufen sind (Abschnitt 4,
+„Fehlende Werte“).
 
 | Variante | Was anders ist | Wiederholt |
 |---|---|---|
@@ -426,13 +474,14 @@ Fenster: 38; dichte Menge nach Fenster: 24; dichte Menge nach Schwelle: 16; Star
 
 In den Varianten entfällt bei E4 die Spezifität (Nachbarn gibt es nur für die
 Hauptanalyse). „Dicht ab 10 %“ und „dicht ab 50 %“ können ein Nein entkräften, aber kein
-Ja: Für ein Ja gilt die Definition der Quelle. Läuft ein Kontroll-Arm nach einer Kürzung mit
+Ja: Für ein Ja gilt die Definition der Quelle. Läuft ein Arm einer Variante nach einer Kürzung mit
 einem Seed, wird sein Zustand ohne Seed-Kriterium aus diesem Seed bestimmt, und das Urteil
 trägt den Vermerk „Kontrolle mit einem Seed“.
 
-A2dense steht nicht im Auftrag. Es kann deshalb widersprechen, aber kein Urteil verhindern:
-Hält A2dense die Budget-Parität nicht ein, gilt die Variante als gelaufen, ohne zu
-widersprechen, und neben dem Urteil steht ein Vorbehalt. Ein „widerlegt“ von A2dense zählt
+A2dense steht nicht im Auftrag. Es kann widersprechen; dass es die Budget-Parität nicht
+einhält, verhindert aber kein Urteil: Dann gilt die Variante als gelaufen, ohne zu
+widersprechen, und neben dem Urteil steht ein Vorbehalt; ihre Zustände werden trotzdem
+berichtet. Fehlen Ergebnisse von A2dense, ist die Variante nicht gelaufen (Regel 2). Ein „widerlegt“ von A2dense zählt
 nur, wenn sein Trainingsziel nicht höher ist als das von A2 mit erfülltem Seed-Kriterium.
 
 Feuerraten und KL werden für die Positionen 0 bis 31, 32 bis 127 und ab 128 getrennt
@@ -461,8 +510,8 @@ Die sechs Bedingungen: Dauerfeuer (E1), Lücke (E2), wenige Komponenten (E4), R�
 3. Ist eine Bedingung widerlegt: **Nein**, solange mindestens einer widerlegten Bedingung
    keine Variante widerspricht. Widersprechen Varianten jeder widerlegten Bedingung:
    **nicht entscheidbar**.
-4. Sind alle sechs erfüllt: **Ja**, solange keine Variante einer Bedingung widerspricht.
-   Sonst **nicht entscheidbar**.
+4. Sind alle sechs erfüllt und sind E1, E2 und E4 auch in der Variante Deckel 5 % erfüllt:
+   **Ja**, solange keine Variante einer Bedingung widerspricht. Sonst **nicht entscheidbar**.
 5. In jedem anderen Fall: **nicht entscheidbar**.
 
 Zu jedem Urteil nennt der Befund die Zustände aller Bedingungen in der Hauptanalyse und in
@@ -476,15 +525,15 @@ Auslöser eintritt:
 |---|---|
 | Ein Kalibrierungswert liegt außerhalb eines Faktors 3 der Quelle. | „Der Nachbau trifft Tabelle 7 nur in der Größenordnung.“ |
 | F zwischen Block und Pfad im selben Seed liegt in einem Seed unter 0,5. | „Der Pfad holt die Lücke auf anderem Weg zurück als der Block.“ |
-| Neuronen mit Feuerrate ab 50 % tragen, beide Seiten zusammen, weniger als die Hälfte des Credits der dichten Neuronen, oder es gibt keine. | „Das Dauerfeuer besteht überwiegend aus Neuronen, die auf 20 bis 50 % der Tokens feuern.“ |
+| Neuronen mit Feuerrate ab 50 % tragen, beide Seiten zusammen, weniger als die Hälfte des Credits der dichten Neuronen, oder es gibt keine, obwohl es dichte Neuronen gibt. | „Das Dauerfeuer besteht überwiegend aus Neuronen, die auf 20 bis 50 % der Tokens feuern.“ |
 | Der Arm mit Rang r* ist schlechter lesbar (E5). | „Der dichte Pfad macht den sparsamen Teil unlesbarer.“ |
 | S_m(8) ≥ L_m für ein Maß in M*. | „Die lineare Ersetzung kostet mehr als die ganze Lücke.“ |
 | S_m(nichts) < L_m für ein Maß in M*. | „A2 ist auch ohne seine dichten Neuronen treuer als A1; die Lücke stammt nicht allein vom Dauerfeuer.“ |
 | A2dense hält die Budget-Parität nicht ein. | „Der Startpunkt des Budget-Arms ist nicht geprüft.“ |
-| R_m > 1 für den Arm mit Rang r*. | „Der Pfad-Arm ist treuer als A2.“ |
+| R_m > 1 für ein Maß in M* und den Arm mit Rang r*. | „Der Pfad-Arm ist treuer als A2.“ |
 | Auf den Auswertungsdokumenten hat A2 in einem Seed auf einer Seite mehr als 105 % der aktiven Neuronen von A1. | „Im Auswertungsfenster ist das Budget nicht gleich.“ |
 | Die Lücke im Trainingsziel (A1 minus A2, geglättet) hat sich im letzten Viertel des Trainings mehr als halbiert. | „Die Lücke schrumpft noch; mehr Training könnte sie schließen.“ |
-| Ein Kontroll-Arm lief mit einem Seed. | „Kontrolle mit einem Seed.“ |
+| Ein Arm einer Variante lief mit einem Seed. | „Kontrolle mit einem Seed.“ |
 
 „Geglättet“ in der Zeile zur Lücke im Trainingsziel: Das Trainingsziel auf dem
 zurückgehaltenen Strom wird nur am Ende gemessen. Für den Verlauf dient deshalb der
@@ -540,10 +589,14 @@ Zusätze und eigene Festlegungen:
 - Die Nachbarn haben gleichen Credit nur, solange der Block höchstens ein Drittel des
   Credits seines Heads trägt. Darüber ist das Ziel der halbe sparsame Credit. Dass der
   Restschaden dann vergleichbar bleibt, ist eine Annahme.
-- Der Auftrag verlangt die Kernaussagen auch mit Deckel 5 %. E3, Kapazität und Unterraum
-  werden dort nicht wiederholt, weil es keine Pfad-Arme mit 5 % gibt.
+- Der Auftrag verlangt die Kernaussagen auch mit Deckel 5 %. Ein Ja verlangt deshalb E1, E2
+  und E4 dort erfüllt. E3, Kapazität und Unterraum werden dort nicht wiederholt, weil es
+  keine Pfad-Arme mit 5 % gibt. Ein Nein muss sich bei 5 % nicht wiederholen: Kostet der
+  Deckel bei 7 % nichts und bei 5 % etwas, ist das Nein für 7 % richtig, und die Variante
+  steht daneben.
 - Ein Ja verlangt nicht, dass Block und Pfad dasselbe tun. Das steht als Vorbehalt daneben.
-- 200 statt 24 Auswertungsdokumente, AdamW statt NorMuonH.
+- 200 statt 24 Auswertungsdokumente, AdamW statt NorMuonH, zentrierte Eingabe der
+  Query-Neuronen (Abschnitt 2).
 
 **Lesarten nach Wortlaut.** Neben dem Urteil stehen, ohne eigenes Urteil, die vier
 Nein-Fälle des Auftrags in ihrer einfachsten Lesart: ob A2 in jedem Seed ohne dichtes
@@ -567,7 +620,10 @@ Als explorativ gekennzeichnet und ohne Einfluss auf das Urteil:
   sparsam × dicht und sparsam × sparsam, und wie viel davon der relative Abstand erklärt;
 - „Scherben“ in A1: Gruppen von Neuronen mit fast parallelen Decodern (Kosinus ab 0,9), die
   zusammen auf mindestens 20 % der Tokens feuern;
-- Arm 2 und der Deckel 5 % auf Qwen3-1.7B.
+- Arm 2 und der Deckel 5 % auf Qwen3-1.7B;
+- KN und KA von A1 und A2 ohne die Auswertungsdokumente, die eine Folge von mindestens
+  50 Tokens mit dem Trainingspool teilen (Manifest des Pools, Schlüssel
+  `eval_train_overlap`).
 
 ## 10. Pilot und Kalibrierung
 
@@ -592,11 +648,13 @@ zwei Stufen, weil Budget-Arme nur vergleichbar sind, wenn sie dasselbe Budget ha
    kleinste Trainingsziel
    hat, unter denen, bei denen er die Budget-Parität gegenüber dem gewählten Deckel-Arm
    einhält (die beiden Kriterien des zurückgehaltenen Stroms).
-3. LIN bekommt den Lernraten-Faktor mit dem kleinsten Trainingsziel.
+3. LIN bekommt den Lernraten-Faktor mit dem kleinsten Trainingsziel. Bei Gleichstand gilt in
+   jeder Regel der kleinere Lernraten-Faktor, dann der größere Koeffizient.
 4. Liegt eine Wahl am Rand des Rasters, wird es einmal in diese Richtung um eine Zeile oder
    Spalte erweitert (Lernraten-Faktor 0,1 oder 10, Koeffizient 0,1 oder 1 000; in einer Ecke
    beides samt der neuen Ecke) und die Regel erneut angewandt. Liegt die Wahl danach wieder
-   am Rand, bleibt sie, und der Nachtrag nennt das.
+   am Rand, bleibt sie, und der Nachtrag nennt das. Erweitert ist das Raster erst, wenn jede
+   Einstellung der neuen Zeile oder Spalte gelaufen ist; vorher ist keine Wahl endgültig.
 5. Das Hauptraster startet nicht ohne Rückfrage, wenn bei keiner Einstellung der Deckel
    oder das Budget hält, oder wenn das Trainingsziel des Pfad-Arms oder der
    Kapazitätskontrolle mehr als 5 % über dem des gewählten Deckel-Arms liegt.
@@ -622,10 +680,11 @@ Bestanden ist die Kalibrierung, wenn für den gewählten Lauf gilt:
 - n80 liegt innerhalb eines Faktors 10 von 322, und Cancellation liegt zwischen 1,06 und
   7,0 (ihr Überschuss über 1 innerhalb eines Faktors 10 von 0,60);
 - der Deckel hält (Kriterium der Messkette);
-- beide KL liegen unter den Werten bei Mittelwert-Ablation und bei gleichverteilter
-  Attention.
+- KN liegt unter dem Wert bei Mittelwert-Ablation, KA unter dem bei gleichverteilter
+  Attention (wie in der Messkette, Zeile Skala).
 
-Liegt ein Wert außerhalb eines Faktors 3, gilt der Vorbehalt aus Abschnitt 7. Wird die
+Liegt ein Wert außerhalb eines Faktors 3 (Cancellation: ihr Überschuss über 1 außerhalb eines
+Faktors 3 von 0,60), gilt der Vorbehalt aus Abschnitt 7. Wird die
 Kalibrierung verfehlt, startet das Hauptraster nicht ohne Eriks Entscheidung; jeder weitere
 Kalibrierungslauf steht mit Einstellungen und Ergebnis im Nachtrag.
 
@@ -691,8 +750,8 @@ Entscheidung gilt die Vorgabe.
 
 | Punkt | Vorgabe | Alternative |
 |---|---|---|
-| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. |
-| Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken. |
+| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 14 % statt etwa 3 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. |
+| Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken: Bei einer Seed-Streuung von 5 % von KL(A1) mit gemeinsamem Anteil kam die Simulation mit fünf Seeds auf 47 statt 5 % Ja (Abschnitt 14). |
 | Kleinster relevanter Effekt | Eine belegte Lücke unter 10 % ist ein Nein. | Wortlaut: Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10“ in der Zeile „erfüllt“, und „widerlegt“ verlangt zusätzlich, dass die Zeile „erfüllt“ nicht gilt. |
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor; ihr Anteil am dichten Credit steht als Vorbehalt neben einem Ja. |
 | Block und Pfad | F zwischen Block und Pfad ist ein Vorbehalt. | F zwischen Block und Pfad von mindestens 0,5 in jedem Seed wird Teil der Bedingung Unterraum. |
@@ -702,8 +761,9 @@ Entscheidung gilt die Vorgabe.
 
 - Eine Schicht eines Modells. Ein Ja oder Nein gilt für diese Schicht.
 - Die Quelle nennt weder Lernrate noch Koeffizient, Batchgröße oder Trainingsdaten ihres
-  Vergleichs, und der Optimierer ist AdamW statt NorMuonH. Die Kalibrierung prüft die
-  Größenordnung, nicht die Gleichheit.
+  Vergleichs, und der Optimierer ist AdamW statt NorMuonH; deshalb lesen die Query-Neuronen
+  hier die zentrierte Eingabe. Die Kalibrierung prüft die Größenordnung, nicht die
+  Gleichheit.
 - Trainiert wird nur lokal (Muster und Output), nicht auf Next-Token-KL.
 - Die Auswertungsdokumente haben mindestens 2 048 Tokens und sind deshalb keine
   Zufallsstichprobe von The Pile. Ob Pythia oder Qwen3 die Texte im Training gesehen hat,
@@ -740,3 +800,35 @@ Entscheidung gilt die Vorgabe.
   Deshalb der Vergleich mit den Nachbarn.
 - „Paar oder Gleichlauf“ ist eine Lesart der Vorgabe (Auslöser = Token an der
   Key-Position).
+- **Kennlinie der Regel.** Die ganze Auswertung lief vorab auf erfundenen Ergebnisdateien
+  mit bekannter Wahrheit: drei Seeds, 200 Dokumente, lognormales Dokument-Rauschen, eine
+  Seed-Streuung τ von 1, 2 oder 5 % von KL(A1) je Arm, mit und ohne einen gemeinsamen Anteil
+  der Arme eines Seeds (3 τ), 100 Experimente je Zelle für die wichtigsten Welten, 15 für
+  die übrigen. Stimmt die Hypothese (Lücke 25 %, Rückgewinn bis 90 %, Kontrolle bis 8 %),
+  endet die Regel in 55 bis 79 % der Fälle mit Ja bei τ = 1 bis 2 % und in 11 bis 15 % bei
+  τ = 5 %, sonst mit „nicht entscheidbar“; ein Nein kam dort nicht vor. In Welten, in denen
+  eine Bedingung falsch ist, kam kein Ja vor, außer:
+  - Fällt A2 in einem von drei Seeds aus (dort keine Lücke), endet die Regel in 0 bis 3 %
+    der Fälle mit Ja; bei τ = 5 % ohne gemeinsamen Anteil mit fünf Seeds in 14 % statt
+    etwa 3 %.
+  - Kostet der Deckel 5 % nichts, war ohne die Forderung aus Regel 4 ein Ja in 3 bis 24 %
+    der Fälle möglich; mit ihr in keinem (nachträglich auf dieselben Experimente angewandt).
+
+  Weitere Eigenschaften:
+  - Bei starkem armeigenem Dokument-Rauschen (log-Standardabweichung 0,3) fällt die Ja-Rate
+    bei wahrer Hypothese auf 24 bis 33 % (τ = 1 bis 2 %): Jedes Maß, dessen Lücke belegt
+    ist, muss auch alle späteren Tests bestehen, und das verrauschtere Maß besteht den
+    Rückgewinn dann selten.
+  - Bringen Pfad und Kontrolle gleich viel, endet die Regel in 0 bis 6 % der Fälle mit dem
+    richtigen Nein, sonst „nicht entscheidbar“: Dafür muss für jeden Rang und jedes Maß
+    belegt sein, dass der Vorsprung unter 10 % liegt.
+  - „Nicht austrainiert“ und die Sperre „L_m < 0 belegt“ greifen gelegentlich ohne Grund
+    (in einzelnen Zellen bis 3 von 15 Fällen) und nehmen dann ein richtiges Nein zurück.
+    Sie machen kein Urteil falsch, nur seltener.
+  - Unter dem Seed-Kriterium nach Wortlaut helfen mehr Seeds nicht, wenn die Arme eines
+    Seeds gemeinsam schwanken: Klausel (2) vergleicht die mittlere Differenz mit der
+    Streuung innerhalb der Reihen, und diese enthält den gemeinsamen Anteil, der sich in
+    der Differenz aufhebt. Bei τ = 5 % mit gemeinsamem Anteil: Ja in 10 % (drei Seeds) und
+    5 % (fünf Seeds); mit „nur Vorzeichen und gepaarter t-Test“ in 14 und 47 %.
+
+  Die Simulation und ihre Tabellen liegen in `checks/kennlinie/`.
