@@ -55,7 +55,11 @@ class Session:
 
     def stamp(self) -> dict:
         """Fields every result file carries."""
-        return {"experiment": self.cfg.name, "config_sha256": self.sha, "provenance": provenance()}
+        stamp = {"experiment": self.cfg.name, "config_sha256": self.sha, "provenance": provenance()}
+        if self.pool is not None:
+            # None for pools that were never written to disk (unit tests)
+            stamp["pool_sha256"] = dict(self.pool.manifest.get("content_sha256") or {}) or None
+        return stamp
 
 
 def record_config(cfg: ExperimentCfg, paths: RunPaths) -> None:

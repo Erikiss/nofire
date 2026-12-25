@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .utils import read_json, write_json
+from .utils import read_json, sha256_file, write_json
 
 TRAIN_FILE = "train.int32.bin"
 STREAM_VAL_FILE = "stream_val.npy"
@@ -96,7 +96,13 @@ class TokenPool:
         manifest = dict(self.manifest)
         manifest.update({"seq_len": self.seq_len, "n_train_seqs": self.n_train,
                          "n_stream_val_seqs": int(self.stream_val.shape[0]),
-                         "n_eval_docs": self.n_docs, "eval_len": self.eval_len})
+                         "n_eval_docs": self.n_docs, "eval_len": self.eval_len,
+                         # identity of the token arrays: results of different sessions are only
+                         # comparable if these agree (checked by the report stage)
+                         "content_sha256": {"train": sha256_file(d / TRAIN_FILE),
+                                            "stream_val": sha256_file(d / STREAM_VAL_FILE),
+                                            "eval_docs": sha256_file(d / EVAL_DOCS_FILE)}})
+        self.manifest = manifest
         write_json(d / MANIFEST_FILE, manifest)  # written last: its presence marks a complete pool
 
     @staticmethod

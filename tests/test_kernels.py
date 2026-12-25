@@ -130,3 +130,22 @@ def test_config_mismatch_is_refused(tmp_path):
     other = tiny_cfg(seeds=(0,))
     with pytest.raises(RuntimeError):
         record_config(other, sess.paths)
+
+
+def test_pool_content_hash_and_data_root_override(tmp_path, monkeypatch):
+    from conftest import make_pool
+    from dauerfeuer.paths import DATA_ROOT_ENV, RunPaths
+    from dauerfeuer.pool import TokenPool
+
+    pool = make_pool()
+    pool.save(tmp_path / "p")
+    loaded = TokenPool.load(tmp_path / "p")
+    h = loaded.manifest["content_sha256"]
+    assert set(h) == {"train", "stream_val", "eval_docs"} and all(len(v) == 64 for v in h.values())
+    other = make_pool(seed=1)
+    other.save(tmp_path / "q")
+    assert TokenPool.load(tmp_path / "q").manifest["content_sha256"]["eval_docs"] != h["eval_docs"]
+    paths = RunPaths.make(tmp_path / "out", "x")
+    assert paths.data_root == tmp_path / "out" / "data"
+    monkeypatch.setenv(DATA_ROOT_ENV, str(tmp_path / "elsewhere"))
+    assert paths.data_root == tmp_path / "elsewhere"

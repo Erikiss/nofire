@@ -3,6 +3,7 @@
 One output root holds prepared data and all runs::
 
     <out>/data/<tag>/                    token pools (see data.py), shared by experiments
+                                         (or $DAUERFEUER_DATA_ROOT/<tag>/)
     <out>/runs/<experiment>/             everything of one experiment config
         config.json                      resolved config + its hash
         selfcheck.json                   adapter self-check against the library forward pass
@@ -24,8 +25,11 @@ around; the report stage needs nothing else.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
+
+DATA_ROOT_ENV = "DAUERFEUER_DATA_ROOT"
 
 
 @dataclass(frozen=True)
@@ -40,7 +44,11 @@ class RunPaths:
     # ------------------------------------------------------------------ experiment level
     @property
     def data_root(self) -> Path:
-        return self.out_root / "data"
+        """Token pools.  ``DAUERFEUER_DATA_ROOT`` (set by ``--data-root``) moves them off the
+        output root, e.g. onto the local disk of a Colab machine while results go to Drive;
+        a pool is a deterministic function of config, dataset revision and tokenizer."""
+        override = os.environ.get(DATA_ROOT_ENV)
+        return Path(override) if override else self.out_root / "data"
 
     @property
     def root(self) -> Path:
