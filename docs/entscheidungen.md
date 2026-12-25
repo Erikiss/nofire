@@ -23,7 +23,7 @@ Projektion `query_key_value` mit Bias. **[Quelle: Modell-Config und Gewichte]**
 | RoPE nur auf 16 der 64 Head-Dimensionen | **[Entscheidung]** Die Neuronen schreiben das rohe q und k vor der Rotation, der Adapter wendet Pythias eigene Teilrotation unverändert an. Der dichte Pfad (Arm 3, 4) wird an derselben Stelle addiert wie der native Bias, also ebenfalls vor der Rotation. Credit wird wie in der Quelle auf den Schreibvektoren nach der Rotation gerechnet. | Nichts an der Positionsmechanik des Modells wird verändert; nur die Q- und K-Projektion ist ersetzt. Ein rein positionsabhängiges Muster braucht einen konstanten Anteil in den rotierten Dimensionen von q und k. Genau diesen Freiheitsgrad gibt Arm 3 zurück. |
 | LayerNorm statt RMSNorm | **[Entscheidung]** Die Neuronen lesen den Eingang des Attention-Moduls, also das Residuum nach Pythias `input_layernorm` (mit gelernter Skala und Verschiebung). | Das ist bei Pythia „das normierte Residuum“, auf dem auch die native Projektion arbeitet. |
 | kein q/k-RMSNorm | **[Entscheidung]** Die Regel der Quelle, die RMSNorm-Nenner des Vorwärtslaufs festzuhalten, ist bei Pythia leer: Der Attention-Logit ist exakt bilinear in den Schreibvektoren, die Paarbeiträge summieren sich ohne Näherung zum zentrierten Logit (Test auf 1e-9). Bei Qwen3 werden die Nenner des Vorwärtslaufs des Ersatzmodells festgehalten. | Wörtliche Übernahme der Definition, wo sie greift. |
-| native Q/K-Biases | **[Entscheidung]** Arm 1 bekommt keinen Bias (Rezept wörtlich: kein Decoder-Bias). Was der native Bias leistet, müssen dort Neuronen leisten. Arm 3 gibt ihn als gelernten statischen Vektor zurück, Start bei null. Die exakte Identitäts-Initialisierung faltet den nativen Bias in die Schwellen der ±-Neuronenpaare (funktionserhaltend). | So ist „Bias ja oder nein“ selbst eine Achse des Experiments (Arm 1 gegen Arm 3) und nicht stillschweigend entschieden. |
+| native Q/K-Biases | **[Entscheidung]** Arm 1 bekommt keinen Bias (Rezept wörtlich: kein Decoder-Bias). Was der native Bias leistet, müssen dort Neuronen leisten. Arm 3 gibt ihn als gelernten statischen Vektor zurück, Start bei null. Die exakte Identitäts-Initialisierung faltet den nativen Bias in die Schwellen der ±-Neuronenpaare (funktionserhaltend). | So ist „Bias ja oder nein“ selbst eine Achse des Experiments (Arm 1 gegen Arm 3) und nicht stillschweigend entschieden. **[gemessen]** Der native Key-Bias ist ab Schicht 6 groß (mittlere Norm pro Head 10 bis 114 gegenüber 0,4 bis 1,7 beim Query-Bias) und liegt fast ganz in den 48 nicht rotierten Dimensionen. Dort verschiebt ein konstanter Key-Anteil alle Logits einer Query gleich und fällt im Softmax heraus. Wirksam ist ein konstanter Key-Anteil nur in den 16 rotierten Dimensionen (reiner Abstandsterm), ein konstanter Query-Anteil dagegen in allen 64 (er bevorzugt bestimmte Keys unabhängig von der Query). Der statische Bias aus Arm 3 hat auf der Key-Seite also 16 wirksame Dimensionen pro Head; die Kapazitätskontrolle zählt trotzdem alle 64, ist also nicht im Nachteil. Zahlen in der Quellenprüfung, Abschnitt 6. |
 | Head-Dimension 64 | **[Entscheidung]** 128 Neuronen pro Head und Seite (das Doppelte der Head-Dimension, wie im Original 256 bei 128). | Vorgabe des Auftrags. Parameterverhältnis zu den nativen Q+K-Parametern: 16 · 2 · 128 · (1024 + 1 + 64) = 4 460 544 gegen 2 · (1024 · 1024 + 1024) = 2 099 200, also 212,5 %. Die Quelle nennt für Qwen3-1.7B 212,6 %; dieselbe Zählung ergibt dort 24 · 256 · (2048 + 1 + 128) / (2048 · 2048 + 2048 · 1024) = 212,6 %. |
 | kein Key-Sharing | **[Entscheidung]** 16 Query-Heads und 16 Key-Heads mit je eigenen Neuronen. Bei Qwen3 (16 Query-Heads teilen 8 Key-Heads) gehören die Key-Neuronen dem Key-Head; Credit auf der Key-Seite wird dem Key-Head gutgeschrieben, den der Query-Head liest. | Folgt der Architektur des jeweiligen Modells. |
 | paralleler Residualpfad | **[Entscheidung]** Ersetzt wird nur die Q/K-Seite der Attention; V, O, MLP und alle anderen Schichten bleiben eingefroren. „Attention-Output“ im Trainingsziel ist der Ausgang des Attention-Moduls nach der O-Projektion. | Entspricht „alles außer Q und K bleibt eingefroren“. |
@@ -106,8 +106,14 @@ beiden umgegangen wird.
   `test.jsonl.zst` für Auswertungsdokumente und den zurückgehaltenen Strom. Gründe: Es ist
   dieselbe urheberrechtsfreie Teilmenge, aber mit ganzen Dokumenten (nötig für Fenster von
   1 024 Tokens und verschobene Fenster), und es sind die ursprünglichen Validierungs- und
-  Test-Splits von The Pile, also Text, den Pythia im Training nicht gesehen hat. VPDs
-  eigener `val`-Split ist dagegen aus dem Trainingsteil von The Pile geschnitten.
+  Test-Dateien von The Pile, die getrennt von den Trainingsdateien liegen. VPDs eigener
+  `val`-Split ist dagegen aus einer Trainingsdatei von The Pile geschnitten.
+- **Einschränkung** „Ungesehen“ ist damit nicht garantiert: The Pile enthält Dubletten, und
+  ein Prüfer fand für rund 1,6 % der Dokumente in `val` und `test` eine wortgleiche Kopie in
+  drei der dreißig Trainingsdateien (nicht von mir wiederholt). Für die Fragestellung zählt
+  das nicht, weil gemessen wird, wie treu der Ersatz dem nativen Modell auf demselben Text
+  folgt, und nicht, wie gut Pythia generalisiert. Getrennt sein müssen Trainings- und
+  Messtext der Neuronen; das prüft `prepare-data` und schreibt es ins Manifest.
 - **[gemessen am 25.12.2026]** `val.jsonl.zst`: 179 996 Dokumente, 255,7 M Pythia-Tokens.
   `test.jsonl.zst`: 180 378 Dokumente, 254,3 M Tokens, davon 23 578 Dokumente mit
   mindestens 2 048 Tokens. 100 M Trainingstokens sind also ohne Wiederholung gedeckt.
@@ -130,8 +136,16 @@ Attention-KL). Was die Quelle nicht festlegt **[Entscheidung]**:
 - Gepoolte Größen gewichten jeden starken Link gleich; Größen pro Head nutzen nur dessen
   Links.
 - KL wird in float64 aus Logits über `log_softmax` gerechnet, das Modell läuft bei jeder
-  Messung in float32 ohne Autocast. BF16 gibt es nur im eingefrorenen Präfix während des
-  Trainings.
+  Messung in float32 ohne Autocast.
+- **Rechengenauigkeit des Vorlaufs [Entscheidung, gemessen]**: Nur der eingefrorene Vorlauf
+  bis zur Zielschicht läuft im Training mit verminderter Genauigkeit; Zielschicht, Ziele und
+  Verluste sind immer float32. Bei Pythia ist das float16, die Genauigkeit, in der Pythia
+  selbst trainiert wurde, und nicht BF16. Grund ist eine Messung an Pythia-410m (4 Dokumente
+  zu 512 Tokens, Schichten 6, 8 und 12): Ein Vorlauf in BF16 verschiebt den Eingang der
+  Zielschicht um 0,7 bis 0,9 % (relative Norm) und das native Attention-Muster um eine KL von
+  3e-5 bis 6e-5 (einzelne Heads bis 1,3e-4); in float16 sind es 0,08 bis 0,10 % und 5e-7 bis
+  8e-7. Die Verschiebung trifft alle Arme gleich, aber sie kostet in float16 nichts. Bei
+  Qwen3 bleibt es bei BF16, dem Format, in dem das Modell veröffentlicht ist.
 - Primäres Fenster ist Position 0 bis 1 023 des Dokuments. Frühe Positionen werden
   getrennt ausgewiesen: [0, 32), [32, 128), [128, 1 024).
 - „Dicht“ wird mit den Feuerraten auf den Auswertungsdokumenten im primären Fenster
@@ -159,11 +173,15 @@ Attention-KL). Was die Quelle nicht festlegt **[Entscheidung]**:
 Die Koordinaten von q und k sind zwischen getrennt trainierten Armen nicht vergleichbar,
 nur die Logits sind es. Deshalb **[Entscheidung]**:
 
+- Entscheidend ist der Vergleich im Funktionsraum: der Kosinus der zentrierten Logit-Karten,
+  die der dichte Teil (Block aus Arm 2, Pfad aus Arm 4) auf denselben Dokumenten beiträgt,
+  pro Head und Seed-Paar. Die Schwellen dafür stehen in der Präregistrierung.
 - Lese-Unterraum: kanonische Korrelationen der Lese-Richtungen unter der Kovarianz des
-  Schichteingangs (unabhängig von der Basis innerhalb des Unterraums).
-- Schreib-Seite: Vergleich im Funktionsraum, als Korrelation der zentrierten Logit-Karten,
-  die der dichte Teil beiträgt.
-- Nullverteilung: derselbe Vergleich zwischen verschiedenen Heads.
+  Schichteingangs (unabhängig von der Basis innerhalb des Unterraums). Berichtet, geht aber
+  nicht in die Entscheidungsregel ein.
+- Der Vergleich zwischen verschiedenen Heads steht als Bezugsgröße daneben. Als Nullhypothese
+  taugt er nicht: Teilen alle Heads einer Schicht dieselbe allgemeine Karte, fiele ein Test
+  gegen andere Heads durch, obwohl jeder Seed dasselbe findet.
 
 ## 8. Rechenbudget
 
