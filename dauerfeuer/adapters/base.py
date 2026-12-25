@@ -200,13 +200,17 @@ class AttentionAdapter:
         Wo = self.Wo.view(g.d_model, g.n_q_heads, g.d_head)  # [d_model, Hq, d]
         return torch.einsum("bhtd,mhd->bhtm", heads, Wo)
 
-    def attend(self, x: torch.Tensor, q_raw: torch.Tensor, k_raw: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Full attention block for given raw queries/keys; values and output map are native."""
+    def attend(self, x: torch.Tensor, q_raw: torch.Tensor, k_raw: torch.Tensor,
+               v: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """Full attention block for given raw queries/keys; values and output map are native.
+
+        ``v`` (optional) are precomputed native values ``native_v(x)``, to avoid recomputing
+        them when several replacements are evaluated on the same input."""
         q_t, q_den = self.post("q", q_raw)
         k_t, k_den = self.post("k", k_raw)
         scores = self.scores(q_t, k_t)
         logp = self.log_pattern(scores)
-        out = self.mix(logp.exp(), self.native_v(x))
+        out = self.mix(logp.exp(), self.native_v(x) if v is None else v)
         return {"scores": scores, "logp": logp, "out": out, "q_tilde": q_t, "k_tilde": k_t,
                 "q_denom": q_den, "k_denom": k_den}
 

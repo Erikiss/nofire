@@ -47,6 +47,10 @@ class ArmSpec:
     k_pin: bool = True  # standardise key pre-activations per neuron (batch stats + EMA)
     q_pin: bool = False
     init_rate: float | None = None  # firing rate targeted by the quantile init (default: 0.07)
+    budget_ramp_frac: float = 0.0  # anneal the budget from the initial rate to its target over this
+    #                                fraction of the steps (used when starting dense, "from above")
+    lr_scale: float = 1.0  # multiplier on train.lr / train.lr_vec for this arm (pilot runs)
+    cap_coef: float | None = None  # overrides train.cap_coef for this arm (pilot runs)
     role: str = ""  # free text shown in reports
 
     def __post_init__(self) -> None:
@@ -62,6 +66,12 @@ class ArmSpec:
             raise ConfigError(f"arm {self.name}: dense_rank and extra_neurons must be >= 0")
         if self.activation == "identity" and (self.rate_cap is not None or self.budget_from is not None):
             raise ConfigError(f"arm {self.name}: the linear control has no firing rate to constrain")
+        if not (0.0 <= self.budget_ramp_frac < 1.0):
+            raise ConfigError(f"arm {self.name}: budget_ramp_frac must be in [0, 1)")
+        if self.budget_ramp_frac > 0 and self.budget_from is None:
+            raise ConfigError(f"arm {self.name}: budget_ramp_frac needs budget_from")
+        if self.lr_scale <= 0:
+            raise ConfigError(f"arm {self.name}: lr_scale must be positive")
         if self.activation == "identity" and self.init != "random":
             raise ConfigError(f"arm {self.name}: the linear control must start from init=random "
                               "(an ICA start would already be the exact native map)")
@@ -77,6 +87,10 @@ class ArmSpec:
             return self.init_rate
         return self.rate_cap if self.rate_cap is not None else 0.07
 
+    @property
+    def has_dense_path(self) -> bool:
+        return self.static_bias or self.dense_rank > 0
+
 
 @dataclass
 class ModelCfg:
@@ -90,7 +104,12 @@ class DataCfg:
     dataset: str  # Hugging Face dataset id
     train_files: list[str] = field(default_factory=list)  # files of the training stream
     eval_files: list[str] = field(default_factory=list)  # files with held-out documents
+    revision: str | None = None  # dataset revision (commit hash) the file listing was verified at
     text_column: str = "text"
+    separator_token: str | None = None  # token placed between documents of a packed stream
+    #                                     (default: the tokenizer's EOS token)
+    streaming: bool = False  # read the files over HTTP instead of downloading them (smoke test)
+    allow_short: bool = False  # accept a smaller pool if the source runs out (smoke test only)
     seq_len: int = 1024
     train_tokens: int = 100_000_000  # tokens in the training pool (one pass = one run)
     stream_val_seqs: int = 256  # held-out packed-stream sequences (rates/budget, regressions)
@@ -154,6 +173,14 @@ class EvalCfg:
     rrr_ridge: float = 1e-6  # relative ridge of the reduced-rank regression
     cluster_cos: float = 0.9  # decoder cosine above which neurons count as one "shard cluster"
     noise_batch_sizes: list[int] = field(default_factory=lambda: [8, 5])  # two batch compositions
+    max_link_records: int = 1_500_000  # per-link records kept per arm (aggregates use all links)
+    link_chunk: int = 256  # links per chunk in the pair-credit computation
+    block_docs: int = 48  # documents for the logit-block analysis and the subspace comparison
+    char_docs: int = 64  # documents for the native head characterisation
+    paircheck_links: int = 200  # strong links probed by the pair-vs-co-activation control
+    paircheck_resamples: int = 8  # counterfactual tokens per probed link
+    bootstrap_reps: int = 10_000
+    bootstrap_seed: int = 0
 
     def __post_init__(self) -> None:
         if self.dense_primary not in self.dense_thresholds:

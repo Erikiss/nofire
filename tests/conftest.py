@@ -60,3 +60,73 @@ def tiny_qwen():
 def ids():
     g = torch.Generator().manual_seed(123)
     return torch.randint(0, 257, (3, 48), generator=g)
+
+
+# --------------------------------------------------------------------------- tiny experiment
+def tiny_arms():
+    """One small arm of every kind (cap 20 % because a tiny head has only 32 neurons)."""
+    from dauerfeuer.config import ArmSpec
+
+    return [
+        ArmSpec(name="A1", rate_cap=0.2, role="per-neuron cap"),
+        ArmSpec(name="A3", rate_cap=0.2, static_bias=True, role="cap + static bias"),
+        ArmSpec(name="A4r2", rate_cap=0.2, static_bias=True, dense_rank=2, role="cap + rank-2 path"),
+        ArmSpec(name="K2", rate_cap=0.2, extra_neurons=3, role="capacity control"),
+        ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None, role="linear refit"),
+        ArmSpec(name="A2", rate_cap=None, budget_from="A1", role="budget cap"),
+        ArmSpec(name="A2dense", rate_cap=None, budget_from="A1", init="ica_identity", budget_ramp_frac=0.5,
+                role="budget cap, dense start"),
+    ]
+
+
+def tiny_cfg(name: str = "tiny", arms=None, layer: int = 1, seeds=(0, 1)):
+    from dauerfeuer.config import DataCfg, EvalCfg, ExperimentCfg, ModelCfg, TrainCfg
+
+    cfg = ExperimentCfg(
+        name=name,
+        model=ModelCfg(name="tiny-random", layer=layer),
+        data=DataCfg(dataset="synthetic", seq_len=32, train_tokens=24 * 32, stream_val_seqs=6, eval_docs=5,
+                     eval_min_tokens=64, eval_offsets=[0, 16, 32]),
+        arms=list(arms) if arms is not None else tiny_arms(),
+        seeds=list(seeds),
+        train=TrainCfg(batch_seqs=4, lr=1e-2, calib_seqs=8, calib_min_pos=4, ckpt_every=2, log_every=1,
+                       max_steps=4, prefix_autocast="float32"),
+        eval=EvalCfg(batch_docs=3, link_min_query_pos=8, early_pos_edges=[8, 16], neighbor_sets=4,
+                     neighbor_sets_logits=2, block_docs=4, char_docs=4, paircheck_links=6,
+                     paircheck_resamples=2, bootstrap_reps=200, noise_batch_sizes=[3, 2], link_chunk=64),
+    )
+    cfg.validate()
+    return cfg
+
+
+def make_pool(seq_len: int = 32, n_train: int = 24, n_val: int = 6, n_docs: int = 5, eval_len: int = 64,
+              vocab: int = 257, seed: int = 0):
+    import numpy as np
+
+    from dauerfeuer.pool import TokenPool
+
+    rng = np.random.default_rng(seed)
+    return TokenPool.from_arrays(
+        seq_len,
+        rng.integers(0, vocab, size=(n_train, seq_len)),
+        rng.integers(0, vocab, size=(n_val, seq_len)),
+        rng.integers(0, vocab, size=(n_docs, eval_len)),
+        manifest={"dataset": "synthetic", "separator_id": 0},
+    )
+
+
+def make_session(tmp_path, arch: str = "neox", cfg=None, model=None):
+    """A complete ``Session`` on a tiny random model and random tokens (no network)."""
+    from dauerfeuer.adapters import make_adapter
+    from dauerfeuer.paths import RunPaths
+    from dauerfeuer.session import Session, record_config
+
+    cfg = cfg or tiny_cfg()
+    if model is None:
+        model = make_tiny_gptneox() if arch == "neox" else make_tiny_qwen3()
+    paths = RunPaths.make(tmp_path, cfg.name)
+    record_config(cfg, paths)
+    pool = make_pool(seq_len=cfg.data.seq_len, eval_len=cfg.data.eval_min_tokens, n_docs=cfg.data.eval_docs,
+                     n_val=cfg.data.stream_val_seqs, n_train=cfg.data.train_tokens // cfg.data.seq_len)
+    return Session(cfg=cfg, paths=paths, device=torch.device("cpu"), model=model, tokenizer=None,
+                   adapter=make_adapter(model, cfg.model.layer), pool=pool)

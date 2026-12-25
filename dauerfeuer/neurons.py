@@ -279,7 +279,8 @@ class FoldedQK:
 
     def attend(self, adapter: AttentionAdapter, x: torch.Tensor,
                q_mask: torch.Tensor | None = None, k_mask: torch.Tensor | None = None,
-               q_add: torch.Tensor | None = None, k_add: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+               q_add: torch.Tensor | None = None, k_add: torch.Tensor | None = None,
+               v: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         """Attention block with this replacement; ``*_mask`` silence neurons, ``*_add`` is added
         to the raw queries/keys (used when a block of neurons is replaced by an approximation)."""
         q_raw = self.q(x, q_mask)
@@ -288,7 +289,7 @@ class FoldedQK:
             q_raw = q_raw + q_add
         if k_add is not None:
             k_raw = k_raw + k_add
-        return adapter.attend(x, q_raw, k_raw)
+        return adapter.attend(x, q_raw, k_raw, v=v)
 
 
 def save_folded(path: str, folded: FoldedQK, meta: dict[str, str]) -> None:
