@@ -204,8 +204,24 @@ class DesignCfg:
     linear: str | None = None  # known answer: linear refit
     alt_cap: str | None = None  # cap arm at the alternative cap (threshold control)
     alt_budget: str | None = None  # its budget arm
+    # arms that differ only in settings the source does not give (learning rate, hinge
+    # coefficient); the report picks one per group by the preregistered pilot rule
+    pilot_groups: dict[str, list[str]] = field(default_factory=dict)
+    # published numbers this experiment is compared with (calibration), plus "tolerance_factor"
+    reference: dict[str, float] = field(default_factory=dict)
+    # name of the experiment (same output root) whose report holds the calibration result
+    calibration: str | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.pilot_groups, dict) or not all(
+                isinstance(v, list) and v and all(isinstance(a, str) for a in v) for v in self.pilot_groups.values()):
+            raise ConfigError("design.pilot_groups must map a group name to a non-empty list of arm names")
+        if not isinstance(self.reference, dict):
+            raise ConfigError("design.reference must be a mapping of numbers")
+        try:
+            self.reference = {str(k): float(v) for k, v in self.reference.items()}
+        except (TypeError, ValueError) as err:
+            raise ConfigError("design.reference must be a mapping of numbers") from err
         for name in ("path", "capacity"):
             raw = getattr(self, name) or {}
             if not isinstance(raw, dict):
@@ -262,6 +278,7 @@ class ExperimentCfg:
         d = self.design
         names = {a.name for a in self.arms}
         missing = [a for a in d.named_arms() if a not in names]
+        missing += [a for group in d.pilot_groups.values() for a in group if a not in names]
         if missing:
             raise ConfigError(f"design: unknown arms {missing}")
         if len(set(d.named_arms())) != len(d.named_arms()):
