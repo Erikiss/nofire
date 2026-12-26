@@ -25,6 +25,12 @@ private GitHub-Repos (beim ersten Öffnen über GitHub anmelden und „Include p
 wählen), und das Notebook braucht ein GitHub-Token mit Lesezugriff als Colab-Secret
 `GITHUB_TOKEN` (Schlüssel-Symbol links, für das Notebook freigeben).
 
+Die Links zeigen auf den Zweig `claude/cool-thompson-krzd5p`. Ob Colab den Schrägstrich im
+Zweignamen in einem Link richtig liest, ist nicht geprüft. Öffnet ein Link nicht, geht es über
+„Datei → Notebook öffnen → GitHub“: Repo `Erikiss/dauegoodfire`, Zweig
+`claude/cool-thompson-krzd5p`, dann das Notebook wählen. Den Code holt jedes Notebook selbst
+(Feld `REF`).
+
 | Notebook | Zweck | GPU |
 |---|---|---|
 | [00 Rauchtest](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/00_rauchtest.ipynb) | die ganze Kette mit pythia-70m in Miniatur, inhaltlich wertlos | nein |
