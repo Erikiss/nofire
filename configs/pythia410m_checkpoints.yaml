@@ -21,7 +21,7 @@ name: pythia410m_ckpt_step10000
 
 model:
   name: EleutherAI/pythia-410m  # VERIFIED: public, not gated; 24 layers, d_model 1024, 16 heads of dimension 64
-  layer: 8  # PLACEHOLDER until the characterisation run fixes the layer (see docs/entscheidungen.md)
+  layer: 10  # VERIFIED: chosen by the preregistered rule (docs/praeregistrierung.md, section "Wahl der Schicht"; docs/charakterisierung.md)
   revision: step10000  # VERIFIED: exists; replaced by --revision
 
 data:

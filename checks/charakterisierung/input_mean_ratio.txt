@@ -1,0 +1,2 @@
+layer 8: |mean x| / rms|x| = 0.424 (tokens 16384, ||mean x||_1 = 228.0)
+layer 10: |mean x| / rms|x| = 0.411 (tokens 16384, ||mean x||_1 = 228.8)

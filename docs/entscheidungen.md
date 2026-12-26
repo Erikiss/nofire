@@ -245,16 +245,26 @@ Attention-KL). Was die Quelle nicht festlegt **[Entscheidung]**:
   (`tests/test_distance_model.py`). Ohne die Korrektur hätte die Schichtwahl breite
   Positions-Heads seltener als positionell gezählt. Die Charakterisierung wurde mit der
   korrigierten Fassung neu gestartet.
-- **Inhaltliche Heads [Entscheidung]**: Ein Head zählt als inhaltlich, wenn auch Abstand und
+- **Inhaltliche Heads [Entscheidung]**: Ein Head zählt als inhaltlich, wenn Abstand und
   absolute Schlüsselposition zusammen höchstens 10 % erklären (Modell f(t − s) + a(s) + g(t)).
   Grund aus der Prüfung der Charakterisierung in Welle 1: Ein Head, der auf Schlüssel 1 schaut,
   hat ein Abstands-R² von 0,007, einer, der auf die Schlüssel 1 bis 4 schaut, 0,021. Nach dem
   Abstands-R² allein zählten solche Senken-Heads als inhaltlich und verschöben die Schichtwahl
   zu Schichten mit vielen Senken. Bekannte Antworten in `tests/test_distance_model.py`: ein
   Head mit fester Schlüsselposition hat Abstands-R² unter 0,1 und R²_pos = 1, reines Rauschen
-  R²_pos nahe 0. Die Charakterisierung schreibt außerdem ihre Rohstatistiken
+  R²_pos nahe 0. Weil beide R² kreuzvalidiert sind, kann das größere Modell etwas weniger
+  erklären als das kleinere. In der Charakterisierung liegt bei sieben Heads R² knapp über
+  0,10 (0,100 bis 0,107) und R²_pos knapp darunter. Die Lesart, die zusätzlich R² ≤ 0,10
+  verlangt, wählt dieselbe Schicht mit denselben Heads (`docs/charakterisierung.md`). Die
+  Charakterisierung schreibt außerdem ihre Rohstatistiken
   (Summen je Abstand und je Schlüsselposition, Quadratsummen, Dokumente je Teil), damit jede
   spätere Änderung dieses Modells ohne neuen Modelllauf nachgerechnet werden kann.
+- **Gewählte Schicht [gemessen, nach vorab festgelegter Regel]**: Schicht 10. Sie hat 5
+  positionelle, 5 inhaltliche und 6 gemischte Heads. Die nächste Kandidatin ist Schicht 11
+  mit min = 4. Bis dahin war Schicht 8 als Platzhalter in den Konfigurationen eingetragen;
+  die Sondierungen zum Deckel liefen dort. Den Grund für die zentrierte Query-Eingabe gibt es
+  in Schicht 10 genauso: \|Mittel von x\| / Effektivwert 0,41, in Schicht 8 0,42. Bericht:
+  `docs/charakterisierung.md`.
 - Primäres Fenster ist Position 0 bis 1 023 des Dokuments. Frühe Positionen werden
   getrennt ausgewiesen: [0, 32), [32, 128), [128, 1 024).
 - „Dicht“ wird mit den Feuerraten auf den Auswertungsdokumenten im primären Fenster

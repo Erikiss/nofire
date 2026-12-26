@@ -238,7 +238,7 @@ def test_core_config_holds_the_design():
     assert [a.name for a in cfg.arms_in_phase(1)] == [name for name, _, _ in CORE[:13]]
     assert [a.name for a in cfg.arms_in_phase(2)] == ["A2", "A2c5", "A2dense"]
     assert cfg.seeds == [0, 1, 2]
-    assert dataclasses.asdict(cfg.model) == {"name": "EleutherAI/pythia-410m", "layer": 8, "revision": None}
+    assert dataclasses.asdict(cfg.model) == {"name": "EleutherAI/pythia-410m", "layer": 10, "revision": None}
     assert dataclasses.asdict(cfg.data) == FULL_DATA
     # one pass over the pool: 97,656 sequences of 1,024 tokens in 6,103 steps of 16 sequences
     assert cfg.data.train_tokens // cfg.data.seq_len == 97_656
@@ -246,7 +246,7 @@ def test_core_config_holds_the_design():
     assert _steps(cfg) == 6103
 
     text = (CONFIGS / "pythia410m_core.yaml").read_text(encoding="utf-8")
-    assert "layer: 8  # PLACEHOLDER until the characterisation run fixes the layer (see docs/entscheidungen.md)" in text
+    assert 'layer: 10  # VERIFIED: chosen by the preregistered rule (docs/praeregistrierung.md, section "Wahl der Schicht"; docs/charakterisierung.md)' in text
     for part in ("1024 + 1 + 64 = 1089", "64 + 1088 r", "64 / 1152 / 2240 / 4416 / 8768", "1 / 2 / 3 / 5 / 9"):
         assert part in text, f"capacity arithmetic comment lacks {part!r}"
 
@@ -422,7 +422,7 @@ def test_checkpoint_template_and_revision_override():
     cfg = load_config(path)
     core = _load("pythia410m_core.yaml")
     assert cfg.name == "pythia410m_ckpt_step10000"
-    assert dataclasses.asdict(cfg.model) == {"name": "EleutherAI/pythia-410m", "layer": 8, "revision": "step10000"}
+    assert dataclasses.asdict(cfg.model) == {"name": "EleutherAI/pythia-410m", "layer": 10, "revision": "step10000"}
     assert _arms(cfg) == [dataclasses.asdict(core.arm("A1")), dataclasses.asdict(core.arm("A2"))]
     assert cfg.seeds == [0] and cfg.data == core.data
     assert cfg.train == core.train and cfg.eval == core.eval and cfg.train.ckpt_every == 500
@@ -445,7 +445,7 @@ def test_characterisation_config_shares_model_and_data_with_the_core_config():
     assert cfg.design == DesignCfg()
     text = (CONFIGS / "pythia410m_characterize.yaml").read_text(encoding="utf-8")
     assert "refuses a changed config" in text and "AFTER the characterisation" in text
-    assert "layer: 8  # irrelevant for this run" in text
+    assert "layer: 10  # irrelevant for this run" in text
 
 
 def test_smoke_config():

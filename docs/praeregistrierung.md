@@ -53,7 +53,7 @@ bis 97 % auf der Key-Seite (Tabelle 1 der Quelle; der Auftrag nennt für die Key
 **Modell.** `EleutherAI/pythia-410m`, finaler Checkpoint (Zweig `main`, Commit
 `9879c9b5f8bea9051dcb0e68dff21493d67e9d4f`). Ersetzt werden die Q- und die K-Projektion
 aller 16 Heads einer Schicht, alles andere bleibt eingefroren. Die Schicht ist
-SCHICHT_PLATZHALTER (gezählt ab 0), gewählt nach der Regel in Abschnitt 11.
+10 (gezählt ab 0), gewählt nach der Regel in Abschnitt 11.
 
 **Daten.** `monology/pile-uncopyrighted`, Revision
 `3be90335b66f24456a5d6659d9c8d208c0357119`. Dass die Quelle auf diesen Daten trainiert hat,
@@ -185,8 +185,9 @@ t-Statistik mit dem Standardfehler nach der Delta-Methode, in jeder Ziehung neu 
 Für Mediane gilt der Perzentil-p-Wert; bei mehr als 8 192 verschiedenen Werten werden die
 Mediane der Ziehungen über 8 192 gleich besetzte Klassen gerechnet (Fehler höchstens 1/8 192
 der Links, der Punktschätzer bleibt exakt). Ist der Standardfehler einer Größe null oder
-kleiner als 1e-12 des mittleren Betrags ihrer Dokumentwerte, gilt der Perzentil-p-Wert
-allein. Liefert eine Ziehung keinen Wert, zählt sie in beiden Rändern. Ein Test, der sich
+kleiner als 1e-12 des mittleren Betrags ihrer Dokumentwerte (bei einem Quotienten: des
+mittleren Betrags der Zählerwerte, geteilt durch den Betrag des mittleren Nenners), gilt der
+Perzentil-p-Wert allein. Liefert eine Ziehung keinen Wert, zählt sie in beiden Rändern. Ein Test, der sich
 nicht rechnen lässt, bleibt in seiner Familie und belegt nichts. Die Tests eines Arms, der
 nicht gelaufen ist oder in einer Lesart als nicht gelaufen zählt, lassen sich dort nicht
 rechnen.
@@ -211,8 +212,11 @@ weil (2) allein bei drei Seeds ohne wahren Unterschied in 29 % der Vergleiche er
 **Kleinster relevanter Effekt.** 10 % der Bezugsgröße der jeweiligen Zeile. Zum Vergleich:
 In Tabelle 7 der Quelle kostet der Schritt von 7 % auf 5 % Deckel 19 % in beiden KL.
 
-**Gelaufen, austrainiert.** Ein Arm ist gelaufen, wenn für jeden Seed alle Ergebnisdateien
-vorliegen. Ein abgebrochener Lauf wird einmal wiederholt. A2, A2dense, A3, A4r und K
+**Gelaufen, austrainiert.** Ein Arm ist gelaufen, wenn für jeden seiner geplanten Seeds KN
+und KA im primären Fenster vorliegen; für A1 und A2 gehören die verschobenen Fenster dazu
+(Messkette, Vollständigkeit). Eine Lesart, die weitere Größen eines Arms liest (verschobene
+Fenster, Zerlegung, F), verlangt auch diese; fehlen sie, zählt der Arm in dieser Lesart als
+nicht gelaufen. Ein abgebrochener Lauf wird einmal wiederholt. A2, A2dense, A3, A4r und K
 enthalten A1 als Spezialfall, A2c5 enthält A1c5. Ist das Trainingsziel eines solchen Arms
 höher als das seines Spezialfalls und das Seed-Kriterium dafür erfüllt (bei einem Seed
 genügt ein höheres Trainingsziel), ist er **nicht austrainiert**. Dasselbe gilt für A2, wenn
@@ -222,6 +226,9 @@ widerlegt; für A2c5 gilt das in der Variante Deckel 5 % ebenso. E3, Kapazität 
 „Pfad“ hängen nur an den dort genannten Armen: Ein schlechter trainiertes A2 macht die
 Lücke kleiner und R_m und d_m damit größer, eine Widerlegung dort gilt also erst recht. Ein
 nicht austrainierter Pfad-Arm oder Kontroll-Arm zählt für seinen Rang als nicht gelaufen.
+Ist ein Trainingsziel unbekannt, ist auch unbekannt, ob der Arm austrainiert ist: Ein Pfad-
+oder Kontroll-Arm zählt dann für seinen Rang als nicht gelaufen, und was ein austrainiertes
+A2 voraussetzt, ist nicht widerlegt.
 E3 kann nur widerlegt sein, wenn A3, A4r1 und A4r8 gelaufen und austrainiert sind, die
 Kapazität nur, wenn das zusätzlich für K0, K1 und K8 gilt.
 
@@ -291,7 +298,8 @@ Ein Pfad-Arm **schlägt seine Kontrolle**, wenn für jedes Maß in M* gilt: D_m(
 belegt, das Seed-Kriterium für KL_m(Kontrolle, σ) gegen KL_m(Pfad-Arm, σ) ist erfüllt, und
 d_m(r) ≥ 0,10. Ein Rang **trägt**, wenn sein Pfad-Arm den Großteil zurückholt und seine
 Kontrolle schlägt. r* ist der kleinste tragende Rang. Er steht nur fest, wenn jeder kleinere
-Rang gelaufen und auswertbar ist oder nach Abschnitt 12 gekürzt wurde. Sonst ist r*
+Rang gelaufen und auswertbar ist (Pfad-Arm und Kontrolle zählen in der Lesart: beide Maße
+liegen vor, der Deckel hält, beide sind austrainiert) oder nach Abschnitt 12 gekürzt wurde. Sonst ist r*
 unbekannt, und der Teil „Pfad“ der Bedingung Unterraum ist unklar.
 
 | Zustand | Kriterium |
@@ -358,7 +366,8 @@ Voraussetzung für den Pfad: r* existiert. Die Schwellen 0,7 und 0,3 sind eigene
 Bekannte Antwort für F: Alle Seeds bilden dasselbe native Muster nach, also muss dieselbe
 Größe für den Beitrag aller Neuronen und des Pfads zusammen (F_voll) zwischen den Seeds hoch
 sein. Liegt F_voll in einem Seed-Paar unter 0,7 (A2 für den Block, Arm mit Rang r* für den
-Pfad), kann die Bedingung für diesen Teil nicht widerlegt sein.
+Pfad; geprüft in jedem Seed-Paar, auch in Paaren ohne Block), kann die Bedingung für diesen
+Teil nicht widerlegt sein.
 
 Berichtet werden zusätzlich: F zwischen Block (A2) und Pfad (Arm mit Rang r*) im selben
 Seed; F getrennt für Query-Positionen unter 32 und ab 32; die Ähnlichkeit der
@@ -439,7 +448,8 @@ die Attention-KL alle, für die Next-Token-KL die ersten 10.
   Spezifität nicht prüfbar und E4 nicht erfüllt. Ein Block hat keine Vergleichsmenge, wenn in weniger als der Hälfte der
   Ziehungen eine Menge im Toleranzband seines Ziel-Credits gefunden wird (bis zu 200
   Versuche je Block und Ziehung); der Anteil wird am gepoolten Credit der dichten Neuronen
-  beider Seiten gemessen. Fehlt diese Angabe, ist die Spezifität nicht prüfbar.
+  beider Seiten gemessen. Fehlt diese Angabe für einen Seed mit Block, ist die Spezifität
+  nicht prüfbar.
 - **Funktion über Seeds (Unterraum).** F wird für die ersten 10 Ziehungen gerechnet,
   Ziehung i des einen Seeds gegen Ziehung i des anderen.
 - **Berichtet** für Block und Nachbarn: Entfernungsschaden, Restschaden je Stufe und der
@@ -541,7 +551,8 @@ Treue-Fehler auf den Trainings-Batches aus dem Protokoll (beide Arme sehen diese
 in derselben Reihenfolge). Die Lücke wird über die protokollierten Schritte der letzten 5 %
 vor 75 % und vor 100 % der Schritte gemittelt, dann über Seeds. Der Vorbehalt greift, wenn
 der Wert am Ende kleiner ist als die Hälfte des Werts bei 75 %. Ist die Lücke bei 75 % nicht
-positiv, entfällt er.
+positiv, entfällt er. Fehlen die protokollierten Werte, ist er nicht geprüft, und der Bericht
+nennt ihn als ungeprüft.
 
 ## 8. Abweichungen vom Wortlaut des Auftrags
 
@@ -655,6 +666,8 @@ zwei Stufen, weil Budget-Arme nur vergleichbar sind, wenn sie dasselbe Budget ha
    beides samt der neuen Ecke) und die Regel erneut angewandt. Liegt die Wahl danach wieder
    am Rand, bleibt sie, und der Nachtrag nennt das. Erweitert ist das Raster erst, wenn jede
    Einstellung der neuen Zeile oder Spalte gelaufen ist; vorher ist keine Wahl endgültig.
+   Eine Einstellung, deren Trainingsziel unbekannt ist, hat nicht geliefert; solange eine
+   Einstellung des Rasters nicht geliefert hat, ist keine Wahl endgültig.
 5. Das Hauptraster startet nicht ohne Rückfrage, wenn bei keiner Einstellung der Deckel
    oder das Budget hält, oder wenn das Trainingsziel des Pfad-Arms oder der
    Kapazitätskontrolle mehr als 5 % über dem des gewählten Deckel-Arms liegt.
@@ -691,7 +704,8 @@ Kalibrierungslauf steht mit Einstellungen und Ergebnis im Nachtrag.
 Offen ist ein Unterschied zur Quelle, der vor dem Training gemessen wurde. Die Quelle zählt
 3 935 starke Links auf 24 Dokumenten zu 1 024 Tokens. In diesem Aufbau sind es in Schicht 12
 auf zweimal 24 Auswertungsdokumenten 29 568 und 30 435, also das 7,5-Fache. Geprüft ist: Der
-Adapter reproduziert das native Modell (relative Abweichung der Logits 3e-6). Die
+Adapter reproduziert das native Modell (relative Abweichung der Logits 3e-6 auf Qwen3-1.7B,
+gemessen und berichtet; das Kriterium des Adapters steht in Abschnitt 6). Die
 Nachbarschichten 11 und 13 haben mehr starke Links, nicht weniger (93 996 und 59 110). Ein
 vorangestelltes `<|endoftext|>` oder `<|im_start|>` erklärt es nicht (127 243 und 29 494).
 Ohne Links auf die eigene und die vorherige Position bleiben 20 690. Die Ursache ist offen;
@@ -709,7 +723,7 @@ ein Wert je Abstand und eine Konstante je Query-Position, die die Softmax nicht 
 an die je Query zentrierten Logits angepasst; ein Head, dessen Logits nur vom Abstand abhängen,
 hat damit R² = 1, gleich wie breit sein Profil ist. Derselbe Anteil gilt überall, wo diese
 Präregistrierung vom Anteil spricht, den der relative Abstand erklärt. Positionell heißt
-R² ≥ 0,50. Inhaltlich heißt, dass auch Abstand und absolute Schlüsselposition zusammen
+R² ≥ 0,50. Inhaltlich heißt, dass Abstand und absolute Schlüsselposition zusammen
 höchstens 10 % erklären (R²_pos ≤ 0,10, Modell Logit(t, s) = f(t − s) + a(s) + g(t), sonst
 wie oben). Ein Head, der auf eine feste Position schaut, etwa eine zweite Senke an Position 1,
 hat ein R² nahe 0, ist aber nicht inhaltlich; ohne diese Bedingung zählte er als inhaltlich.
@@ -723,7 +737,18 @@ positionell und das untere Quartil von R²_pos als inhaltlich, jeweils über all
 Kandidaten-Schichten; ein Head in beiden zählt als positionell. Erreicht eine Schicht
 außerhalb der Kandidaten ein größeres Minimum, steht das mit den Zahlen beim Ergebnis.
 
-Ergebnis: SCHICHT_ERGEBNIS_PLATZHALTER
+Ergebnis (Lauf vom 25.12.2026 auf den ersten 64 Auswertungsdokumenten, `docs/charakterisierung.md`):
+**Schicht 10**.
+
+- 5 positionelle Heads (1, 5, 10, 11, 14; R² 0,65 bis 0,73).
+- 5 inhaltliche Heads (0, 3, 4, 7, 9; R²_pos 0,015 bis 0,085).
+- 6 gemischte Heads.
+
+Die nächsten Kandidaten sind Schicht 11 mit min = 4 und die Schichten 8, 9 und 17 mit 3. Keine
+Schicht außerhalb der Kandidaten kommt über 2. Die Ersatzregel war nicht nötig.
+
+Die Wahl hängt nicht an der Lesart von „inhaltlich“: Verlangt man zusätzlich R² ≤ 0,10, bleibt
+es Schicht 10 mit denselben Heads.
 
 ## 12. Rechenbudget und Kürzungen
 
@@ -739,7 +764,10 @@ A100-Stunden liegt, in dieser Reihenfolge:
 1. A1c5 und A2c5 auf einen Seed;
 2. die Ränge 2 und 4 (A4r2, A4r4, K2, K4).
 
-Nie gekürzt werden A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8 und LIN. Nach einer Kürzung
+Nie gekürzt werden A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8 und LIN. Eine Kürzung steht
+in der Konfiguration des Hauptrasters (gekürzte Arme fehlen dort, gekürzte Seeds ebenso), und
+die Auswertung liest sie daraus. Ein geplanter Arm oder Seed ohne Ergebnisse ist nicht
+gelaufen, nicht gekürzt. Nach einer Kürzung
 meinen „jeder gelaufene Pfad-Arm“ und „jeder gelaufene Rang“ die übrigen. Reicht das auch
 dann nicht, entscheidet Erik. Jede spätere Kürzung ist eine Abweichung.
 

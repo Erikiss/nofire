@@ -77,3 +77,68 @@ Auf der Key-Seite verhalten sich alle Varianten gleich, weil das Pinning den Bat
 abzieht. Nach 240 Schritten lag die mittlere Key-Rate bei 5,9 bis 6,4 %. 22 bis 28 % der
 Key-Neuronen lagen noch über dem 1,15-Fachen des Deckels. Ob der Deckel dort nach 6 103
 Schritten hält, prüft der Pilot (Präregistrierung, Abschnitt 10, Regel 1).
+
+## Lauf 3: Bildet ein Budget-Arm mit zentrierter Eingabe sein Dauerfeuer in der Pilotlänge aus?
+
+Anlass: Die Prüfung der Zentrierung (Welle 2) fand, dass die Zentrierung auch Arm 2 bremst. In
+Lauf 2 stieg die höchste Query-Rate von A2 ohne Zentrierung stetig bis 0,94. Mit Zentrierung
+blieb sie flach und lag nach 240 Schritten bei 0,41; dicht waren 60 gegen 50 Neuronen.
+
+- Ohne Zentrierung verschiebt ein AdamW-Schritt den Versatz eines Neurons über die Gewichte
+  um bis zu Lernrate × Summe der Beträge des Eingabemittels. Das sind etwa 228 × Lernrate.
+- Mit Zentrierung bleibt dafür vor allem die Schwelle mit etwa einer Lernrate je Schritt.
+
+Lauf 2 hat den Lernratenplan auf 240 Schritte gestaucht. Die Schwelle konnte sich dort
+höchstens um etwa 0,2 bewegen, im Hauptlauf mit 6 103 Schritten um etwa 5. Die Voraktivierungen
+haben beim Start eine Streuung von etwa 1: Die mittlere Schwelle lag bei −1,46, das ist das
+93. Perzentil einer Normalverteilung mit Streuung 1. Lauf 2 war also zu kurz, um die Frage zu
+entscheiden.
+
+Aufbau wie Lauf 2, mit diesen Unterschieden:
+
+- Schicht 10, die gewählte Schicht.
+- 1 220 Schritte, die Länge des Piloten; der Lernratenplan ist auf sie gestaucht wie im Piloten.
+- 256 zwischengespeicherte Trainingssequenzen statt 64.
+- Paketstand `3ee4b5f`, Pool im Format 2. Gemessen wird auf den ersten 6 Sequenzen des neuen
+  zurückgehaltenen Stroms.
+- Im Protokoll zusätzlich: Quantile der Raten, Zahl der Neuronen mit Rate ≥ 50 % und Streuung
+  der Schwellen.
+
+Varianten:
+
+- A2 mit zweiseitigem Budget, ohne Zentrierung, Lernraten-Faktor 1. Das ist die Referenz.
+- A2 zentriert mit Lernraten-Faktor 1 und mit Lernraten-Faktor 3. Den Faktor 3 kann der Pilot
+  für die Budget-Arme wählen (Regel 2).
+- A2 zentriert, Lernraten-Faktor 1, Lernrate der Schwellen, Verstärkungen und des statischen
+  Bias ×10 (`train.lr_vec`). Das ist der Vorschlag der Prüfung.
+- A1 zentriert mit derselben ×10 für die Schwellen. Damit prüft der Lauf, ob dieser Vorschlag
+  den Deckel-Arm stört.
+
+```
+python checks/sondierung_deckel/cap_probe3.py configs/pythia410m_core.yaml 10 OUT DATA_ROOT 1220 2 1 256
+```
+
+Kriterien, festgelegt vor dem Lauf. Das Trainingsziel ist hier Muster-Loss plus Output-Loss der
+Trainingsbatches, gemittelt über das letzte Protokollintervall (50 Schritte). Das letzte
+Viertel sind die letzten 6 der 24 Messpunkte.
+
+- (a) **Aufgeholt**: Das Trainingsziel der zentrierten Variante liegt am Ende höchstens 5 % über
+  dem der Referenz.
+- (b) **Ausgebildet**: Über das letzte Viertel schwanken die Zahl der dichten Query-Neuronen
+  und das 99. Perzentil der Query-Raten um höchstens 10 % ihres Endwerts (größter minus
+  kleinster Wert).
+
+Folgen, ebenfalls vor dem Lauf festgelegt:
+
+- Erfüllt A2 zentriert mit Faktor 1 (a) und (b), bleibt die Entscheidung, wie sie ist. Die
+  Zahlen kommen in `docs/entscheidungen.md`.
+- Erfüllt erst Faktor 3 (a) und (b), bleibt die Entscheidung auch: Regel 2 des Piloten kann
+  Faktor 3 für die Budget-Arme wählen. Die Präregistrierung nennt dann das Risiko, dass der
+  Pilot mit seinem Kriterium anders wählt.
+- Erfüllt nur die Variante mit ×10 für die Schwellen (a) und (b), wird ein eigener
+  Lernraten-Faktor für die Schwellen ein Kandidat. Übernommen wird er nur, wenn A1 damit nicht
+  verstummt: höchstens 10 % der Query-Neuronen unter 1 %, höchstens 1 % nie aktiv. Er
+  gilt dann für alle Arme und steht als Abweichung in der Präregistrierung.
+- Erfüllt keine Variante (a) und (b), entscheidet Erik. Bis dahin bleibt die Zentrierung, und
+  die Präregistrierung nennt das Risiko. Ein nicht austrainiertes A2 widerlegt ohnehin nichts
+  (Abschnitt 4).

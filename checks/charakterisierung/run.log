@@ -1,0 +1,12 @@
+[20:51:28] adapter self-check passed: {'rel_err_attn_out': 6.676732937194174e-06, 'rel_err_hook': 0.0, 'kl_native_vs_rehooked': 6.05472417294366e-09, 'rel_err_logits': 0.005802083294838667, 'rel_err_logits_noise': 0.0076148128136992455, 'kl_noise': 6.167783248816782e-09, 'rtol': 0.0002, 'kl_tol': 1e-06}
+[20:51:28] experiment pythia410m_characterize | config 65b62533459f | device cpu | run dir /tmp/claude-0/s/183167220569/scratchpad/out_char_v3/runs/pythia410m_characterize
+[20:51:28] characterize: 64 documents of 1024 tokens, model EleutherAI/pythia-410m
+[21:38:31] characterize: 8/64 documents, 24 layers
+[21:53:26] characterize: 16/64 documents, 24 layers
+[22:06:25] characterize: 24/64 documents, 24 layers
+[22:25:45] characterize: 32/64 documents, 24 layers
+[22:43:25] characterize: 40/64 documents, 24 layers
+[23:06:10] characterize: 48/64 documents, 24 layers
+[23:34:46] characterize: 56/64 documents, 24 layers
+[23:55:05] characterize: 64/64 documents, 24 layers
+[23:55:21] {'skipped': False, 'heads_json': '/tmp/claude-0/s/183167220569/scratchpad/out_char_v3/runs/pythia410m_characterize/characterize/heads.json', 'profile_npz': '/tmp/claude-0/s/183167220569/scratchpad/out_char_v3/runs/pythia410m_characterize/characterize/profile.npz', 'n_docs': 64, 'n_layers': 24, 'layer': 10, 'score': 5, 'fallback_used': False}

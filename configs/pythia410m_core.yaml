@@ -3,12 +3,12 @@
 #
 #   dauerfeuer run-all --config configs/pythia410m_core.yaml --out <output root>
 #
-# Still open in this file (a run directory refuses a changed config, so settle both before the
+# Still open in this file (a run directory refuses a changed config, so settle it before the
 # first run with it):
-#   * model.layer         placeholder until the characterisation run has fixed the layer
-#                         (configs/pythia410m_characterize.yaml)
 #   * lr_scale, cap_coef  of the arms, chosen by the pilot (configs/pythia410m_pilot.yaml); until
 #                         then every arm uses train.lr and train.cap_coef as they stand here
+# model.layer = 10 is fixed by the characterisation (configs/pythia410m_characterize.yaml,
+# docs/charakterisierung.md).
 #
 # Marks used in the comments of all config files:
 #   VERIFIED     checked on 2026-12-25 against the Hugging Face hub, or counted on that day on the
@@ -25,7 +25,7 @@ model:
   # VERIFIED: public, not gated; 24 layers, d_model 1024, 16 heads of dimension 64.
   name: EleutherAI/pythia-410m
   # 0-indexed block whose query and key maps are replaced.
-  layer: 8  # PLACEHOLDER until the characterisation run fixes the layer (see docs/entscheidungen.md)
+  layer: 10  # VERIFIED: chosen by the preregistered rule (docs/praeregistrierung.md, section "Wahl der Schicht"; docs/charakterisierung.md)
   # null = branch main, the final checkpoint. VERIFIED: main was commit
   # 9879c9b5f8bea9051dcb0e68dff21493d67e9d4f; its pytorch_model.bin is the file of revision step143000
   # (same sha256). Its model.safetensors, the file transformers prefers, stores float16 (911 MB) where

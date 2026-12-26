@@ -17,8 +17,8 @@
 # Bring the file in line with that section before the pilot runs.
 #
 # Model and data section are those of configs/pythia410m_core.yaml, so that pilot and main grid
-# use the same prepared token pool. Set model.layer to the layer chosen by the characterisation
-# before the pilot runs (a run directory refuses a changed config).
+# use the same prepared token pool. model.layer is the layer chosen by the characterisation
+# (docs/charakterisierung.md).
 #
 # Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml,
 # which also holds the details behind the short comments below.
@@ -27,7 +27,7 @@ name: pythia410m_pilot
 
 model:
   name: EleutherAI/pythia-410m  # VERIFIED: public, not gated; 24 layers, d_model 1024, 16 heads of dimension 64
-  layer: 8  # PLACEHOLDER until the characterisation run fixes the layer (see docs/entscheidungen.md)
+  layer: 10  # VERIFIED: chosen by the preregistered rule (docs/praeregistrierung.md, section "Wahl der Schicht"; docs/charakterisierung.md)
   revision: null  # branch main, the final checkpoint
 
 data:

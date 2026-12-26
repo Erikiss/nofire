@@ -1,0 +1,69 @@
+{
+ "layer": 10,
+ "score": 5,
+ "fallback_used": false,
+ "candidates": [
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17
+ ],
+ "thresholds": {
+  "positional_min_r2": 0.5,
+  "content_max_r2_pos": 0.1
+ },
+ "head_classes": [
+  "content",
+  "positional",
+  "mixed",
+  "content",
+  "content",
+  "positional",
+  "mixed",
+  "content",
+  "mixed",
+  "content",
+  "positional",
+  "positional",
+  "mixed",
+  "mixed",
+  "positional",
+  "mixed"
+ ],
+ "fallback_scores": null,
+ "non_candidates_with_larger_score": {}
+}
+layer  pos con mixed score links  cand
+    0    7   0     9     0  2123.5 
+    1    4   1    11     1  4000.5 
+    2    2   0    14     0  2900.5 
+    3    3   0    13     0  4925.9 
+    4    2   0    14     0  5010.2 
+    5   15   0     1     0 11096.9 
+    6    7   0     9     0  6652.5 *
+    7    5   2     9     2  7744.5 *
+    8    7   3     6     3  5889.5 *
+    9    6   3     7     3  6627.0 *
+   10    5   5     6     5  9270.6 *
+   11    5   4     7     4  9832.5 *
+   12    3   0    13     0  7341.8 *
+   13    2   0    14     0  9573.7 *
+   14    2   0    14     0  9448.6 *
+   15    8   2     6     2  9449.4 *
+   16    2   3    11     2  9192.6 *
+   17    3   3    10     3 10401.6 *
+   18    0   8     8     0 10526.0 
+   19    0   5    11     0  9831.0 
+   20    1   8     7     1 11515.9 
+   21    2   6     8     2 11659.7 
+   22    2   7     7     2 12486.1 
+   23    4   2    10     2 12744.7 
+max |table - recomputed| r2_dist/r2_pos: 0.0

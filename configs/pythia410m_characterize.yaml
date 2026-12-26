@@ -16,7 +16,7 @@ name: pythia410m_characterize
 
 model:
   name: EleutherAI/pythia-410m  # VERIFIED: public, not gated; 24 layers, d_model 1024, 16 heads of dimension 64
-  layer: 8  # irrelevant for this run (all layers are measured); kept equal to the core config
+  layer: 10  # irrelevant for this run (all layers are measured); kept equal to the core config
   revision: null  # branch main, the final checkpoint
 
 data:
