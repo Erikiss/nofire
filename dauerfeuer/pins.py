@@ -30,7 +30,9 @@ CALIBRATION_KEYS = ("experiment", "passed", "outside_factor3", "checks", "values
 
 def _canonical(x: Any) -> Any:
     """JSON-safe copy of ``x`` with sorted-key dicts handled by json.dumps; a non-finite float
-    becomes its string, as the result files write it."""
+    becomes its Python string ("nan", "inf", "-inf").  The fingerprint is taken of the report as
+    ``utils.read_json`` returns it, which decodes the "NaN" that ``utils.write_json`` writes back
+    into a float nan; a reader that leaves "NaN" a string would get another fingerprint."""
     if isinstance(x, float):
         return x if math.isfinite(x) else str(x)
     if isinstance(x, dict):

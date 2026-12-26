@@ -10,8 +10,10 @@
 # learning-rate factor x hinge coefficient (stage 1 without the linear arm; seed 100, 1220 steps),
 # chosen by rules 1 and 4 and not by the distance to Table 7. The design has the cap role only, so
 # the pilot has no stage 2 and no rule 6. If the cap holds at no setting, the pilot's gate names
-# that blocker and the calibration has failed; run-all refuses to train without the pilot's choice.
-# Then one run of A1 with the chosen setting (seed 0, 100 M tokens). The report checks it against
+# that blocker and A1 still runs, with the next-best setting of rule 4 (no acceptance needed); if
+# there is neither a chosen nor a next-best setting (e.g. every setting diverged), the calibration
+# has failed. run-all refuses to train without the pilot's choice. Then one run of A1 with the
+# chosen (or next-best) setting (seed 0, 100 M tokens). The report checks it against
 # design.reference (dauerfeuer/gates.py, calibration_check).
 #
 # Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml.

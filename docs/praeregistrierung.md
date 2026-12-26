@@ -846,9 +846,11 @@ zwei Stufen, weil Budget-Arme nur vergleichbar sind, wenn sie dasselbe Budget ha
    im Inneren, wird nicht erweitert. Hält er auch dann nirgends, ist die Einstellung dieser
    Art über das erweiterte Raster die **nächstbeste**. Liegt die Wahl nach der Erweiterung wieder am Rand, bleibt sie, und der
    Nachtrag nennt das. Erweitert ist das Raster erst, wenn jede Einstellung der neuen Zeile
-   oder Spalte gelaufen ist; vorher ist keine Wahl endgültig. Divergiert eine Einstellung
-   oder wird sie wegen einer Divergenz nicht trainiert, hat sie geliefert: Ihr Deckel oder
-   ihre Budget-Parität hält nicht, und ihr Trainingsziel zählt nicht. Eine Einstellung, deren
+   oder Spalte gelaufen ist; vorher ist keine Wahl endgültig. Rand und Inneres beziehen sich
+   auf die Einstellungen, die geliefert haben. Divergiert eine Einstellung oder wird sie nicht
+   trainiert, weil eine Einstellung, von der sie abhängt, divergiert ist oder nicht trainiert
+   wurde, hat sie geliefert: Ihr Deckel oder ihre Budget-Parität hält nicht, und ihr
+   Trainingsziel zählt nicht. Eine Einstellung, deren
    Trainingsziel aus einem anderen Grund unbekannt ist, hat nicht geliefert; solange eine
    Einstellung des Rasters nicht geliefert hat, ist keine Wahl endgültig. Es gilt die
    Erweiterung, die die Wahl im Grundraster verlangt; Einstellungen in einer anderen Richtung
@@ -856,8 +858,9 @@ zwei Stufen, weil Budget-Arme nur vergleichbar sind, wenn sie dasselbe Budget ha
    5 %, die Budget-Arme gegen jeden der beiden, LIN) wird für sich erweitert.
 5. Das Hauptraster startet nicht ohne Rückfrage, wenn bei keiner Einstellung der Deckel
    (7 % oder 5 %) oder das Budget hält, wenn das Trainingsziel des Pfad-Arms oder der
-   Kapazitätskontrolle mehr als 5 % über dem des gewählten Deckel-Arms liegt, oder wenn die
-   Runden des Piloten nicht dieselbe ICA-Basis haben. Gibt Erik den Start trotzdem frei,
+   Kapazitätskontrolle mehr als 5 % über dem des gewählten Deckel-Arms liegt oder einer der
+   beiden divergiert, wenn LIN bei jedem Lernraten-Faktor divergiert, oder wenn die Runden des
+   Piloten nicht dieselbe ICA-Basis haben. Gibt Erik den Start trotzdem frei,
    trainieren die Arme mit Pro-Neuron-Deckel ohne gewählte Einstellung mit der nächstbesten
    Einstellung ihrer Familie (Regel 4) und die Budget-Arme ohne gewählte Einstellung mit der
    Einstellung des Deckel-Arms ihrer Familie, gewählt oder nächstbeste; LIN ohne gewählte
@@ -883,7 +886,9 @@ desselben Rasters (Stufe 1 ohne LIN; Seed 100, 1 220 Schritte). Gewählt wird na
 1 und 4 und nicht nach der Nähe zu Tabelle 7. Dann folgt ein Lauf von Arm 1 mit der
 gewählten Einstellung (Seed 0, 100 M Tokens). Hält der Deckel im Pilot der Kalibrierung bei
 keiner Einstellung (nach der Erweiterung), läuft Arm 1 trotzdem, mit der nächstbesten
-Einstellung (Regel 4). Solange die Wahl dieses Piloten nach Regel 4 nicht endgültig ist oder
+Einstellung (Regel 4). Gibt es nach Regel 4 weder eine gewählte noch eine nächstbeste
+Einstellung (etwa weil jede divergiert ist), kann Arm 1 nicht laufen, und die Kalibrierung ist
+verfehlt. Solange die Wahl dieses Piloten nach Regel 4 nicht endgültig ist oder
 der Lauf von Arm 1 fehlt, steht die Kalibrierung aus und fehlt in der Messkette.
 
 Bestanden ist die Kalibrierung, wenn für den gewählten Lauf gilt:
@@ -987,8 +992,10 @@ trotzdem in der Konfiguration, ist das Urteil nicht entscheidbar.
 Divergiert das Training eines Arms (Verlust oder Gradient nicht endlich), ist der Arm nicht
 gelaufen (Abschnitt 4). Die übrigen Arme seiner Phase trainieren zu Ende, und der Lauf geht
 weiter; ein Budget-Arm, dessen Budget von einem divergierten Arm käme, wird nicht trainiert
-und ist ebenfalls nicht gelaufen. Ein divergierter Arm wird nicht wiederholt; jede andere
-Reaktion ist eine Abweichung. Ein Arm ohne Ergebnis ist nicht gelaufen (Abschnitt 4).
+und ist ebenfalls nicht gelaufen. Die Divergenz wird im Schritt festgehalten, in dem sie
+auftritt; ein Neustart nach einer Unterbrechung trainiert den Arm nicht wieder. Ein
+divergierter Arm wird nicht wiederholt; jede andere Reaktion ist eine Abweichung. Ein Arm
+ohne Ergebnis ist nicht gelaufen (Abschnitt 4).
 
 ## 13. Was Erik vor dem Start anders entscheiden kann
 
