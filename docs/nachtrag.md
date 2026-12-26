@@ -29,6 +29,23 @@ Kalibrierungslauf mit Einstellungen und Ergebnis.
 Noch nicht festgelegt. Hier steht die nach der Regel gewählte Schicht mit der Tabelle der
 Charakterisierung, sofern sie nicht schon vor dem Festschreiben in der Präregistrierung steht.
 
+## Entscheidungen nach Abschnitt 13
+
+### 2026-12-26 – Alle Vorgaben übernommen, Hauptraster vorab freigegeben
+Was: Erik übernimmt jede Vorgabe von Abschnitt 13: drei Seeds (0, 1, 2); Seed-Kriterium nach
+dem Wortlaut des Auftrags plus Vorzeichen und gepaartem t-Test; eine belegte Lücke unter
+10 % ist ein Nein; ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt; F zwischen Block
+und Pfad ist ein Vorbehalt; Kürzungen ab 48 A100-Stunden Hochrechnung; die Sperre „L_m < 0
+belegt“ wie in Abschnitt 5; Zentrierung an; die Budget-Hinge hält das Budget von beiden
+Seiten. Er gibt das Hauptraster vorab frei.
+Warum: Eriks Nachricht in der Arbeitssitzung am 26.12.2026, vor dem Festschreiben.
+Wirkung auf die Auswertung: keine; die Konfiguration bleibt bei den Vorgaben. Die Freigabe
+gilt für den Weg ohne Blocker. Meldet das Tor des Piloten einen Blocker (Abschnitt 10,
+Regeln 5 und 6) oder ist die Kalibrierung verfehlt oder steht sie aus, startet das
+Hauptraster erst nach Eriks Entscheidung über diesen Blocker (Notebook 04:
+`PILOT_BLOCKER_AKZEPTIERT`, `KALIBRIERUNG_AKZEPTIERT`). Dass er die Präregistrierung gelesen
+hat, bestätigt er in Notebook 04 (`PRAEREGISTRIERUNG_GELESEN`).
+
 ## Abweichungen nach dem Festschreiben
 
 Keine.
