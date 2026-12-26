@@ -748,8 +748,9 @@ Zusätze und eigene Festlegungen:
   Urteil.
 - Als Skala der Attention-KL dient die gleichverteilte Attention statt einer
   Mittelwert-Ablation von q und k.
-- Gekürzt wird schon ab 48 A100-Stunden Hochrechnung, also innerhalb „einiger Dutzend“; die
-  Kürzung streicht die Ränge 2 und 4, die der Auftrag für Arm 4 nennt (Abschnitt 12).
+- Gekürzt wird schon ab 48 Stunden Hochrechnung auf der GPU des Hauptrasters (auf einer A100
+  also A100-Stunden), also innerhalb „einiger Dutzend“; die Kürzung streicht die Ränge 2 und 4,
+  die der Auftrag für Arm 4 nennt (Abschnitt 12).
 - Das Seed-Kriterium verlangt über den Auftrag hinaus gleiche Vorzeichen und einen
   gepaarten t-Test.
 - Eigene Schwellen: 5 % Credit (E1), 10 % als kleinster relevanter Effekt, 50 % als
@@ -969,12 +970,30 @@ etwa 20 bis 35 A100-Stunden; mit 5 Seeds etwa 35 bis 60. Kalibrierung etwa 5, Pi
 bis 5.
 `dauerfeuer bench` misst den Durchsatz vor jedem langen Lauf.
 
+Das sind GPU-Stunden, keine Wartezeit. Kalibrierung, Pilot und Charakterisierung hängen
+nicht voneinander ab und laufen nebeneinander auf eigenen GPUs; danach läuft jeder Seed des
+Hauptrasters auf einer eigenen GPU (`run-all --gpus`; Notebook 08 macht beides auf einer
+Maschine). Auf einer Maschine mit mindestens drei A100 sind das zusammen schätzungsweise 12
+bis 18 Stunden (Kalibrierung etwa 5, dann ein Seed etwa 7 bis 12, dazu Vergleich und Bericht). Mehr GPUs als geplante Seeds verkürzen das nicht: Die Arme einer Phase
+trainieren zusammen auf einer GPU und teilen sich den Vorwärtslauf des eingefrorenen Modells.
+
+**Verteilung auf GPUs.** Wie viele GPUs nebeneinander laufen, ändert nicht, was ein Arm
+rechnet: Jeder Seed läuft in einem eigenen Prozess, und die Baselines entstehen einmal, bevor
+die Seeds starten. Laufen Seeds auf getrennten Maschinen, teilen sie einen `OUT`, und eine
+Maschine rechnet die Baselines, bevor die anderen starten. Alle Läufe des Hauptrasters samt
+Baselines laufen auf GPUs eines Typs. Jede Ergebnisdatei hält die GPU ihres Prozesses fest,
+und der Bericht nennt die Typen. Laufen Teile des Hauptrasters auf einem anderen Typ, steht
+das als Vorbehalt neben dem Urteil; das Urteil selbst ändert sich dadurch nicht. Die starken
+Links jeder Auswertung stammen aus den gespeicherten Baselines; eine andere GPU bei der
+Auswertung ändert sie also nicht.
+
 Über Kürzungen wird einmal entschieden: nach `dauerfeuer bench`, vor dem ersten Schritt des
 Hauptrasters, mit Vermerk im Nachtrag. Gekürzt wird, wenn die Hochrechnung über 48
-A100-Stunden liegt: die Ränge 2 und 4 (A4r2, A4r4, K2, K4). Hochrechnung heißt: die Summe
-von `hours_phase1_per_seed` und `hours_phase2_per_seed` aus `dauerfeuer bench` über die
-geplanten Seeds, gemessen auf der GPU des Hauptrasters; Kalibrierung, ICA, Prüfpunkte und
-Auswertung sind darin nicht enthalten.
+Stunden auf der GPU des Hauptrasters liegt (auf einer A100 also über 48 A100-Stunden): die
+Ränge 2 und 4 (A4r2, A4r4, K2, K4). Hochrechnung heißt: die Summe von
+`hours_phase1_per_seed` und `hours_phase2_per_seed` aus `dauerfeuer bench` über die geplanten
+Seeds, gemessen auf der GPU des Hauptrasters, gleich wie viele GPUs nebeneinander laufen;
+Kalibrierung, ICA, Prüfpunkte und Auswertung sind darin nicht enthalten.
 
 Nie gekürzt werden A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8, LIN, A1c5 und A2c5. Eine
 Kürzung steht
@@ -1015,7 +1034,7 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
 | Kleinster relevanter Effekt | Eine belegte Lücke unter 10 % ist ein Nein. | Wortlaut (`sesoi: wortlaut`): Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10“ in der Zeile „erfüllt“, und „widerlegt“ verlangt zusätzlich, dass die Zeile „erfüllt“ nicht gilt. |
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor (`uncovered_blocks: vorbehalt`): Bedingung (c) unter Nachbarn entfällt, fehlende Angaben machen die Spezifität weiter unprüfbar. Der größte Anteil solcher Blöcke am dichten Credit und am Schaden S_KA(nichts) über die Seeds mit Block steht als Vorbehalt neben dem Urteil. |
 | Block und Pfad | F zwischen Block und Pfad ist ein Vorbehalt. | Teil der Bedingung (`block_path: bedingung`): Unterraum ist nur erfüllt, wenn F zwischen dem Block und dem Pfad des Arms mit Rang r* in jedem Seed mit Block als Punktschätzung bei mindestens 0,5 liegt; sonst, und wenn r* unbekannt ist, ist Unterraum unklar. Der Vorbehalt bleibt. |
-| Budget | Kürzungen ab 48 A100-Stunden Hochrechnung (Abschnitt 12) | anderer Wert |
+| Budget | Kürzungen ab 48 Stunden Hochrechnung auf der GPU des Hauptrasters (Abschnitt 12) | anderer Wert |
 | Sperre „L_m < 0 belegt“ | E2 ist weder erfüllt noch widerlegt, solange für ein Maß L_m < 0 belegt ist (Abschnitt 5). | Die Sperre greift nur, wenn L_m < 0 zusätzlich in jedem Seed als Punktschätzung gilt (`negative_gap_lock: jeder_seed`). In der Kennlinie (Abschnitt 14) gab das 44 der 107 richtigen Nein zurück, die die Sperre dort verhinderte; kein Urteil wurde falsch. Wofür die Sperre da ist, ein A2, das wirklich schlechter abschneidet als A1, kommt in der Simulation nicht vor: Wie oft sie dann zu Recht greift und die Klausel das verhindert, ist nicht gemessen. |
 | Zentrierung (vor dem Piloten) | Jede Seite ohne Pinning liest x − c (Abschnitt 2), in allen Armen. Das hat eine Folge für E4: Nach dem Modell aus Abschnitt 14 lässt ein Neuron mit 20 bis 50 % Feuerrate nach Mittelwert und linearer Näherung 18 bis 51 % seines Entfernungseffekts übrig, unter 10 % erst ab etwa 63 %. Bildet A2 wie in Sondierung 3 keine Neuronen ab 50 %, ist E4 weitgehend durch die Feuerraten bestimmt: „erfüllt“ ist kaum erreichbar, „widerlegt (nicht ersetzbar)“ wahrscheinlich. | Ohne Zentrierung (`center_inputs: false`): A2 bildet seine stärksten dichten Neuronen schneller, aber mit AdamW verstummt die Mehrheit der Query-Neuronen von A1 (Sondierung 2), was den Preis des Deckels aufbläht. |
 | Budget-Hinge (vor dem Piloten) | Die Hinge hält das Budget von beiden Seiten (Abschnitt 8). | Einseitig nach dem Wortlaut „höchstens so hoch“ (`budget_mode: max` in allen Budget-Armen). Auf den kleinen Testmodellen lag A2 damit am Ende bei 57 bis 74 % seines Budgets; dann nutzt es sein Budget nicht, E2 ist kaum widerlegbar, und der Preis des Deckels ist unterschätzt. |
