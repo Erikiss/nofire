@@ -1,6 +1,8 @@
-"""Command line plumbing (no model, no network)."""
+"""Command line plumbing (no network; where a stage runs, on a tiny random model)."""
 
 from __future__ import annotations
+
+import re
 
 import pytest
 
@@ -47,12 +49,27 @@ def test_data_root_option_sets_the_pool_location(cfg_file, tmp_path, monkeypatch
 
 
 def test_seed_subset_must_come_from_the_config(cfg_file, tmp_path):
+    """``--seeds``: seeds of the config, in the order given; an empty list, an entry that is not an
+    integer, a seed given twice and a seed the config does not plan stop with a message."""
     args = _args(cfg_file, tmp_path, "--seeds", "2,0")
     cfg = cli.resolve_config(args)
     assert cli._seeds(cfg, args) == [2, 0]
-    args = _args(cfg_file, tmp_path, "--seeds", "7")
-    with pytest.raises(SystemExit):
-        cli._seeds(cli.resolve_config(args), args)
+    assert cli._seeds(cfg, _args(cfg_file, tmp_path, "--seeds", " 1 , 2")) == [1, 2]
+    assert cli._seeds(cfg, _args(cfg_file, tmp_path)) == [0, 1, 2]  # without --seeds: all of them
+    for given, message in (("7", r"seeds \[7\] are not in the config \(config seeds: \[0, 1, 2\]\)"),
+                           ("", r"--seeds '' names no seed: name at least one seed of the config \(\[0, 1, 2\]\)"),
+                           (",", r"--seeds ',' names no seed"),
+                           (" , ", r"--seeds ' , ' names no seed"),
+                           ("0,0", r"--seeds '0,0': the seeds \[0\] are given more than once"),
+                           ("2,1,2,1", r"the seeds \[1, 2\] are given more than once"),
+                           ("0,x", r"--seeds '0,x': the entries \['x'\] are not integers"),
+                           ("0,,1", r"the entries \[''\] are not integers"),
+                           ("1.0", r"the entries \['1.0'\] are not integers")):
+        with pytest.raises(SystemExit, match=message):
+            cli._seeds(cfg, _args(cfg_file, tmp_path, "--seeds", given))
+        with pytest.raises(SystemExit, match=message):  # every command reads --seeds before any work
+            cli.main(["status", "--config", str(cfg_file), "--out", str(tmp_path / "out"), "--seeds", given])
+    assert not (tmp_path / "out").exists()
 
 
 def test_status_reads_the_file_system(cfg_file, tmp_path, capsys):
@@ -155,8 +172,9 @@ def test_pilot_runs_only_on_a_config_with_a_pilot_of_its_own(cfg_file, tmp_path)
                                          r"pilot --config <config of clitest_core> --out "):
         cli.main(["pilot", "--config", str(source), "--out", str(out)])
     own = tmp_path / "own.yaml"
-    own.write_text(YAML.replace("seeds: [0, 1, 2]", "seeds: [0, 1, 2]\ndesign: {cap: A1}") + "pilot: {seed: 100, steps: 5}\n")
-    for option in (["--seeds", "0"], ["--arms", "A1"], ["--gpus", "0,1"]):
+    own.write_text(YAML.replace("seeds: [0, 1, 2]", "seeds: [0, 1, 2]\ndesign: {kind: exploratory, cap: A1}")
+                   + "pilot: {seed: 100, steps: 5}\n")
+    for option in (["--seeds", "0"], ["--seeds", "100"], ["--arms", "A1"], ["--gpus", "0,1"]):
         with pytest.raises(SystemExit, match=rf"pilot: {option[0]} do not apply"):
             cli.main(["pilot", "--config", str(own), "--out", str(out), *option])
     assert not out.exists()
@@ -168,7 +186,7 @@ def test_the_main_grid_stops_before_any_work_until_its_calibration_passed(cfg_fi
     is missing (or pending, or failed: tests/test_pilot.py); ``--accept-calibration`` lets it go
     ahead and reaches every process of a fan-out over GPUs."""
     main_cfg = tmp_path / "main.yaml"
-    main_cfg.write_text(YAML + "design: {cap: A1, budget: A2, calibration: clitest_cal}\n")
+    main_cfg.write_text(YAML + "design: {kind: main_grid, cap: A1, budget: A2, calibration: clitest_cal}\n")
     out = tmp_path / "out"
     for command in ("train", "run-seeds", "run-all"):
         with pytest.raises(SystemExit, match=r"clitest_step10000: the calibration \(clitest_cal\) has not passed: "
@@ -186,5 +204,367 @@ def test_the_main_grid_stops_before_any_work_until_its_calibration_passed(cfg_fi
 
     monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
     monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli, "baselines_before_fan_out", lambda cfg, args, force: started.append("baselines"))
     cli.main(["run-seeds", "--config", str(main_cfg), "--out", str(out), "--gpus", "0,1", "--accept-calibration"])
-    assert len(started) == 3 and all("--accept-calibration" in cmd for cmd in started)
+    assert started[0] == "baselines"
+    assert len(started) == 4 and all("--accept-calibration" in cmd for cmd in started[1:])
+
+
+# ---------------------------------------------------------------------------- wave 2b
+def _fake_fan_out(monkeypatch, events: list) -> None:
+    """``Popen`` that records the command of each process and exits 0; ``baselines_before_fan_out``
+    that records its call."""
+
+    class FakeProc:
+        def __init__(self, cmd, env, stdout, stderr):
+            events.append(("process", cmd[3], cmd[cmd.index("--seeds") + 1], env["CUDA_VISIBLE_DEVICES"]))
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli, "baselines_before_fan_out",
+                        lambda cfg, args, force: events.append(("baselines", args.command, force)))
+
+
+@pytest.mark.parametrize("argv, baselines", [
+    (["evaluate"], ("baselines", "evaluate", False)),
+    (["evaluate", "--force"], ("baselines", "evaluate", True)),
+    (["paircheck"], ("baselines", "paircheck", False)),
+    (["paircheck", "--force"], ("baselines", "paircheck", False)),  # the pair check never forces the baselines
+    (["run-seeds"], ("baselines", "run-seeds", False)),
+    (["run-seeds", "--force"], ("baselines", "run-seeds", True)),
+    (["train"], None),
+    (["decompose"], None),
+])
+def test_the_baselines_are_written_once_before_the_seeds_fan_out(cfg_file, tmp_path, monkeypatch, argv, baselines):
+    """Before evaluate, paircheck or run-seeds fan out over GPUs, the native baselines are computed
+    (or checked) once (``baselines_before_fan_out``, forced only by a forced ``evaluate`` or
+    ``run-seeds``); training and decomposition do not read them.  With one seed there is no
+    fan-out: the command runs in this process, on ``--device``, and starts no other process."""
+    events: list = []
+    _fake_fan_out(monkeypatch, events)
+    cli.main([argv[0], "--config", str(cfg_file), "--out", str(tmp_path / "out"), "--gpus", "0,1", *argv[1:]])
+    processes = [("process", argv[0], str(seed), gpu) for seed, gpu in ((0, "0"), (1, "1"), (2, "0"))]
+    assert events == ([baselines] if baselines else []) + processes
+    del events[:]
+    devices = []
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: devices.append(args.device) or "session")
+    monkeypatch.setattr(cli, "run_stage", lambda stage, sess, cfg, args: events.append((stage, args.seeds)) or {})
+    cli.main([argv[0], "--config", str(cfg_file), "--out", str(tmp_path / "out"), "--gpus", "0,1", "--seeds", "1",
+              "--device", "cpu", *argv[1:]])
+    stages = list(cli.SEED_STAGES) if argv[0] == "run-seeds" else [argv[0]]
+    assert events == [(stage, "1") for stage in stages] and devices == ["cpu"]
+
+
+def _tiny_config_file(tmp_path, cfg):
+    """``cfg`` as a config file (its design gives nothing: kind null is allowed)."""
+    import yaml
+
+    from dauerfeuer.config import config_to_dict
+
+    path = tmp_path / f"{cfg.name}.yaml"
+    path.write_text(yaml.safe_dump(config_to_dict(cfg)), encoding="utf-8")
+    return path
+
+
+def _run_baselines_process_here(monkeypatch, sess, started: list) -> None:
+    """``Popen`` whose baselines process (``evaluate --baselines-only``) runs the command line the
+    parent built through ``cli.main`` in this interpreter, on the tiny session ``sess`` (the only
+    session anyone may open, and only inside that process); every process is recorded as (command
+    line after ``python -m dauerfeuer.cli``, ``CUDA_VISIBLE_DEVICES``) and exits 0."""
+    inside = []
+
+    def child_session(cfg, args, **kw):
+        assert inside, "the calling process opened a session"
+        assert args.device == "cuda" and cfg.name == sess.cfg.name
+        return sess
+
+    class FakeProc:
+        def __init__(self, cmd, env, stdout, stderr):
+            assert cmd[:3] == [cli.sys.executable, "-m", "dauerfeuer.cli"]
+            started.append((cmd[3:], env["CUDA_VISIBLE_DEVICES"]))
+            if "--baselines-only" in cmd:
+                inside.append(True)
+                try:
+                    cli.main(cmd[3:])
+                finally:
+                    inside.pop()
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(cli, "_session", child_session)
+    monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+
+
+def test_the_fan_out_finds_the_baselines_its_baselines_process_wrote(tmp_path, monkeypatch, capsys):
+    """``evaluate --gpus 0,1`` on a tiny session: the calling process opens no session; one process
+    on GPU 0 (``evaluate --baselines-only``, run here through ``cli.main``) writes the baselines
+    once, then the processes of the seeds start.  What a process of a seed then does
+    (``run_baselines`` without force, as ``evaluate`` without ``--force`` and the pair check)
+    returns them without writing (the files stay byte for byte); started again without
+    ``--force`` nothing is written, with ``--force`` the baselines process recomputes them (same
+    bytes of the NPZ: deterministic), and the processes again find them complete."""
+    from conftest import make_session
+    from dauerfeuer import evaluate
+    from dauerfeuer.utils import sha256_file
+
+    sess = make_session(tmp_path / "out")
+    config = str(_tiny_config_file(tmp_path, sess.cfg))
+    out = str(tmp_path / "out")
+    started: list = []
+    _run_baselines_process_here(monkeypatch, sess, started)
+    cli.main(["evaluate", "--config", config, "--out", out, "--gpus", "0,1"])
+    experiment = ["--config", config, "--out", out]
+    assert started == [
+        (["evaluate", *experiment, "--baselines-only", "--device", "cuda"], "0"),
+        (["evaluate", *experiment, "--seed-from-fan-out", "--seeds", "0", "--device", "cuda"], "0"),
+        (["evaluate", *experiment, "--seed-from-fan-out", "--seeds", "1", "--device", "cuda"], "1")]
+    paths = sess.paths
+    assert (paths.root / "logs" / "baselines.log").exists()
+    # what the baselines process logs: the file it wrote, with the SHA-256 of the NPZ
+    assert (f"{{'baselines': '{paths.baselines_json}', 'npz_sha256': '{sha256_file(paths.baselines_npz)}', "
+            "'links_sha256': '") in capsys.readouterr().out
+    written = (paths.baselines_json.read_bytes(), paths.baselines_npz.read_bytes())
+    stamp = {k: v for k, v in sess.stamp().items() if k != "provenance"}
+    stored = evaluate.run_baselines(sess)
+    assert {k: stored[k] for k in stamp} == stamp
+    assert (paths.baselines_json.read_bytes(), paths.baselines_npz.read_bytes()) == written
+    links, source = evaluate.strong_link_list(sess)  # what the pair check reads
+    assert source == "baselines" and evaluate.links_sha256(links) == stored["links_sha256"]
+    mtime = paths.baselines_json.stat().st_mtime_ns
+    cli.main(["evaluate", "--config", config, "--out", out, "--gpus", "0,1"])  # stored and current: nothing written
+    assert paths.baselines_json.stat().st_mtime_ns == mtime
+    del started[:]
+    cli.main(["evaluate", "--config", config, "--out", out, "--gpus", "0,1", "--force"])
+    assert started[0] == (["evaluate", *experiment, "--force", "--baselines-only", "--device", "cuda"], "0")
+    assert paths.baselines_json.stat().st_mtime_ns != mtime
+    mtime = paths.baselines_json.stat().st_mtime_ns
+    assert evaluate.run_baselines(sess)["npz_sha256"] == stored["npz_sha256"]  # deterministic
+    assert paths.baselines_json.stat().st_mtime_ns == mtime  # a process of a seed finds them complete
+
+
+def test_run_all_over_gpus_uses_no_gpu_in_the_calling_process(cfg_file, tmp_path, monkeypatch):
+    """``run-all --gpus 2,3``: the baselines are computed by one process on GPU 2 (the first of
+    ``--gpus``), the seeds by one process each on GPUs 2, 3, 2, the comparison by one process on
+    GPU 2 after the seeds, the report (no model, no GPU) here; this process opens no session.
+    The process of a seed is marked ``--seed-from-fan-out`` when the command named no
+    ``--seeds``; the options that define the experiment, ``--force`` and ``--seeds`` reach the
+    baselines and comparison processes as given."""
+    from dauerfeuer import report
+
+    started, reports = [], []
+
+    class FakeProc:
+        def __init__(self, cmd, env, stdout, stderr):
+            assert cmd[:3] == [cli.sys.executable, "-m", "dauerfeuer.cli"]
+            started.append((cmd[3:], env["CUDA_VISIBLE_DEVICES"]))
+
+        def poll(self):
+            return 0
+
+    def no_session(cfg, args, **kw):
+        raise AssertionError("the calling process opened a session")
+
+    monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli, "_session", no_session)
+    monkeypatch.setattr(cli, "stage_prepare_data", lambda cfg, args: {})
+    monkeypatch.setattr(report, "run_report", lambda cfg, out, **kw: reports.append((cfg.name, kw)) or {})
+    config, out = str(cfg_file), str(tmp_path / "out")
+    cli.main(["run-all", "--config", config, "--out", out, "--gpus", "2,3"])
+    experiment = ["--config", config, "--out", out]
+    seed = ["run-seeds", *experiment, "--seed-from-fan-out", "--seeds"]
+    assert started == [(["evaluate", *experiment, "--baselines-only", "--device", "cuda"], "2"),
+                       ([*seed, "0", "--device", "cuda"], "2"), ([*seed, "1", "--device", "cuda"], "3"),
+                       ([*seed, "2", "--device", "cuda"], "2"),
+                       (["compare", *experiment, "--device", "cuda"], "2")]
+    assert reports == [("clitest_step10000", {"force": False})]
+    logs = RunPaths.make(out, "clitest_step10000").root / "logs"
+    assert sorted(p.name for p in logs.iterdir()) == ["baselines.log", "compare.log", "run-seeds_seed0.log",
+                                                      "run-seeds_seed1.log", "run-seeds_seed2.log"]
+
+    # named seeds, forced, another revision and token pool location: the options as given
+    monkeypatch.setenv(DATA_ROOT_ENV, "set by the test, put back at teardown")
+    del started[:], reports[:]
+    data_root = str(tmp_path / "pool")
+    cli.main(["run-all", "--config", config, "--out", out, "--gpus=2,3", "--force", "--seeds", "2,1", "--data-root",
+              data_root, "--revision", "step2000", "--accept-pilot-blockers"])
+    experiment = ["--config", config, "--out", out, "--data-root", data_root, "--revision", "step2000"]
+    seed = ["run-seeds", "--config", config, "--out", out, "--force", "--data-root", data_root, "--revision",
+            "step2000", "--accept-pilot-blockers", "--seeds"]
+    assert started == [(["evaluate", *experiment, "--force", "--baselines-only", "--device", "cuda"], "2"),
+                       ([*seed, "2", "--device", "cuda"], "2"), ([*seed, "1", "--device", "cuda"], "3"),
+                       (["compare", *experiment, "--force", "--seeds", "2,1", "--device", "cuda"], "2")]
+    assert reports == [("clitest_step2000", {"force": True, "seeds": [1, 2]})]
+
+
+def test_a_failed_baselines_process_stops_the_fan_out_before_any_seed(cfg_file, tmp_path, monkeypatch):
+    """The baselines process fails: no process of a seed starts, and the message names the log
+    with its last lines."""
+    started = []
+
+    class FakeProc:
+        def __init__(self, cmd, env, stdout, stderr):
+            started.append(cmd[3])
+            stdout.write("RuntimeError: CUDA out of memory\n")
+            stdout.flush()
+
+        def poll(self):
+            return 1
+
+    monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    out = tmp_path / "out"
+    log_file = RunPaths.make(out, "clitest_step10000").root / "logs" / "baselines.log"
+    for command in ("evaluate", "paircheck", "run-seeds", "run-all"):
+        if command == "run-all":
+            monkeypatch.setattr(cli, "stage_prepare_data", lambda cfg, args: {})
+        with pytest.raises(SystemExit, match=re.escape(f"baselines FAILED with exit code 1; last lines of {log_file}:\n"
+                                                       "RuntimeError: CUDA out of memory")):
+            cli.main([command, "--config", str(cfg_file), "--out", str(out), "--gpus", "0,1"])
+        assert started == ["evaluate"], command
+        del started[:]
+        log_file.unlink()
+
+
+def test_baselines_only_takes_no_seed_arm_or_gpu(cfg_file, tmp_path, monkeypatch):
+    """``evaluate --baselines-only`` refuses ``--seeds``, ``--arms`` and ``--gpus`` before any work
+    (no session, nothing written); the option exists only for ``evaluate``."""
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: pytest.fail("a session was opened"))
+    out = tmp_path / "out"
+    for option in (["--seeds", "0"], ["--arms", "A1"], ["--gpus", "0,1"], ["--seeds", "1", "--gpus", "0,1"]):
+        given = ", ".join(o for o in option if o.startswith("--"))
+        with pytest.raises(SystemExit, match=re.escape(f"evaluate --baselines-only: {given} do not apply")):
+            cli.main(["evaluate", "--config", str(cfg_file), "--out", str(out), "--baselines-only", *option])
+    for command in ("decompose", "paircheck", "run-seeds"):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args([command, "--config", str(cfg_file), "--out", str(out), "--baselines-only"])
+    assert not out.exists()
+
+
+def test_report_gets_the_seed_subset_only_with_seeds(cfg_file, tmp_path, monkeypatch):
+    """``report --seeds`` naming a proper subset passes it to ``report.run_report`` (``seeds=``, in
+    the order of the config); without ``--seeds``, and with ``--seeds`` naming every seed of the
+    config, the call is the one of the full report (no ``seeds``).  ``run-all --seeds`` reports
+    the same way (its compare step gets the seeds as given)."""
+    from dauerfeuer import report
+
+    calls = []
+    monkeypatch.setattr(report, "run_report", lambda cfg, out, **kw: calls.append(kw) or {"report": kw})
+    out = str(tmp_path / "out")
+    cli.main(["report", "--config", str(cfg_file), "--out", out])
+    cli.main(["report", "--config", str(cfg_file), "--out", out, "--seeds", "2,0"])
+    cli.main(["report", "--config", str(cfg_file), "--out", out, "--seeds", "1", "--force"])
+    cli.main(["report", "--config", str(cfg_file), "--out", out, "--seeds", "2,0,1"])  # every seed: the full report
+    assert calls == [{"force": False}, {"force": False, "seeds": [0, 2]}, {"force": True, "seeds": [1]},
+                     {"force": False}]
+    for bad in ("0,0", "", "5"):
+        with pytest.raises(SystemExit):
+            cli.main(["report", "--config", str(cfg_file), "--out", out, "--seeds", bad])
+    assert len(calls) == 4
+
+    stages = []
+    monkeypatch.setattr(cli, "stage_prepare_data", lambda cfg, args: {})
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: "session")
+    monkeypatch.setattr(cli, "run_stage", lambda stage, sess, cfg, args: stages.append((stage, cli._seeds(cfg, args)))
+                        or {})
+    cli.main(["run-all", "--config", str(cfg_file), "--out", out, "--seeds", "2,1"])
+    assert stages == [(s, [2, 1]) for s in ("train", "evaluate", "decompose", "paircheck", "compare")]
+    assert calls[-1] == {"force": False, "seeds": [1, 2]}
+    del stages[:]
+    cli.main(["run-all", "--config", str(cfg_file), "--out", out, "--seeds", "1,2,0"])
+    assert stages == [(s, [1, 2, 0]) for s in ("train", "evaluate", "decompose", "paircheck", "compare")]
+    assert calls[-1] == {"force": False}
+
+
+def test_pairs_the_config_does_not_plan_are_named_when_the_command_named_them(cfg_file, tmp_path, monkeypatch,
+                                                                            capsys):
+    """A stage summary with ``not_planned`` pairs gets the German line "nicht geplant und
+    übersprungen: Seed s, Arm a" (one entry per pair, in the summary's order) when the command
+    named the pairs it asks for (``--seeds`` as the user gave it, or ``--arms``); a command that
+    names neither, and the process of one seed of a fan-out of such a command
+    (``--seed-from-fan-out``), gets none; nor does an empty list or no list."""
+    left_out = {"decomposed": [[0, "A2"]], "not_planned": [[1, "A1c5"], [2, "A2c5"]]}
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: "session")
+    monkeypatch.setattr(cli, "run_stage", lambda stage, sess, cfg, args: dict(left_out))
+    out = str(tmp_path / "out")
+    line = "nicht geplant und übersprungen: Seed 1, Arm A1c5; Seed 2, Arm A2c5\n"
+    for options, named in (([], False), (["--seeds", "1,2"], True), (["--arms", "A1c5,A2c5"], True),
+                           (["--seed-from-fan-out", "--seeds", "1"], False),
+                           (["--seed-from-fan-out", "--seeds", "1", "--arms", "A1c5"], True)):
+        for command in ("decompose", "compare"):
+            cli.main([command, "--config", str(cfg_file), "--out", out, *options])
+            text = capsys.readouterr().out
+            assert (line in text) is named and text.count("nicht geplant") == int(named), (command, options)
+    for summary in ({"compared": 3, "not_planned": []}, {"evaluated": [[0, "A1"]]}):
+        monkeypatch.setattr(cli, "run_stage", lambda stage, sess, cfg, args, s=summary: s)
+        cli.main(["evaluate", "--config", str(cfg_file), "--out", out, "--seeds", "1"])
+        assert "nicht geplant" not in capsys.readouterr().out
+
+
+def _cut_session(tmp_path, monkeypatch):
+    """A tiny session without trained arms of a config whose arms A1c5 and A2c5 are planned for
+    seed 0 only (seeds 0 and 1; cut 1 of docs/praeregistrierung.md, section 12), its config file,
+    and ``_session`` returning it."""
+    from conftest import make_session, tiny_cfg
+    from dauerfeuer.config import ArmSpec
+
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="A1"),
+            ArmSpec(name="A1c5", rate_cap=0.2, seeds=[0]),
+            ArmSpec(name="A2c5", rate_cap=None, budget_from="A1c5", seeds=[0])]
+    sess = make_session(tmp_path / "out", cfg=tiny_cfg(name="cut", arms=arms, seeds=(0, 1)))
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: sess)
+    return sess, str(_tiny_config_file(tmp_path, sess.cfg))
+
+
+# the German line of each stage on the cut session, by the options of the command (None: no line)
+NAMED = {
+    ("evaluate", ()): None,
+    ("evaluate", ("--seeds", "1")): "Seed 1, Arm A1c5; Seed 1, Arm A2c5",
+    ("evaluate", ("--seeds", "1,0")): "Seed 1, Arm A1c5; Seed 1, Arm A2c5",
+    ("evaluate", ("--arms", "A2c5")): "Seed 1, Arm A2c5",
+    ("evaluate", ("--seed-from-fan-out", "--seeds", "1")): None,
+    ("evaluate", ("--seed-from-fan-out", "--seeds", "1", "--arms", "A1c5,A1")): "Seed 1, Arm A1c5",
+    ("decompose", ()): None,
+    ("decompose", ("--seeds", "1")): "Seed 1, Arm A2c5",
+    ("decompose", ("--seed-from-fan-out", "--seeds", "1")): None,
+    ("paircheck", ()): None,
+    ("paircheck", ("--seeds", "1")): None,  # the arms of the pair check (A1, A2) are planned for seed 1
+    ("paircheck", ("--arms", "A1c5")): "Seed 1, Arm A1c5",
+    ("compare", ()): None,
+    ("compare", ("--seeds", "1")): "Seed 1, Arm A2c5",
+    ("compare", ("--seed-from-fan-out", "--seeds", "1")): None,
+}
+
+
+def test_a_cut_arm_is_skipped_silently_unless_the_command_named_it(tmp_path, monkeypatch, capsys):
+    """The stages on a tiny session whose config plans A1c5 and A2c5 for seed 0 only (seeds 0 and
+    1), through ``cli.main``: a command that names neither ``--seeds`` nor ``--arms`` works on
+    what the config plans and says nothing about the cut pairs (the stage gets no seeds and lists
+    none: ``'not_planned': []``); a command that names them gets the German line with the pairs
+    it asked for that the config does not plan (``NAMED``); the process of one seed of a fan-out
+    of a command without ``--seeds`` says nothing either.  ``run-seeds`` (training replaced by a
+    stub, the other stages real) names the pairs of each stage the same way."""
+    from dauerfeuer import train
+
+    sess, config = _cut_session(tmp_path, monkeypatch)
+
+    def german_lines(argv: list[str]) -> list[str]:
+        cli.main([*argv[:1], "--config", config, "--out", str(tmp_path / "out"), *argv[1:]])
+        text = capsys.readouterr().out
+        if len(argv) == 1:  # the stages got no seeds and no arms: every not_planned list is empty
+            assert "'not_planned': []" in text and "'not_planned': [" not in text.replace("'not_planned': []", ""), argv
+        return [line.split("] ", 1)[1] for line in text.splitlines() if "nicht geplant" in line]
+
+    for (stage, options), expected in NAMED.items():
+        lines = german_lines([stage, *options])
+        assert lines == ([] if expected is None else [f"nicht geplant und übersprungen: {expected}"]), (stage, options)
+    monkeypatch.setattr(train, "run_training", lambda s, **kw: {"trained": [], "skipped": []})
+    assert german_lines(["run-seeds"]) == []
+    assert german_lines(["run-seeds", "--seed-from-fan-out", "--seeds", "1"]) == []
+    # evaluate, decompose and the pair check each name the pair the command asked for
+    assert german_lines(["run-seeds", "--arms", "A1c5"]) == ["nicht geplant und übersprungen: Seed 1, Arm A1c5"] * 3

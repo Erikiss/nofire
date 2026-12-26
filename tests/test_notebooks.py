@@ -13,6 +13,7 @@ import nbformat
 import pytest
 
 from dauerfeuer import cli
+from test_pilot import _calibration_file
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -129,7 +130,9 @@ def test_the_guards_of_the_main_grid_stop_with_their_reason(tmp_path, monkeypatc
     """Notebook 04 runs the main grid only from a code state with the hash of the preregistration
     (docs/praeregistrierung.sha256, a missing file stops with that reason instead of a
     FileNotFoundError), an unchanged and read preregistration, and after a passed calibration
-    or a decision on it (then with --accept-calibration)."""
+    (also one with a value outside a factor 3) or a decision on it (then with
+    --accept-calibration).  The calibration files are written by the real writer
+    (``report.run_report``, tests/test_pilot.py: ``_calibration_file``)."""
     mod = _builder()
     nb = mod.NOTEBOOKS["04_hauptraster_pythia.ipynb"]
     prereg = _cell(nb, "Präregistrierung prüfen")
@@ -161,11 +164,16 @@ def test_the_guards_of_the_main_grid_stop_with_their_reason(tmp_path, monkeypatc
     ns = {"OUT": str(out), "ACCEPT": "--accept-pilot-blockers", "KALIBRIERUNG_AKZEPTIERT": True}
     _run(_cell(nb, "Kalibrierung prüfen"), ns)
     assert ns["ACCEPT"] == "--accept-pilot-blockers --accept-calibration"
-    calibration.parent.mkdir(parents=True)
-    calibration.write_text(json.dumps({"experiment": "qwen3_calibration", "passed": True}))
-    ns = {"OUT": str(out), "ACCEPT": "", "KALIBRIERUNG_AKZEPTIERT": False}
-    _run(_cell(nb, "Kalibrierung prüfen"), ns)
-    assert ns["ACCEPT"] == ""
+    for state in ("pending", "failed"):
+        assert _calibration_file(out, state, name="qwen3_calibration") == calibration
+        with pytest.raises(SystemExit, match="KALIBRIERUNG_AKZEPTIERT setzen"):
+            _run(_cell(nb, "Kalibrierung prüfen"), {"OUT": str(out), "ACCEPT": "", "KALIBRIERUNG_AKZEPTIERT": False})
+    for state in ("passed", "outside"):
+        assert _calibration_file(out, state, name="qwen3_calibration") == calibration
+        assert json.loads(calibration.read_text())["passed"] is True
+        ns = {"OUT": str(out), "ACCEPT": "", "KALIBRIERUNG_AKZEPTIERT": False}
+        _run(_cell(nb, "Kalibrierung prüfen"), ns)
+        assert ns["ACCEPT"] == ""
 
 
 def test_a_failed_checkpoint_stops_notebook_06():

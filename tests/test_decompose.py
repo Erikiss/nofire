@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import itertools
+import math
 import os
 import re
 import sys
@@ -380,12 +381,19 @@ def test_output_files_have_the_documented_keys_and_shapes(run):
         assert set(res["neighbors"]["fit"][s]["r2_out"]) == set(stages[2:])
     nb = res["neighbors"]
     assert set(nb) == {"n_draws", "n_draws_logits", "n_matched", "matched_frac", "target_ratio", "credit_ratio_mean",
-                       "n_zero_credit_mean", "block_credit", "uncovered_share", "fully_matched",
+                       "n_zero_credit_mean", "block_credit", "uncovered_share", "uncovered_blocks",
+                       "uncovered_damage_share", "dense_damage_head", "fully_matched",
                        "n_draws_fully_matched", "n_draws_head", "layer", "per_head_attn", "fit"}
     assert (nb["n_draws"], nb["n_draws_logits"]) == (cfg.eval.neighbor_sets, cfg.eval.neighbor_sets_logits) == (4, 2)
     for s, H in (("q", Hq), ("k", Hk)):
         for key in ("n_matched", "block_credit", "target_ratio", "credit_ratio_mean", "n_zero_credit_mean"):
             assert len(nb[key][s]) == H, key
+        # the blocks without a comparison set: head indices of that side, ascending
+        assert nb["uncovered_blocks"][s] == sorted(set(nb["uncovered_blocks"][s]))
+        assert all(isinstance(h, int) and 0 <= h < H for h in nb["uncovered_blocks"][s])
+    assert set(nb["uncovered_blocks"]) == {"q", "k"}
+    assert len(nb["dense_damage_head"]) == Hq and all(isinstance(v, float) for v in nb["dense_damage_head"])
+    assert nb["uncovered_damage_share"] is None or isinstance(nb["uncovered_damage_share"], float)
     assert set(nb["layer"]) == set(stages[:-1])
     for entry in nb["layer"].values():
         assert set(entry) == {"kl_attn_draws", "kl_attn_mean_over_draws", "kl_next_draws"}
@@ -417,7 +425,8 @@ def test_output_files_have_the_documented_keys_and_shapes(run):
         "nb_credit_ratio_q": (4, Hq), "nb_credit_ratio_k": (4, Hk), "nb_size_q": (4, Hq), "nb_size_k": (4, Hk),
         "nb_target_ratio_q": (Hq,), "nb_target_ratio_k": (Hk,), "nb_n_zero_credit_q": (4, Hq),
         "nb_n_zero_credit_k": (4, Hk),
-        "nb_mask_q": (4, Hq, M), "nb_mask_k": (4, Hk, M), "nb_valid_head": (4, Hq), "nb_fully_matched": (4,),
+        "nb_mask_q": (4, Hq, M), "nb_mask_k": (4, Hk, M), "nb_valid_head": (4, Hq), "nb_covered_head": (4, Hq),
+        "nb_fully_matched": (4,),
         "nb_r2_out_q": (4, n_fit, Hq), "nb_r2_out_k": (4, n_fit, Hk),
         "r2_in_q": (n_fit, Hq), "r2_in_k": (n_fit, Hk), "r2_out_q": (n_fit, Hq), "r2_out_k": (n_fit, Hk),
         "mu_q": (Hq, g.d_head), "mu_k": (Hk, g.d_head),
@@ -441,6 +450,7 @@ def test_output_files_have_the_documented_keys_and_shapes(run):
         assert npz[key].dtype == np.float32, key
     assert npz["nb_size_q"].dtype == np.int16 and npz["nb_n_zero_credit_k"].dtype == np.int16
     assert npz["dense_mask_q"].dtype == bool and npz["nb_mask_k"].dtype == bool and npz["computed"].dtype == bool
+    assert npz["nb_covered_head"].dtype == bool and npz["nb_valid_head"].dtype == bool
     assert npz["def_tau"].dtype == np.float64 and npz["def_names"].dtype.kind == "U"
     # the axes: definitions, the intact arm first on the stage axis, then the stages
     assert npz["def_names"].tolist() == names
@@ -491,8 +501,9 @@ def test_dense_sets_are_the_stored_rates_of_each_definition(run):
 
 def expected_skips(res, eval_arrays, npz, cfg):
     """Every entry ``skipped`` must have, derived from the evaluation arrays, the stored dense
-    masks and the stored neighbour ratios alone: {key: the exact text (str), None (any text),
-    the heads the text names (list) or the heads with the cause of each (dict)}."""
+    masks, the stored neighbour ratios and the stored per-head attention KL alone: {key: the
+    exact text (str), None (any text), the heads the text names (list) or the heads with the
+    cause of each (dict)}."""
     out = {}
     side_name = {"q": "query", "k": "key"}
     for i, name in enumerate(npz["def_names"].tolist()):
@@ -548,6 +559,14 @@ def expected_skips(res, eval_arrays, npz, cfg):
         out["neighbors/layer"] = None
     elif n_logit and not full[:n_logit].any():
         out["neighbors/layer_next"] = None
+    kl = npz["kl_attn_doc_head"][0, 0].astype(np.float64)  # primary definition, scope both
+    with np.errstate(invalid="ignore"):
+        damage = (kl[1] - kl[0]).mean(0)  # S_h: stage none minus the intact arm
+    if not np.isfinite(damage).all():  # the share of the damage is unknown
+        out["neighbors/damage"] = np.flatnonzero(~np.isfinite(damage)).tolist()
+    elif not np.maximum(damage, 0.0).sum() > 0:  # the share of the damage has the denominator 0
+        out["neighbors/damage"] = ("no query head has a positive damage S_h of the dense removal: the denominator of "
+                                   "uncovered_damage_share is 0, the share is null")
     return out
 
 
@@ -922,15 +941,33 @@ def test_neighbour_sets_match_credit_avoid_dense_and_silent_neurons_and_are_repr
         frac = numbers(nb["matched_frac"][s])
         np.testing.assert_allclose(frac[has_block], matched.mean(0)[has_block])
         assert np.isnan(frac[~has_block]).all()
-    # pooled block credit and the share of it in blocks matched in fewer than half of the draws
-    n_links = run.eval["n_links_doc_head"].astype(np.float64).sum()
-    block_credit = {s: (run.eval[f"credit_{s}_doc"].astype(np.float64).sum(0) * dense[s]).sum(1) / n_links
-                    for s in SIDES}
+    # pooled block credit -- each side over its strong links with positive mass, which is the sum of
+    # its stored credit (every such link contributes shares summing to 1) -- and the share of it in
+    # blocks matched in fewer than half of the draws
+    block_credit = {s: (run.eval[f"credit_{s}_doc"].astype(np.float64).sum(0) * dense[s]).sum(1)
+                    / run.eval[f"credit_{s}_doc"].astype(np.float64).sum() for s in SIDES}
     for s in SIDES:
         np.testing.assert_allclose(numbers(nb["block_credit"][s]), block_credit[s], rtol=1e-9)
+        # the blocks of a side add up to its dense credit DC (decision 3 of the preregistration)
+        assert sum(nb["block_credit"][s]) == pytest.approx(
+            float((run.eval[f"credit_{s}_doc"].astype(np.float64) * dense[s][None]).sum()
+                  / run.eval[f"credit_{s}_doc"].astype(np.float64).sum()), rel=1e-9)
     uncovered = sum(block_credit[s][n_matched[s] < n_draws / 2].sum() for s in SIDES)
     total = sum(block_credit[s].sum() for s in SIDES)
     assert as_float(nb["uncovered_share"]) == pytest.approx(uncovered / total, rel=1e-9, abs=1e-15)
+    # the blocks without a comparison set and the share of the removal damage in the heads that read them,
+    # by hand from the stored per-head attention KL (primary definition, scope both, stage none minus intact)
+    without = {s: dense[s].any(1) & (n_matched[s] < n_draws / 2) for s in SIDES}
+    assert nb["uncovered_blocks"] == {s: [int(h) for h in np.flatnonzero(without[s])] for s in SIDES}
+    kl = npz["kl_attn_doc_head"][0, 0].astype(np.float64)
+    damage = (kl[1] - kl[0]).mean(0)
+    assert numbers(nb["dense_damage_head"]).tolist() == pytest.approx(damage.tolist(), rel=1e-12, abs=1e-15)
+    reads = without["q"] | without["k"][list(g.q_to_k)]
+    positive = np.maximum(damage, 0.0)
+    if positive.sum() > 0:
+        assert nb["uncovered_damage_share"] == pytest.approx(positive[reads].sum() / positive.sum(), rel=1e-12)
+    else:
+        assert nb["uncovered_damage_share"] is None
     # The sets themselves: the documented protocol (generator per (seed, arm, draw), heads in
     # order, the closer of the last prefix below and the first at or above, up to 200 attempts),
     # written out independently of the module, gives the stored sets neuron for neuron.  The
@@ -957,6 +994,11 @@ def test_neighbour_sets_match_credit_avoid_dense_and_silent_neurons_and_are_repr
              & (has["q"] | has["k"][q2k])[None])
     full = (matched["q"] | ~has["q"][None]).all(1) & (matched["k"] | ~has["k"][None]).all(1)
     assert np.array_equal(npz["nb_valid_head"], valid) and np.array_equal(npz["nb_fully_matched"], full)
+    # covered: every block the head reads has its set; a head that reads no block is covered
+    for j in range(n_draws):
+        for h in range(g.n_q_heads):
+            read = [("q", h), ("k", q2k[h])]
+            assert npz["nb_covered_head"][j, h] == all(matched[s][j, i] for s, i in read if has[s][i]), (j, h)
     assert nb["fully_matched"] == full.tolist()
     assert nb["n_draws_fully_matched"] == int(full.sum())
     assert nb["n_draws_head"] == valid.sum(0).tolist()
@@ -1116,8 +1158,10 @@ def test_neighbour_targets_and_uncovered_share_on_planted_credit(tmp_path):
 
     Expected: target ratios 0.5 * 0.2 / 0.8 = 0.125 and 1, every set within the tolerance of its
     target, key head 1 never matched, and the uncovered share its block credit over all block
-    credit, 0.1 * 5 / (0.8 * 1 + 0.2 * (2 + 3 + 4) + 0.2 * 2 + 0.1 * 5) = 1 / 7; the query
-    heads reading key head 1 are never valid."""
+    credit, each side's credit over its own links with positive mass (here: the planted totals
+    1 + 2 + 3 + 4 on the query side, 2 + 5 on the key side):
+    (0.1 * 5 / 7) / ((0.8 * 1 + 0.2 * (2 + 3 + 4)) / 10 + (0.2 * 2 + 0.1 * 5) / 7) = 25 / 136;
+    the query heads reading key head 1 are never covered (GQA: one key block uncovers both)."""
     cfg = small_decompose_cfg(neighbor_sets=6, neighbor_sets_logits=0)
     sess = make_session(tmp_path, "qwen", cfg=cfg)
     g = sess.adapter.geometry
@@ -1153,8 +1197,12 @@ def test_neighbour_targets_and_uncovered_share_on_planted_credit(tmp_path):
     assert (npz["nb_n_zero_credit_q"] == 0).all()  # every firing candidate has credit here
     nb = res["neighbors"]
     assert nb["n_matched"] == {"q": [6, 6, 6, 6], "k": [6, 0]}
-    assert as_float(nb["uncovered_share"]) == pytest.approx(1 / 7, rel=1e-6)
+    np.testing.assert_allclose(numbers(nb["block_credit"]["q"]), [0.08, 0.04, 0.06, 0.08], rtol=1e-6)
+    np.testing.assert_allclose(numbers(nb["block_credit"]["k"]), [0.4 / 7, 0.5 / 7], rtol=1e-6)
+    assert as_float(nb["uncovered_share"]) == pytest.approx(25 / 136, rel=1e-6)
     np.testing.assert_allclose(numbers(nb["target_ratio"]["q"]), [0.125, 1.0, 1.0, 1.0], rtol=1e-6)
+    assert nb["uncovered_blocks"] == {"q": [], "k": [1]}
+    assert np.array_equal(npz["nb_covered_head"], np.tile([True, True, False, False], (6, 1)))
     assert np.array_equal(npz["nb_valid_head"], np.tile([True, True, False, False], (6, 1)))
     assert not npz["nb_fully_matched"].any() and res["neighbors"]["n_draws_fully_matched"] == 0
     assert res["skipped"]["neighbors/k"] == ("key blocks without a neighbour set in any draw: head 1 (no set of "
@@ -1990,16 +2038,26 @@ def test_neighbour_target_is_the_smaller_of_the_block_credit_and_half_the_rest()
 
 
 def test_pooled_block_credit_and_uncovered_share_known_answers():
+    """Five strong links, written out as their credit shares over the four neurons of one side:
+    L1 = (.5, .5, 0, 0) and L2 = (.25, .25, .25, .25) in head 0 of document 0, L3 in head 0 of
+    document 1 without positive mass on this side (all shares 0), L4 = (0, 0, 1, 0) and
+    L5 = (.1, .2, .3, .4) in head 1 of document 1.  Four links have positive mass: the block of
+    head 0 (neuron 0) holds (.5 + .25) / 4, that of head 1 (neuron 2) (1 + .3) / 4, that of
+    head 2 nothing; dividing by the five strong links instead would give .15 and .26."""
+    links = {"L1": (0, 0, [0.5, 0.5, 0.0, 0.0]), "L2": (0, 0, [0.25, 0.25, 0.25, 0.25]),
+             "L3": (1, 0, [0.0, 0.0, 0.0, 0.0]), "L4": (1, 1, [0.0, 0.0, 1.0, 0.0]),
+             "L5": (1, 1, [0.1, 0.2, 0.3, 0.4])}
     credit_doc = np.zeros((2, 3, 4))
-    credit_doc[0, 0] = [1.0, 2.0, 0.0, 1.0]
-    credit_doc[1, 0] = [1.0, 0.0, 0.0, 1.0]
-    credit_doc[1, 1] = [0.5, 0.5, 3.0, 0.0]
+    for doc, head, shares in links.values():
+        credit_doc[doc, head] += shares
     dense = np.array([[True, False, False, False], [False, False, True, False], [True, True, False, False]])
-    got = dc.pooled_block_credit(credit_doc, dense, n_links=10)
-    np.testing.assert_allclose(got, [0.2, 0.3, 0.0])
-    np.testing.assert_allclose(dc.pooled_block_credit(credit_doc, dense, n_links=0), [2.0, 3.0, 0.0])
+    got = dc.pooled_block_credit(credit_doc, dense)
+    np.testing.assert_allclose(got, [0.75 / 4, 1.3 / 4, 0.0], rtol=1e-15)
+    assert got.sum() == pytest.approx((credit_doc * dense[None]).sum() / 4, rel=1e-15)  # the side's dense credit
+    # no link with positive mass on this side: no credit anywhere
+    np.testing.assert_array_equal(dc.pooled_block_credit(np.zeros((2, 3, 4)), dense), [0.0, 0.0, 0.0])
     with pytest.raises(ValueError, match="does not match"):
-        dc.pooled_block_credit(credit_doc, dense[:2], n_links=10)
+        dc.pooled_block_credit(credit_doc, dense[:2])
     block = {"q": np.array([0.2, 0.3, 0.0]), "k": np.array([0.1, 0.4])}
     # a block counts as uncovered if fewer than half of the draws found its set (here: fewer than 2 of 4)
     n_matched = {"q": np.array([1, 2, 0]), "k": np.array([4, 0])}
@@ -2009,6 +2067,221 @@ def test_pooled_block_credit_and_uncovered_share_known_answers():
     assert dc.uncovered_share(block, {"q": np.array([1, 1, 1]), "k": np.array([1, 1])}, 3) == pytest.approx(1.0)
     assert np.isnan(dc.uncovered_share(block, n_matched, 0))
     assert np.isnan(dc.uncovered_share({"q": np.zeros(3), "k": np.zeros(2)}, n_matched, 4))
+
+
+def test_coverage_and_uncovered_damage_share_known_answers():
+    """Planted masks, six query heads reading three key heads (GQA, q_to_k = 0 0 1 1 2 2), three
+    draws.  Key head 0 has a block without a set in draw 1: neither query head reading it is
+    covered there.  Key head 1 and query heads 2 and 4 have no block: query head 2 reads none and
+    is covered in every draw (but never valid).  Query head 3 finds its set in draw 0 only, key
+    head 2 in no draw (a block with target 0): both lack a comparison set (fewer than half of
+    three draws), and so query heads 3, 4 and 5 read an uncovered block."""
+    q2k = (0, 0, 1, 1, 2, 2)
+    has = {"q": np.array([True, True, False, True, False, True]), "k": np.array([True, False, True])}
+    T, F = True, False
+    matched = {"q": np.array([[T, T, F, T, F, T], [T, T, F, F, F, T], [T, T, F, F, F, T]]),
+               "k": np.array([[T, F, F], [F, F, F], [T, F, F]])}
+    covered, valid = dc._head_coverage(matched, has, q2k)
+    assert covered.tolist() == [[T, T, T, T, F, F], [F, F, T, F, F, F], [T, T, T, F, F, F]]
+    assert valid.tolist() == [[T, T, F, T, F, F], [F, F, F, F, F, F], [T, T, F, F, F, F]]
+    n_matched = {s: matched[s].sum(0) for s in SIDES}
+    uncovered = dc.uncovered_blocks(has, n_matched, 3)
+    assert uncovered["q"].tolist() == [F, F, F, T, F, F] and uncovered["k"].tolist() == [F, F, T]
+    # two of four draws is half: covered; one of four is not
+    assert dc.uncovered_blocks({"q": np.array([T, T]), "k": np.array([T])},
+                               {"q": np.array([2, 1]), "k": np.array([0])}, 4)["q"].tolist() == [F, T]
+    # the damage share: negative damage counts as 0 in numerator and denominator
+    damage = np.array([0.4, -0.2, 0.0, 0.3, 0.5, -0.1])
+    assert dc.uncovered_damage_share(damage, has, uncovered, q2k) == pytest.approx((0.3 + 0.5) / (0.4 + 0.3 + 0.5),
+                                                                                  rel=1e-15)
+    assert dc.uncovered_damage_share(np.array([0.4, 0.2, 0.0, 0.0, 0.0, 0.0]), has, uncovered, q2k) == 0.0
+    assert np.isnan(dc.uncovered_damage_share(np.minimum(damage, 0.0), has, uncovered, q2k))  # no positive damage
+    nothing = {s: np.zeros_like(has[s]) for s in SIDES}
+    assert np.isnan(dc.uncovered_damage_share(damage, nothing, nothing, q2k))  # no dense block
+    with pytest.raises(ValueError, match="one entry per query head"):
+        dc.uncovered_damage_share(damage[:4], has, uncovered, q2k)
+    # S_h from the stored float32 KL: stage none minus the intact arm, primary definition, scope both
+    gen = np.random.default_rng(0)
+    kl = gen.uniform(0.0, 1.0, (2, 3, 4, 5, 6)).astype(np.float32)
+    want = (kl[0, 0, 1].astype(np.float64) - kl[0, 0, 0].astype(np.float64)).mean(0)
+    np.testing.assert_array_equal(dc.dense_damage_head(kl), want)
+    # a KL that is not finite: S_h is what the float arithmetic gives, and the damage share is unknown
+    kl[0, 0, 1, 2, 4] = np.inf  # stage none of head 4 in one document: S_4 = +inf
+    kl[0, 0, :2, :, 1] = np.inf  # head 1 at the intact arm and at stage none: inf - inf, S_1 = NaN
+    kl[0, 0, 0, 3, 5] = np.nan  # the intact arm of head 5 in one document: S_5 = NaN
+    kl[1, 0, 1, :, 0] = np.inf  # another definition: not part of S_h
+    kl[0, 1, 1, :, 0] = np.inf  # another scope: not part of S_h
+    want[4], want[1], want[5] = np.inf, np.nan, np.nan
+    np.testing.assert_array_equal(dc.dense_damage_head(kl), want)  # NaN where NaN, inf where inf
+    finite = np.array([0.4, 0.2, 0.0, 0.3, 0.5, 0.1])
+    for head in range(6):  # heads 0-2 read no uncovered block, heads 3-5 do
+        for value in (np.inf, -np.inf, np.nan):
+            unknown = finite.copy()
+            unknown[head] = value
+            assert np.isnan(dc.uncovered_damage_share(unknown, has, uncovered, q2k)), (head, value)
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_uncovered_blocks_and_damage_share_on_planted_heads(tmp_path, arch):
+    """End to end on the near-native start (A2dense): half of the neurons of every head moved to
+    a 10 % firing rate (candidates for the neighbour sets), all of query head 3 and of the key
+    head it reads, so that head reads no dense block.  Query head 1 and key head 0 get no
+    credit at all (no strong link there): their blocks have target 0 and never a set.  Expected:
+    uncovered blocks q [1], k [0]; covered heads 2 and 3 in every draw (head 3 reads no block,
+    head 2 only blocks with sets), valid head 2 only; the credit share of the uncovered blocks
+    0, their damage share -- the removal damage of the heads that read them, by hand from the
+    stored per-head attention KL -- above one half; head 3's damage exactly 0."""
+    cfg = small_decompose_cfg(neighbor_sets=4, neighbor_sets_logits=0)
+    sess = make_session(tmp_path, arch, cfg=cfg)
+    g = sess.adapter.geometry
+    q2k = list(g.q_to_k)
+    no_block = {"q": 3, "k": q2k[3]}
+    _, stored = sparse_half_arm(sess, cfg, no_block)
+    dense = {s: stored[f"rate_{s}"][0].astype(np.float64) >= 0.2 for s in SIDES}
+    assert dense["q"].any(1).tolist() == [True, True, True, False]
+    assert dense["k"].any(1).tolist() == [h != no_block["k"] for h in range(g.n_k_heads)]
+    stored["credit_q_doc"][:, 1] = 0.0
+    stored["credit_k_doc"][:, 0] = 0.0
+    atomic_save_npz(sess.paths.eval_npz(0, "A2dense"), **stored)
+    res = dc.decompose_arm(sess, 0, "A2dense")
+    npz = load_npz(sess.paths.decompose_npz(0, "A2dense"))
+    check_skips(res["skipped"], expected_skips(res, stored, npz, cfg))
+    nb = res["neighbors"]
+    assert nb["n_matched"]["q"] == [4, 0, 4, -1] and nb["n_matched"]["k"][0] == 0
+    assert nb["uncovered_blocks"] == {"q": [1], "k": [0]}
+    assert np.array_equal(npz["nb_covered_head"], np.tile([False, False, True, True], (4, 1)))
+    assert np.array_equal(npz["nb_valid_head"], np.tile([False, False, True, False], (4, 1)))
+    assert as_float(nb["uncovered_share"]) == 0.0  # the credit does not see these blocks ...
+    kl = npz["kl_attn_doc_head"][0, 0].astype(np.float64)  # primary definition, scope both
+    damage = (kl[1] - kl[0]).mean(0)  # stage none minus the intact arm, mean over the documents
+    assert numbers(nb["dense_damage_head"]).tolist() == damage.tolist()
+    assert damage[3] == 0.0 and (damage[:3] > 0).all()  # head 3 reads no block: nothing removed
+    want = damage[[0, 1]].sum() / damage[:3].sum()  # heads 0 and 1 read an uncovered block
+    assert nb["uncovered_damage_share"] == pytest.approx(want, rel=1e-12)
+    assert nb["uncovered_damage_share"] > 0.5  # ... the damage does
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_a_damage_that_is_not_finite_leaves_the_share_unknown(tmp_path, arch, monkeypatch):
+    """Planted: the attention KL of query head 1 is +inf wherever its pattern is modified (the
+    intact arm's KL stays finite), on the near-native start of :func:`sparse_half_arm`, where
+    every head has a positive damage.  The stage runs to the end: S_1 is stored as it is
+    (inf in the NPZ, "Infinity" in the JSON), the other S_h are the recomputation from the NPZ,
+    uncovered_damage_share is null (preregistration, section 6: missing for a seed with a block
+    is "nicht prüfbar") and ``skipped["neighbors/damage"]`` names head 1; the rest of the
+    neighbour control is computed as usual."""
+    cfg = small_decompose_cfg(neighbor_sets=2, neighbor_sets_logits=0)
+    sess = make_session(tmp_path, arch, cfg=cfg)
+    _, stored = sparse_half_arm(sess, cfg)
+    real = dc._untouched_as_intact
+
+    def planted(kl, kl0, affected):
+        out = real(kl, kl0, affected)
+        if bool(affected[1]):
+            out = out.clone()
+            out[:, 1] = float("inf")
+        return out
+
+    monkeypatch.setattr(dc, "_untouched_as_intact", planted)
+    summary = dc.run_decomposition(sess, arms=["A2dense"])
+    assert summary["decomposed"] == [[0, "A2dense"]]
+    res = read_json(sess.paths.decompose_json(0, "A2dense"))
+    npz = load_npz(sess.paths.decompose_npz(0, "A2dense"))
+    kl = npz["kl_attn_doc_head"][0, 0].astype(np.float64)  # primary definition, scope both
+    assert np.isinf(kl[1, :, 1]).all() and np.isfinite(kl[0]).all() and np.isfinite(np.delete(kl[1], 1, 1)).all()
+    damage = (kl[1] - kl[0]).mean(0)
+    nb = res["neighbors"]
+    assert nb["dense_damage_head"][1] == "Infinity"
+    stored_damage = numbers(nb["dense_damage_head"])
+    assert np.delete(stored_damage, 1).tolist() == np.delete(damage, 1).tolist()
+    assert (np.delete(damage, 1) > 0).all()  # without the planted KL the share would be a number
+    assert nb["uncovered_damage_share"] is None
+    assert res["skipped"]["neighbors/damage"] == (
+        "the damage S_h of the dense removal is not finite in query heads [1] (an attention KL of the intact arm or "
+        "of stage none, scope both, is not finite): uncovered_damage_share is null")
+    assert math.isfinite(as_float(nb["uncovered_share"])) and set(nb["uncovered_blocks"]) == {"q", "k"}
+    check_skips(res["skipped"], expected_skips(res, stored, npz, cfg))
+
+
+def lumpy_credit(dense, rate, kind, offset):
+    """Within-head credit ``[M]`` of one head on which the walk rarely ends within the tolerance:
+    the block ``dense`` holds T; the firing non-dense candidates (ascending index, rolled by
+    ``offset``) all carry credit -- "thirds": the first three T/3 each, every other one 0.8 T;
+    "halves": the first two T/2 each, every other one 0.7 T (T such that the head sums to 1).
+    The target is T, and a walk ends within T (1 +- 0.1) only if the thirds (halves) come first:
+    any other start passes T by at least 0.13 T or stops below it by at least 0.2 T."""
+    cand = np.roll(np.flatnonzero(~dense & (rate > 0)), -offset)
+    n_first, first, other = {"thirds": (3, 1 / 3, 0.8), "halves": (2, 1 / 2, 0.7)}[kind]
+    t = 1.0 / (2 + other * (len(cand) - n_first))
+    share = np.zeros(dense.shape)
+    share[dense] = t / dense.sum()
+    share[cand[:n_first]] = first * t
+    share[cand[n_first:]] = other * t
+    return share
+
+
+@pytest.mark.parametrize("arch, plants", [("neox", {("q", 0): ("halves", 0)}),
+                                          ("qwen", {("q", 0): ("thirds", 1), ("k", 0): ("halves", 2)})])
+def test_a_block_needs_its_set_in_half_of_the_planned_draws(tmp_path, arch, plants):
+    """Coverage counts the PLANNED draws (eval.neighbor_sets = 4), not the draws in which some
+    block found its set.  The near-native start of :func:`sparse_half_arm` (every head and side
+    has a block and at least 16 firing non-dense candidates) with :func:`lumpy_credit` in every
+    head ("thirds", offset 0, except ``plants``), so that a block finds its set in some draws
+    and not in others.  The exceptions are chosen so that, with the generator of seed 0 and arm
+    A2dense, no block finds its set in more than two of the four draws, some in exactly one, and
+    query head 0 and the key head it reads in exactly two (checked below).  A block found in one
+    of the four planned draws has no comparison set, one found in two (exactly half) has one;
+    dividing by the largest number of draws in which any block matched (two) would cover both.
+    Expected numbers: the matched draws of the reference walk (:func:`reference_neighbor_sets`),
+    and from them uncovered_blocks, nb_covered_head, uncovered_share (block credit of the
+    uncovered blocks over all block credit, from the stored credit) and uncovered_damage_share
+    (by hand from the stored per-head attention KL), which lies strictly between 0 and 1."""
+    n_draws = 4
+    cfg = small_decompose_cfg(neighbor_sets=n_draws, neighbor_sets_logits=0)
+    sess = make_session(tmp_path, arch, cfg=cfg)
+    q2k = list(sess.adapter.geometry.q_to_k)
+    _, stored = sparse_half_arm(sess, cfg)
+    n_docs, tol = sess.pool.n_docs, cfg.eval.neighbor_credit_tol
+    dense = {s: stored[f"rate_{s}"][0].astype(np.float64) >= 0.2 for s in SIDES}
+    rate0 = {s: stored[f"rate_{s}"][0] for s in SIDES}
+    for s in SIDES:
+        assert dense[s].any(1).all() and ((~dense[s] & (rate0[s] > 0)).sum(1) >= 16).all()
+        share = np.stack([lumpy_credit(dense[s][h], rate0[s][h], *plants.get((s, h), ("thirds", 0)))
+                          for h in range(dense[s].shape[0])])
+        stored[f"credit_{s}_doc"] = np.repeat(share[None] / n_docs, n_docs, axis=0).astype(np.float32)
+    atomic_save_npz(sess.paths.eval_npz(0, "A2dense"), **stored)
+    res = dc.decompose_arm(sess, 0, "A2dense")
+    npz = load_npz(sess.paths.decompose_npz(0, "A2dense"))
+    nb = res["neighbors"]
+    assert nb["n_draws"] == n_draws
+
+    p = {s: stored[f"credit_{s}_doc"].astype(np.float64).sum(0) for s in SIDES}  # [H, M]
+    credit_head = {s: p[s] / p[s].sum(1, keepdims=True) for s in SIDES}
+    want_sets = reference_neighbor_sets(credit_head, dense, rate0, n_draws, tol, 0, "A2dense")
+    for s in SIDES:
+        assert np.array_equal(npz[f"nb_mask_{s}"], want_sets[s]), s
+    matched = {s: want_sets[s].any(2) for s in SIDES}  # [n_draws, H]
+    counts = {s: matched[s].sum(0) for s in SIDES}
+    # the plant: no block is matched in more than half of the planned draws, some in exactly one
+    # (uncovered only when the planned draws count), query head 0 and its key block in exactly half
+    every = np.concatenate([counts["q"], counts["k"]]).tolist()
+    assert max(every) == n_draws // 2 and 1 in every
+    assert counts["q"][0] == counts["k"][q2k[0]] == n_draws // 2
+    assert nb["n_matched"] == {s: counts[s].tolist() for s in SIDES}
+    uncovered = {s: counts[s] < n_draws / 2 for s in SIDES}  # every head has a block here
+    assert nb["uncovered_blocks"] == {s: np.flatnonzero(uncovered[s]).tolist() for s in SIDES}
+    covered = matched["q"] & matched["k"][:, q2k]
+    assert np.array_equal(npz["nb_covered_head"], covered) and np.array_equal(npz["nb_valid_head"], covered)
+    block_credit = {s: (p[s] * dense[s]).sum(1) / p[s].sum() for s in SIDES}
+    want_share = (sum(block_credit[s][uncovered[s]].sum() for s in SIDES)
+                  / sum(block_credit[s].sum() for s in SIDES))
+    assert 0 < want_share < 1 and as_float(nb["uncovered_share"]) == pytest.approx(want_share, rel=1e-9)
+    kl = npz["kl_attn_doc_head"][0, 0].astype(np.float64)  # primary definition, scope both
+    damage = np.maximum((kl[1] - kl[0]).mean(0), 0.0)  # stage none minus the intact arm
+    reads = uncovered["q"] | uncovered["k"][q2k]
+    assert not reads[0] and reads.any() and damage[0] > 0 and damage[reads].sum() > 0
+    assert nb["uncovered_damage_share"] == pytest.approx(damage[reads].sum() / damage.sum(), rel=1e-12)
+    check_skips(res["skipped"], expected_skips(res, stored, npz, cfg))
 
 
 def test_impossible_neighbour_matches_are_flagged_not_forced():
@@ -2041,9 +2314,10 @@ def test_impossible_neighbour_matches_are_flagged_not_forced():
     assert np.isfinite(sets["q"]["ratio"][:, 0]).all() and (sets["q"]["size"][:, 0] == 2).all()
     assert np.isnan(sets["q"]["ratio"][:, 1]).all() and (sets["q"]["size"][:, 1] == -1).all()
     assert not sets["q"]["mask"][:, 1].any() and np.isnan(sets["k"]["ratio"]).all()
-    valid = dc._head_validity({s: np.isfinite(sets[s]["ratio"]) for s in SIDES},
-                              {s: blocks[s].any(1) for s in SIDES}, q_to_k=(0, 0))
+    covered, valid = dc._head_coverage({s: np.isfinite(sets[s]["ratio"]) for s in SIDES},
+                                       {s: blocks[s].any(1) for s in SIDES}, q_to_k=(0, 0))
     assert valid[:, 0].all() and not valid[:, 1].any()
+    assert np.array_equal(covered, valid)  # both heads read a block
 
 
 def test_neighbour_draws_follow_the_documented_protocol_on_planted_heads():
@@ -2190,9 +2464,10 @@ def test_definitions_with_one_dense_set_share_numbers_and_primary_ignores_the_ot
 
 
 # --------------------------------------------------------------------------- special arms, guards
-def test_pairs_the_config_does_not_plan_are_left_out_silently(tmp_path):
+def test_pairs_the_config_does_not_plan_are_left_out_and_named_when_asked_for(tmp_path):
     """A (seed, arm) the config does not plan (the arm's ``seeds``) is neither decomposed nor
-    missing, even when asked for by name; a planned pair without weights is listed; a seed the
+    missing.  Asked for by name (``seeds`` or ``arms`` given) it is listed under ``not_planned``;
+    with both defaults nothing is listed.  A planned pair without weights is listed; a seed the
     config does not have raises."""
     cfg = tiny_cfg(seeds=(0, 1))
     cfg.arm("A2").seeds = [1]
@@ -2201,8 +2476,16 @@ def test_pairs_the_config_does_not_plan_are_left_out_silently(tmp_path):
     assert not cfg.planned(0, "A2") and cfg.planned(1, "A2") and cfg.planned(0, "A2dense")
     sess = make_session(tmp_path, "neox", cfg=cfg)
     nothing = {"decomposed": [], "skipped": [], "missing_eval": []}
-    assert dc.run_decomposition(sess) == {**nothing, "missing_weights": [[0, "A2dense"], [1, "A2"], [1, "A2dense"]]}
-    assert dc.run_decomposition(sess, seeds=[0], arms=["A2"]) == {**nothing, "missing_weights": []}
+    assert dc.run_decomposition(sess) == {**nothing, "missing_weights": [[0, "A2dense"], [1, "A2"], [1, "A2dense"]],
+                                          "not_planned": []}
+    assert dc.run_decomposition(sess, seeds=[0], arms=["A2"]) == {**nothing, "missing_weights": [],
+                                                                 "not_planned": [[0, "A2"]]}
+    # the seeds given, the default arms; the arms given, every seed of the config
+    assert dc.run_decomposition(sess, seeds=[1, 0]) == {
+        **nothing, "missing_weights": [[1, "A2"], [1, "A2dense"], [0, "A2dense"]], "not_planned": [[0, "A2"]]}
+    assert dc.run_decomposition(sess, arms=["A2dense", "A2"]) == {
+        **nothing, "missing_weights": [[0, "A2dense"], [1, "A2dense"], [1, "A2"]], "not_planned": [[0, "A2"]]}
+    assert dc.run_decomposition(sess, seeds=[1], arms=["A2"])["not_planned"] == []
     with pytest.raises(ValueError, match=r"seeds \[2\] are not in the config"):
         dc.run_decomposition(sess, seeds=[0, 2])
 
@@ -2228,7 +2511,7 @@ def test_arm_without_dense_neurons_holds_intact_values_and_stays_idempotent(tmp_
     assert stored["rate_q_stream"].max() < 0.1 and stored["rate_k_stream"].max() < 0.1
     summary = dc.run_decomposition(sess)
     assert summary == {"decomposed": [[0, "A2"]], "skipped": [], "missing_eval": [],
-                       "missing_weights": [[0, "A2dense"], [1, "A2"], [1, "A2dense"]]}
+                       "missing_weights": [[0, "A2dense"], [1, "A2"], [1, "A2dense"]], "not_planned": []}
     res = read_json(sess.paths.decompose_json(0, "A2"))
     npz = load_npz(sess.paths.decompose_npz(0, "A2"))
     names = [d[0] for d in expected_definitions(cfg)]
@@ -2263,6 +2546,11 @@ def test_arm_without_dense_neurons_holds_intact_values_and_stays_idempotent(tmp_
     assert np.isnan(npz["blk_cov_share"]).all() and np.isnan(npz["blk_r2_dist_full"]).all()
     assert res["neighbors"]["n_draws_fully_matched"] == 0 and not npz["nb_valid_head"].any()
     assert not npz["nb_fully_matched"].any()
+    # no head reads a dense block: every head is covered in every draw, none valid; nothing is uncovered
+    assert npz["nb_covered_head"].all() and npz["nb_covered_head"].shape == (cfg.eval.neighbor_sets, g.n_q_heads)
+    assert res["neighbors"]["uncovered_blocks"] == {"q": [], "k": []}
+    assert res["neighbors"]["dense_damage_head"] == [0.0] * g.n_q_heads
+    assert res["neighbors"]["uncovered_damage_share"] is None
     assert res["neighbors"]["layer"]["none"]["kl_attn_mean_over_draws"] == "NaN"
     assert res["fit"]["q"]["r2_in"]["lin"] == ["NaN"] * g.n_q_heads
     assert res["xstats_sha256"] is None and res["n_stream_tokens"] == 0  # nothing to fit: no stream pass
@@ -2275,7 +2563,8 @@ def test_arm_without_dense_neurons_holds_intact_values_and_stays_idempotent(tmp_
     stamp = [os.stat(p).st_mtime_ns for p in (sess.paths.decompose_json(0, "A2"), sess.paths.decompose_npz(0, "A2"))]
     assert dc.decompose_arm(sess, 0, "A2") == res
     assert dc.run_decomposition(sess, seeds=[0], arms=["A2"]) == {"decomposed": [], "skipped": [[0, "A2"]],
-                                                                 "missing_eval": [], "missing_weights": []}
+                                                                 "missing_eval": [], "missing_weights": [],
+                                                                 "not_planned": []}
     assert stamp == [os.stat(p).st_mtime_ns for p in (sess.paths.decompose_json(0, "A2"),
                                                       sess.paths.decompose_npz(0, "A2"))]
     forced = dc.run_decomposition(sess, seeds=[0], arms=["A2"], force=True)
@@ -2468,6 +2757,25 @@ def shifted_arm(sess, cfg, arm="A2", random_credit=True):
     return folded, stored
 
 
+def sparse_half_arm(sess, cfg, no_block=None):
+    """The near-native start (A2dense) with neurons M/2 .. M-1 of every head moved to a 10 %
+    firing rate (16 of the 160 tokens: candidates for the neighbour sets); in the heads
+    ``no_block[side]`` all neurons, so that head has no dense block.  The evaluation file with
+    random positive credit.  Returns the folded arm and the evaluation arrays."""
+    g = sess.adapter.geometry
+    folded = make_arm_weights(sess, 0, cfg.arm("A2dense"), save=False)
+    x = sess.adapter.capture_x(sess.model, sess.pool.eval_windows(0)).reshape(-1, g.d_model)
+    for s in SIDES:
+        side = folded.side(s)
+        M = side.n_neurons
+        for h in range(side.n_heads):
+            for m in range(0 if no_block is not None and h == no_block[s] else M // 2, M):
+                pre = (x @ side.W[h, m]).sort(descending=True).values
+                side.b[h, m] = -0.5 * float(pre[15] + pre[16])  # fires on 16 of the 160 tokens
+    store(sess, 0, "A2dense", folded)
+    return folded, write_eval_npz(sess, 0, "A2dense", folded, random_credit=np.random.default_rng(3))
+
+
 def small_decompose_cfg(**eval_overrides):
     cfg = tiny_cfg(seeds=(0,))
     cfg.eval.dense_thresholds, cfg.eval.rrr_ranks, cfg.eval.batch_docs = [0.2], [1], 5
@@ -2508,10 +2816,10 @@ def test_unmeasurable_parts_are_nan_and_named(tmp_path):
     for st in ("none", "mean", "r1"):
         assert set(nb["layer"][st]["kl_attn_draws"]) == {"NaN"} and set(nb["layer"][st]["kl_next_draws"]) == {"NaN"}
         assert nb["layer"][st]["kl_attn_mean_over_draws"] == "NaN"
-    # the planted share: the block of key head 1 (never matched) and nothing from query head 0 (no credit)
-    n_links = stored["n_links_doc_head"].sum()
+    # the planted share: the block of key head 1 (never matched) and nothing from query head 0 (no credit);
+    # each side's credit over its links with positive mass (the sum of its stored credit)
     block_credit = {s: (stored[f"credit_{s}_doc"].astype(np.float64).sum(0) * npz[f"dense_mask_{s}"][0]).sum(1)
-                    / n_links for s in SIDES}
+                    / stored[f"credit_{s}_doc"].astype(np.float64).sum() for s in SIDES}
     assert block_credit["q"][0] == 0 and block_credit["k"][1] > 0
     n_matched = {s: np.isfinite(npz[f"nb_credit_ratio_{s}"]).sum(0) for s in SIDES}
     assert n_matched["q"][0] == 0 and n_matched["k"][1] == 0
@@ -2621,10 +2929,11 @@ def test_a_stale_result_stops_the_run_at_its_pair(tmp_path):
     assert read_json(sess.paths.decompose_json(1, "A2")) == old  # the stale result is left as it was
     assert not sess.paths.decompose_json(2, "A2").exists() and not sess.paths.decompose_npz(2, "A2").exists()
     summary = dc.run_decomposition(sess, seeds=[1], arms=["A2"], force=True)
-    assert summary == {"decomposed": [[1, "A2"]], "skipped": [], "missing_eval": [], "missing_weights": []}
+    assert summary == {"decomposed": [[1, "A2"]], "skipped": [], "missing_eval": [], "missing_weights": [],
+                       "not_planned": []}
     assert read_json(sess.paths.decompose_json(1, "A2"))["eval_npz_sha256"] == sha256_file(sess.paths.eval_npz(1, "A2"))
     assert dc.run_decomposition(sess, arms=["A2"]) == {"decomposed": [[2, "A2"]], "skipped": [[0, "A2"], [1, "A2"]],
-                                                       "missing_eval": [], "missing_weights": []}
+                                                       "missing_eval": [], "missing_weights": [], "not_planned": []}
 
 
 @pytest.mark.parametrize("arch", ["neox", "qwen"])

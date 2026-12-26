@@ -176,8 +176,10 @@ eval:
 
 # Role of each arm in the confirmatory analysis (docs/praeregistrierung.md, sections "Aufbau" and
 # "Primäre Endpunkte und Bedingungen"). Loading the config fails if an arm is not structurally what
-# its role says.
+# its role says. kind main_grid: the confirmatory grid (docs/praeregistrierung.md, sections "Primäre Endpunkte
+# und Bedingungen", "Kontrollen" and "Entscheidungsregel"; dauerfeuer/config.py, DesignCfg).
 design:
+  kind: main_grid
   cap: A1
   budget: A2
   budget_dense_start: A2dense

@@ -75,6 +75,7 @@ train:
 
 # The cap role only: the pilot applies rules 1 and 4, the report the calibration check.
 design:
+  kind: calibration
   cap: A1
   # SOURCE: Table 7, row "Ours (7% cap)": next-token KL, attention KL, n80 and cancellation
   # (equal to dauerfeuer/gates.py, TABLE7).

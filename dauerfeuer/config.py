@@ -26,6 +26,9 @@ class ConfigError(ValueError):
 # Ranks of the dense path the analysis knows (``endpoints.RANKS``; tests/test_configs.py checks
 # that the two agree): design.path takes the ranks > 0, design.capacity all of them.
 DESIGN_RANKS = (0, 1, 2, 4, 8)
+# What a design belongs to (``DesignCfg.kind``): the confirmatory grid, the calibration, an
+# exploratory experiment (docs/praeregistrierung.md, section 9), the smoke test.
+DESIGN_KINDS = ("main_grid", "calibration", "exploratory", "smoke")
 # Sizes of DataCfg: integers when the DataCfg is built, >= 1 in a valid config.
 DATA_SIZES = ("seq_len", "train_tokens", "stream_val_seqs", "eval_docs", "eval_min_tokens")
 # Top-level keys of a ``budgets.json`` besides the budget sources (train.py writes the stamp of
@@ -99,6 +102,9 @@ class ArmSpec:
     dense_rank: int = 0  # rank of a linear map from x added to q and to k
     k_pin: bool = True  # standardise key pre-activations per neuron (batch stats + EMA)
     q_pin: bool = False
+    # every side without pinning reads x - (mean of the calibration inputs) (init_ica.build_student);
+    # false: both sides keep a zero centre and read x (docs/praeregistrierung.md, sections 2 and 13)
+    center_inputs: bool = True
     init_rate: float | None = None  # firing rate targeted by the quantile init (default: 0.07)
     budget_ramp_frac: float = 0.0  # anneal the budget from the initial rate to its target over this
     #                                fraction of the steps (used when starting dense, "from above")
@@ -142,6 +148,8 @@ class ArmSpec:
         _need(not (self.activation == "identity" and self.init != "random"),
               f"{where}.init: the linear control must start from init=random "
               "(an ICA start would already be the exact native map)")
+        _need(isinstance(self.center_inputs, bool),
+              f"{where}.center_inputs must be true or false, got {self.center_inputs!r}")
         if self.seeds is not None:
             self.seeds = _int_list(self.seeds, f"{where}.seeds")
 
@@ -310,14 +318,27 @@ class EvalCfg:
 
 @dataclass
 class DesignCfg:
-    """Which arm plays which role in the confirmatory analysis.
+    """Which arm plays which role in the confirmatory analysis, and what kind of experiment the
+    design belongs to.
+
+    ``kind`` (:data:`DESIGN_KINDS`): "main_grid" is the confirmatory grid of
+    docs/praeregistrierung.md, sections 5 to 7 (it needs ``calibration``, the experiment whose
+    report holds the calibration result); "calibration" is the calibration against the
+    published numbers (it needs ``reference``); "exploratory" is an experiment of section 9;
+    "smoke" is the function test of the chain and the rule.  None (a design built in code
+    without a kind, or no design section at all) is not the main grid.  A design section of a
+    config file must name its kind (:func:`config_from_dict`), and may leave it null only if it
+    gives nothing else (:func:`load_config`).
 
     Every role is optional: the report applies the decision rule only where the roles it
     needs are present (a calibration config has only the cap arm and is reported
-    descriptively).  ``ExperimentCfg.validate`` checks that an arm fits the role it is given.
-    The pilot (``dauerfeuer.pilot``) builds its rounds from the roles cap, budget, linear and
-    the path arm and capacity control of the largest rank that has both."""
+    descriptively), and which roles a main grid may lack is section 12's business, not the
+    config's (a main grid cut by cuts 1 and 2 loads).  ``ExperimentCfg.validate`` checks that an
+    arm fits the role it is given.  The pilot (``dauerfeuer.pilot``) builds its rounds from the
+    roles cap, budget, linear and the path arm and capacity control of the largest rank that
+    has both."""
 
+    kind: str | None = None  # one of DESIGN_KINDS; None: not the main grid
     cap: str | None = None  # Arm 1: per-neuron cap, the reference of every comparison
     budget: str | None = None  # Arm 2: budget cap, same start as the cap arm
     budget_dense_start: str | None = None  # the budget arm started dense (path-dependence control)
@@ -357,6 +378,13 @@ class DesignCfg:
             value = getattr(self, name)
             _need(value is None or (isinstance(value, str) and value != ""),
                   f"design.{name} must be a name or null, got {value!r}")
+        _need(self.kind is None or (isinstance(self.kind, str) and self.kind in DESIGN_KINDS),
+              f"design.kind must be one of {list(DESIGN_KINDS)}, got {self.kind!r}")
+        _need(self.kind != "main_grid" or self.calibration is not None,
+              "design.kind main_grid needs design.calibration (the experiment whose report holds the calibration "
+              "result)")
+        _need(self.kind != "calibration" or bool(self.reference),
+              "design.kind calibration needs design.reference (the published numbers it is checked against)")
 
     def named_arms(self) -> list[str]:
         single = [self.cap, self.budget, self.budget_dense_start, self.bias, self.linear, self.alt_cap,
@@ -568,16 +596,36 @@ class ExperimentCfg:
 
 
 def load_config(path: str | Path) -> ExperimentCfg:
+    """The validated config of a YAML config file (:func:`config_from_dict`), which in addition
+    must name the kind of every design that gives anything: a design section with ``kind: null``
+    and any other entry that is not null or empty (a role, ``reference``, ``calibration`` or
+    ``characterization``) is refused with a ``ConfigError`` naming ``design.kind``.  A design
+    section that gives nothing may keep ``kind: null`` (what :func:`config_to_dict` writes for
+    ``DesignCfg()``), as may the ``config.json`` of a run directory, which
+    :func:`config_from_dict` reads."""
     path = Path(path)
     with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f)
+    design = raw.get("design") if isinstance(raw, dict) else None
+    if isinstance(design, dict) and "kind" in design and design["kind"] is None:
+        given = [key for key, value in design.items() if key != "kind" and value not in (None, {}, [])]
+        if given:
+            raise ConfigError(f"{path}: design.kind is null, but the design section gives {given}: a config file names "
+                              f"the kind of its experiment, one of {list(DESIGN_KINDS)}")
     return config_from_dict(raw, str(path))
 
 
 def config_from_dict(raw: Any, where: str = "config") -> ExperimentCfg:
     """The validated config of a mapping: the content of a YAML config file, or a config as
     :func:`config_to_dict` wrote it (e.g. the ``config`` entry of a run directory's
-    ``config.json``).  ``ConfigError`` naming ``where`` and the key for anything invalid."""
+    ``config.json``).  ``ConfigError`` naming ``where`` and the key for anything invalid.
+
+    A design section (``design`` present and not null) must contain the key ``kind``
+    (:class:`DesignCfg`): one of :data:`DESIGN_KINDS`, or null, which is what
+    :func:`config_to_dict` writes for a design built in code without a kind (so that the round
+    trip through ``config.json`` is exact) and means "not the main grid"; a config file
+    (:func:`load_config`) may give null only for a design that gives nothing else.  Without a
+    design section the design is ``DesignCfg()``, kind None."""
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: top level must be a mapping")
     allowed = {f.name for f in dataclasses.fields(ExperimentCfg)}
@@ -589,6 +637,9 @@ def config_from_dict(raw: Any, where: str = "config") -> ExperimentCfg:
             raise ConfigError(f"{where}: missing required key {key!r}")
     if not isinstance(raw["arms"], list):
         raise ConfigError(f"{where}: arms must be a list")
+    if isinstance(raw.get("design"), dict) and "kind" not in raw["design"]:
+        raise ConfigError(f"{where}: design.kind is missing: a design section names the kind of its experiment, one "
+                          f"of {list(DESIGN_KINDS)}")
     cfg = ExperimentCfg(
         name=raw["name"],
         model=_build(ModelCfg, raw["model"], "model"),

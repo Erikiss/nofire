@@ -20,6 +20,20 @@ The stages, in pipeline order:
 
 ``run-seeds`` chains train -> evaluate -> decompose -> paircheck for the given seeds;
 ``run-all`` is prepare-data -> run-seeds -> compare -> report; ``status`` lists what exists.
+``evaluate --baselines-only`` computes (or checks) the native baselines and nothing else.
+``--seeds`` names a subset of the config's seeds (comma-separated, each once; anything else
+stops with a message).  ``report --seeds`` (and the report step of ``run-all --seeds``) reports
+on that subset when it is a proper subset: the staged option of docs/praeregistrierung.md,
+section 13 (seeds 0 to 2 first); naming every seed of the config is the full report.
+With ``--gpus`` and more than one seed, the seeds run in parallel, one process per GPU, and the
+calling process itself uses no GPU: the native baselines of the experiment are computed (or
+checked) once, by a process on the first GPU of ``--gpus``, before ``evaluate``, ``paircheck``,
+``run-seeds`` and ``run-all`` fan out, and the comparison of ``run-all`` runs on that GPU after
+the seeds.  With one seed ``--gpus`` is not used: the command runs in the calling process, on
+``--device``.  When a command
+names pairs of seed and arm (``--seeds``, ``--arms``) that the config does not plan, the stage
+leaves them out and says so ("nicht geplant und übersprungen: Seed s, Arm a"); a command that
+names neither works on what the config plans and says nothing.
 
 A config with a ``pilot`` section trains only with the pilot's choice: ``train``, ``run-seeds``
 and ``run-all`` stop before any work while it is missing or incomplete (they never start the
@@ -38,6 +52,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import IO
 
 from .config import ExperimentCfg, load_config
 from .paths import DATA_ROOT_ENV, RunPaths
@@ -71,6 +86,10 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--gpus", default=None,
                         help="comma-separated GPU ids: run the seeds in parallel, one process per GPU "
                              "(train, evaluate, decompose, paircheck, run-seeds, run-all)")
+    # set by fan_out on the process of one seed when the command named no --seeds: that seed was not
+    # named by the user (log_summary then names no pair as not planned, as the command would without
+    # the fan-out)
+    common.add_argument("--seed-from-fan-out", action="store_true", help=argparse.SUPPRESS)
 
     p = argparse.ArgumentParser(prog="dauerfeuer", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -92,8 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "(missing, pending or failed; recorded in every meta.json)")
     t = sub.add_parser("train", parents=[common, accept], help="train the arms")
     t.add_argument("--phases", default="1,2", help="1 = arms without budget, 2 = budget arms")
-    for name, text in (("evaluate", "baselines and per-arm evaluation"),
-                       ("decompose", "dense-block decomposition and neighbour control"),
+    e = sub.add_parser("evaluate", parents=[common], help="baselines and per-arm evaluation")
+    e.add_argument("--baselines-only", action="store_true",
+                   help="only the native baselines of the experiment (no --seeds, --arms or --gpus); what a fan-out "
+                        "over --gpus computes first, in one process")
+    for name, text in (("decompose", "dense-block decomposition and neighbour control"),
                        ("paircheck", "pair-or-co-activation control"),
                        ("compare", "subspace comparison across arms and seeds"),
                        ("report", "tables, figures, verdict (CPU, result files only)"),
@@ -188,9 +210,24 @@ def check_calibration(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
 
 
 def _seeds(cfg: ExperimentCfg, args: argparse.Namespace) -> list[int]:
-    seeds = _ints(args.seeds)
-    if seeds is None:
+    """The seeds a command works on: all seeds of the config without ``--seeds``, else the
+    seeds ``--seeds`` names, in the order given.  ``SystemExit`` with a message for an empty
+    list, an entry that is not an integer, a seed given twice and a seed the config does not
+    plan."""
+    if args.seeds is None:
         return list(cfg.seeds)
+    entries = [t.strip() for t in args.seeds.split(",")]
+    if not any(entries):
+        raise SystemExit(f"--seeds {args.seeds!r} names no seed: name at least one seed of the config "
+                         f"({list(cfg.seeds)}), or leave --seeds out for all of them")
+    bad = [t for t in entries if not re.fullmatch(r"[+-]?\d+", t)]
+    if bad:
+        raise SystemExit(f"--seeds {args.seeds!r}: the entries {bad} are not integers (give the seeds of the config, "
+                         f"{list(cfg.seeds)}, separated by commas)")
+    seeds = [int(t) for t in entries]
+    twice = sorted({s for s in seeds if seeds.count(s) > 1})
+    if twice:
+        raise SystemExit(f"--seeds {args.seeds!r}: the seeds {twice} are given more than once")
     unknown = [s for s in seeds if s not in cfg.seeds]
     if unknown:
         raise SystemExit(f"seeds {unknown} are not in the config (config seeds: {cfg.seeds})")
@@ -213,8 +250,11 @@ def stage_prepare_data(cfg: ExperimentCfg, args: argparse.Namespace) -> dict:
 
 
 def run_stage(stage: str, sess, cfg: ExperimentCfg, args: argparse.Namespace) -> dict:
-    """One model-backed stage on an open session."""
-    seeds, arms = _seeds(cfg, args), _strs(args.arms)
+    """One model-backed stage on an open session.  The stage gets the seeds ``--seeds`` names (in
+    the order given) and the arms ``--arms`` names; for an option the command does not give it
+    gets None and takes its own default (every seed of the config, the stage's arms), so that it
+    lists no pair as not planned that nobody asked for (its ``not_planned``)."""
+    seeds, arms = (None if args.seeds is None else _seeds(cfg, args)), _strs(args.arms)
     if stage == "train":
         from .train import run_training
 
@@ -240,10 +280,56 @@ def run_stage(stage: str, sess, cfg: ExperimentCfg, args: argparse.Namespace) ->
     raise ValueError(stage)
 
 
+def stage_baselines(cfg: ExperimentCfg, args: argparse.Namespace) -> dict:
+    """``evaluate --baselines-only``: ``evaluate.run_baselines`` of the experiment (``--force``
+    recomputes them) and nothing else; ``SystemExit`` before any work if ``--seeds``, ``--arms``
+    or ``--gpus`` is given (the baselines belong to the experiment, not to a seed or an arm).
+    Returns the path of ``baselines.json`` and its ``npz_sha256`` and ``links_sha256``."""
+    from .evaluate import run_baselines
+
+    given = [f"--{name}" for name in ("seeds", "arms", "gpus") if getattr(args, name, None) not in (None, "")]
+    if given:
+        raise SystemExit(f"evaluate --baselines-only: {', '.join(given)} do not apply: the native baselines belong to "
+                         "the experiment, not to a seed or an arm, and are computed in one process")
+    sess = _session(cfg, args)
+    stored = run_baselines(sess, force=args.force)
+    return {"baselines": str(sess.paths.baselines_json), "npz_sha256": stored["npz_sha256"],
+            "links_sha256": stored["links_sha256"]}
+
+
 def stage_report(cfg: ExperimentCfg, args: argparse.Namespace) -> dict:
+    """``report.run_report`` of the experiment.  With ``--seeds`` naming a proper subset of the
+    config's seeds: on that subset (``seeds=``, in the order of the config; the staged option of
+    docs/praeregistrierung.md, section 13, reported apart from the full report).  Without
+    ``--seeds``, and with ``--seeds`` naming every seed of the config (in any order): the full
+    report, called as before (no ``seeds`` argument)."""
     from .report import run_report
 
-    return run_report(cfg, args.out, force=args.force)
+    given = set(_seeds(cfg, args))
+    if given == set(cfg.seeds):
+        return run_report(cfg, args.out, force=args.force)
+    return run_report(cfg, args.out, force=args.force, seeds=[s for s in cfg.seeds if s in given])
+
+
+def _pairs_named(args: argparse.Namespace) -> bool:
+    """Whether the command names the pairs of seed and arm it asks for: ``--arms``, or ``--seeds``
+    as the user gave it.  The seed :func:`fan_out` gives the process of one seed of a command that
+    named no ``--seeds`` (marked ``--seed-from-fan-out``) is not named."""
+    user_seeds = args.seeds is not None and not getattr(args, "seed_from_fan_out", False)
+    return _strs(args.arms) is not None or user_seeds
+
+
+def log_summary(summary: dict, named: bool) -> None:
+    """Log a stage's summary.  If the command named the pairs it asks for (``named``,
+    :func:`_pairs_named`), also the pairs of seed and arm the stage left out because the config
+    does not plan them (its ``not_planned`` list of ``[seed, arm]``), as the German line
+    "nicht geplant und übersprungen: Seed s, Arm a; ..." in the summary's order.  A command that
+    names no pair asks for none the config does not plan: an unplanned pair is then skipped
+    silently (W2_CONTRACT 1.1), also in the process of one seed of a fan-out."""
+    log(str(summary))
+    left_out = summary.get("not_planned") if isinstance(summary, dict) else None
+    if named and left_out:
+        log("nicht geplant und übersprungen: " + "; ".join(f"Seed {seed}, Arm {arm}" for seed, arm in left_out))
 
 
 def _pool_state(cfg: ExperimentCfg, pool_dir: Path) -> str:
@@ -322,16 +408,71 @@ def stage_status(cfg: ExperimentCfg, args: argparse.Namespace) -> dict:
 
 
 # --------------------------------------------------------------------------- seeds on several GPUs
-def fan_out(command: str, cfg: ExperimentCfg, args: argparse.Namespace, argv: list[str]) -> None:
-    """Run ``command`` once per seed, each in its own process pinned to one GPU.
+def _start_pinned(command_args: list[str], gpu: str, logfile: Path) -> tuple[subprocess.Popen, IO[str]]:
+    """Start ``python -m dauerfeuer.cli <command_args> --device cuda`` in a process that sees only
+    GPU ``gpu`` (``CUDA_VISIBLE_DEVICES``, set in place of this process's own value), its output
+    appended to ``logfile``.  Returns the process and the open log file."""
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu))
+    handle = open(logfile, "a", encoding="utf-8")
+    cmd = [sys.executable, "-m", "dauerfeuer.cli", *command_args, "--device", "cuda"]
+    return subprocess.Popen(cmd, env=env, stdout=handle, stderr=subprocess.STDOUT), handle
 
-    Seeds are independent (own basis, own checkpoints, own result files); experiment-level
-    files that two processes may both compute (baselines, layer-input statistics) are written
-    atomically and are deterministic functions of the model and the token pool."""
-    gpus = _strs(args.gpus) or []
-    seeds = _seeds(cfg, args)
+
+def _log_dir(cfg: ExperimentCfg, args: argparse.Namespace) -> Path:
+    """``<run dir>/logs`` of the experiment, created if missing: where the processes started over
+    ``--gpus`` write their output."""
     log_dir = RunPaths.make(args.out, cfg.name).root / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir
+
+
+def _experiment_options(args: argparse.Namespace) -> list[str]:
+    """``--config`` and ``--out`` and, where given, ``--data-root`` and ``--revision``, with the
+    values given: what another process needs to work on the same experiment (name and model
+    revision), token pool and output root."""
+    options = ["--config", args.config, "--out", args.out]
+    for option, value in (("--data-root", args.data_root), ("--revision", args.revision)):
+        if value:
+            options += [option, value]
+    return options
+
+
+def run_pinned(label: str, command_args: list[str], cfg: ExperimentCfg, args: argparse.Namespace) -> None:
+    """Run ``command_args`` (a command of this CLI with its options) in one process on the first
+    GPU of ``--gpus``, pinned as :func:`fan_out` pins the process of a seed, and wait for it; its
+    output goes to ``<run dir>/logs/<label>.log``.  ``SystemExit`` with the last lines of that log
+    if the process fails."""
+    gpu = _strs(args.gpus)[0]
+    logfile = _log_dir(cfg, args) / f"{label}.log"
+    proc, handle = _start_pinned(command_args, gpu, logfile)
+    log(f"{label} -> GPU {gpu} (log: {logfile})")
+    code = proc.poll()
+    while code is None:
+        time.sleep(5)
+        code = proc.poll()
+    handle.close()
+    if code != 0:
+        tail = logfile.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+        raise SystemExit(f"{label} FAILED with exit code {code}; last lines of {logfile}:\n" + "\n".join(tail))
+    log(f"{label} finished")
+
+
+def fan_out(command: str, cfg: ExperimentCfg, args: argparse.Namespace, argv: list[str]) -> None:
+    """Run ``command`` once per seed, each in its own process pinned to one GPU of ``--gpus``
+    (:func:`_start_pinned`), at most one process per GPU at a time.
+
+    The process of a seed gets the options of this command without ``--gpus``, ``--seeds`` and
+    ``--device``, then ``--seeds <seed>``, and, if this command named no ``--seeds``,
+    ``--seed-from-fan-out`` (the seed was not named by the user: :func:`_pairs_named`).  Seeds are
+    independent (own basis, own checkpoints, own result files).  The native baselines are
+    computed before the fan-out (:func:`baselines_before_fan_out`, called by :func:`main`), so that
+    the processes find them; with ``--force`` every process of ``evaluate`` and ``run-seeds``
+    still recomputes them, because ``evaluate.run_evaluation`` forces the baselines together with
+    the arms.  The layer-input statistics may be computed by several processes; they are written
+    atomically and are a deterministic function of the model and the token pool."""
+    gpus = _strs(args.gpus) or []
+    seeds = _seeds(cfg, args)
+    log_dir = _log_dir(cfg, args)
     base = [a for a in argv[1:] if a]  # arguments after the command name
     cleaned, skip = [], False
     for a in base:  # drop --gpus / --seeds / --device (set per child)
@@ -344,16 +485,15 @@ def fan_out(command: str, cfg: ExperimentCfg, args: argparse.Namespace, argv: li
         if a.startswith(("--gpus=", "--seeds=", "--device=")):
             continue
         cleaned.append(a)
+    marker = [] if args.seeds is not None else ["--seed-from-fan-out"]
     pending, running, failed = list(seeds), {}, []
     free = list(gpus)
     while pending or running:
         while pending and free:
             seed, gpu = pending.pop(0), free.pop(0)
             logfile = log_dir / f"{command}_seed{seed}.log"
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu))
-            cmd = [sys.executable, "-m", "dauerfeuer.cli", command, *cleaned, "--seeds", str(seed), "--device", "cuda"]
-            handle = open(logfile, "a", encoding="utf-8")
-            running[seed] = (subprocess.Popen(cmd, env=env, stdout=handle, stderr=subprocess.STDOUT), gpu, handle, logfile)
+            proc, handle = _start_pinned([command, *cleaned, *marker, "--seeds", str(seed)], gpu, logfile)
+            running[seed] = (proc, gpu, handle, logfile)
             log(f"seed {seed} -> GPU {gpu} (log: {logfile})")
         time.sleep(5)
         for seed in list(running):
@@ -374,13 +514,35 @@ def fan_out(command: str, cfg: ExperimentCfg, args: argparse.Namespace, argv: li
         raise SystemExit(f"{command}: seeds {failed} failed (see {log_dir})")
 
 
+def baselines_before_fan_out(cfg: ExperimentCfg, args: argparse.Namespace, force: bool) -> None:
+    """The native baselines of the experiment, recomputed (``force``) or checked once before the
+    seeds fan out over GPUs: ``evaluate --baselines-only`` (:func:`stage_baselines`, ``--force``
+    with ``force``) in one process on the first GPU of ``--gpus`` (:func:`run_pinned`).  One
+    process writes the baselines, the processes of the seeds find them complete, and this process
+    uses no GPU."""
+    run_pinned("baselines", ["evaluate", *_experiment_options(args), *(["--force"] if force else []),
+                             "--baselines-only"], cfg, args)
+
+
+def compare_after_fan_out(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
+    """The comparison step of ``run-all`` after its seeds ran on several GPUs: ``compare`` of this
+    experiment (with ``--force`` and ``--seeds`` as given) in one process on the first GPU of
+    ``--gpus`` (:func:`run_pinned`), so that this process uses no GPU."""
+    seeds = [] if args.seeds is None else ["--seeds", args.seeds]
+    run_pinned("compare", ["compare", *_experiment_options(args), *(["--force"] if args.force else []), *seeds],
+               cfg, args)
+
+
 # --------------------------------------------------------------------------- entry point
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
     cfg = resolve_config(args)
     cmd = args.command
-    many_gpus = bool(_strs(args.gpus)) and len(_seeds(cfg, args)) > 1
+    if cmd == "pilot":
+        check_pilot_command(cfg, args)  # before --seeds is read: the pilot takes no seeds
+    seeds = _seeds(cfg, args)  # a --seeds that names no valid subset stops every command before any work
+    many_gpus = bool(_strs(args.gpus)) and len(seeds) > 1
 
     if cmd == "prepare-data":
         log(str(stage_prepare_data(cfg, args)))
@@ -405,21 +567,24 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "pilot":
         from .pilot import run_pilot
 
-        check_pilot_command(cfg, args)
         choice = run_pilot(cfg, args.out, device=args.device, force=args.force)
         gate = choice["gate"]
         log(f"pilot choice written: {RunPaths.make(args.out, cfg.name).pilot_choice_json} | gate "
             + ("clear" if gate["clear"] else "NOT clear: " + "; ".join(gate["blockers"])))
+    elif cmd == "evaluate" and args.baselines_only:
+        log(str(stage_baselines(cfg, args)))
     elif cmd in SEED_STAGES:
         if cmd == "train":
             check_pilot_choice(cfg, args)
             check_calibration(cfg, args)
         if many_gpus:
+            if cmd in ("evaluate", "paircheck"):  # the pair check only reads the baselines, never forces them
+                baselines_before_fan_out(cfg, args, force=args.force and cmd == "evaluate")
             fan_out(cmd, cfg, args, argv)
         else:
-            log(str(run_stage(cmd, _session(cfg, args), cfg, args)))
+            log_summary(run_stage(cmd, _session(cfg, args), cfg, args), _pairs_named(args))
     elif cmd == "compare":
-        log(str(run_stage("compare", _session(cfg, args), cfg, args)))
+        log_summary(run_stage("compare", _session(cfg, args), cfg, args), _pairs_named(args))
     elif cmd in ("run-seeds", "run-all"):
         check_pilot_choice(cfg, args)  # before any work, also before the token pool is built
         check_calibration(cfg, args)
@@ -429,16 +594,17 @@ def main(argv: list[str] | None = None) -> int:
             # format) and rebuilds with --force
             log(str(stage_prepare_data(cfg, args)))
         if many_gpus:
+            baselines_before_fan_out(cfg, args, force=args.force)
             fan_out("run-seeds", cfg, args, [cmd, *argv[1:]])
-            sess = _session(cfg, args) if cmd == "run-all" else None
+            if cmd == "run-all":
+                log("--- compare")
+                compare_after_fan_out(cfg, args)
         else:
             sess = _session(cfg, args)
-            for stage in SEED_STAGES:
+            for stage in (*SEED_STAGES, "compare") if cmd == "run-all" else SEED_STAGES:
                 log(f"--- {stage}")
-                log(str(run_stage(stage, sess, cfg, args)))
+                log_summary(run_stage(stage, sess, cfg, args), _pairs_named(args))
         if cmd == "run-all":
-            log("--- compare")
-            log(str(run_stage("compare", sess, cfg, args)))
             log("--- report")
             log(str(stage_report(cfg, args)))
     else:  # pragma: no cover - argparse rejects unknown commands

@@ -11,10 +11,16 @@ encoding is planted structure, not a copy of collect's arithmetic:
 * firing rates with a fixed number of neurons above each threshold of each definition of
   "dense", and credit arrays in which the sum over the dense neurons of every definition is the
   planted ``dc_num`` (one carrier neuron per nested set, one private neuron per window and the
-  stream, the threshold-10 carrier compensating the private ones);
-* decomposition stages in a permuted ``stage_names`` order, other values in the scopes q and k;
-* neighbour damage as raw KL of the draws (intact mean plus the planted damage);
-* F sums split over the two query-position halves, some pairs stored the other way round;
+  stream, the threshold-10 carrier compensating the private ones) and the sum over all neurons
+  of a document is its number of strong links with positive mass (the planted ``dc_den``; a
+  filler neuron below every threshold carries the rest);
+* decomposition stages in a permuted ``stage_names`` order, other values in the scopes q and k,
+  the damage of the primary block per query head the planted ``ka_dense_head``;
+* neighbour damage as raw KL of the draws per query head (intact plus the planted damage of the
+  head) with the planted covered heads;
+* F sums split over the two query-position halves and, per query head, in the shares
+  ``F_HEAD``, some pairs stored the other way round; a neighbour draw whose planted block value
+  is that of query head 1 alone covers head 1 alone, and its other head holds other sums;
 * per-link values with ``|total|`` 1 or 2 and the planted cancellation in ``abs``;
 * training logs in which only the steps of the two windows of the gap carry the planted gap.
 
@@ -27,6 +33,7 @@ import hashlib
 import io
 import json
 import math
+import re
 import struct
 import zipfile
 import zlib
@@ -62,6 +69,22 @@ SCOPES = ("both", "q", "k")
 LAYOUT = {"q": {"thr10": 12, "primary": 6, "thr50": 3, "window": 6},
           "k": {"thr10": 10, "primary": 5, "thr50": 2, "window": 5}}
 GIT = "0123abcd"
+LINKS_SHA = "e" * 64            # links_sha256 of baselines.json and of every evaluation with ReLU neurons
+CODE = {"dauerfeuer.evaluate": "1" * 64, "dauerfeuer.credit": "2" * 64}      # code_sha256 of the result JSONs
+HEAD_NB = (0.6, 1.4)            # planted_truth: neighbour damage per query head, times the draw's layer value
+HEAD_DENSE = (0.7, 1.3)         # planted_truth: damage of the dense blocks per query head, times the layer value
+F_HEAD = (0.25, 0.75)           # the share of each query head in the per-head F sums of the writer
+
+
+def no_mass(seed: int, n_docs: int) -> np.ndarray:
+    """``[2, n_docs]``: the strong links without positive mass per side (q, k) and document that
+    planted_truth plants in a run with seed ``seed``: on side q one in document 0 of seed 1, on
+    side k one in every document d with (d + seed) % 4 == 1."""
+    out = np.zeros((2, n_docs), dtype=np.int64)
+    if seed == 1:
+        out[0, 0] = 1
+    out[1, (np.arange(n_docs) + seed) % 4 == 1] = 1
+    return out
 
 
 # =========================================================================== the synthetic config
@@ -84,14 +107,20 @@ def syn_arms(arm_seeds: dict | None = None, drop=()) -> list[ArmSpec]:
 
 def syn_cfg(name: str = "syn", n_docs: int = 12, *, arm_seeds: dict | None = None, drop=(), seeds=(0, 1, 2),
             calibration: str | None = "calib", characterization: str | None = None,
-            reference: dict | None = None, pilot: PilotCfg | None = None, only_cap: bool = False) -> ExperimentCfg:
+            reference: dict | None = None, pilot: PilotCfg | None = None, only_cap: bool = False,
+            kind: str | None = None) -> ExperimentCfg:
+    """The synthetic experiment.  ``kind`` (``design.kind``), if not given: a full design with a
+    calibration is the main grid, one without is exploratory; ``only_cap`` (the cap arm alone) is
+    a calibration with a ``reference``, else exploratory."""
     arms = syn_arms(arm_seeds, drop)
     names = {a.name for a in arms}
     if only_cap:
         arms = [a for a in arms if a.name == "A1"]
-        design = DesignCfg(cap="A1", reference=dict(reference or {}), characterization=characterization)
+        design = DesignCfg(kind=kind or ("calibration" if reference else "exploratory"), cap="A1",
+                           reference=dict(reference or {}), characterization=characterization)
     else:
-        design = DesignCfg(cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
+        design = DesignCfg(kind=kind or ("main_grid" if calibration else "exploratory"),
+                           cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
                            path={r: a for r, a in PATH.items() if a in names},
                            capacity={r: a for r, a in CAPACITY.items() if a in names}, linear="LIN",
                            alt_cap="A1c5", alt_budget="A2c5", calibration=calibration,
@@ -134,7 +163,21 @@ class Synthetic:
         self.stage_names, self.nb_stage_names, self.swap_pairs = stage_names, nb_stage_names, swap_pairs
         self.write_seeds = write_seeds or {}
         assert self.Hq == 2, "the writer spreads the strong links over two query heads"
-        self.den = np.asarray(truth["blocks"]["A2"]["primary"]["dc_den"], dtype=np.int64)    # links per document
+        # the planted dc_den: [D] (every strong link has positive mass on both sides) or [S, 2, D]
+        # (planted_truth: the links without mass of no_mass(seed) subtracted)
+        dc_den = np.asarray(truth["blocks"]["A2"]["primary"]["dc_den"], dtype=np.float64)
+        self.planted_no_mass = dc_den.ndim == 3
+        if self.planted_no_mass:
+            s0 = int(truth["arms"]["A2"]["seeds"][0])
+            self.den = (dc_den[0, 0] + no_mass(s0, self.D)[0]).astype(np.int64)          # links per document
+        else:
+            self.den = dc_den.astype(np.int64)
+        for arm, defs in truth["blocks"].items():
+            for name, blk in defs.items():
+                want = np.stack([self.mass(int(s)) for s in truth["arms"][arm]["seeds"]])
+                have = np.asarray(blk["dc_den"], dtype=np.float64)
+                assert np.array_equal(np.broadcast_to(have, want.shape) if have.ndim == 1 else have, want), \
+                    f"the writer cannot encode dc_den of {arm}/{name}: not the links less no_mass(seed)"
         self.links_doc_head = np.stack([self.den // 2, self.den - self.den // 2], axis=1)
         self.weights_sha: dict = {}
         self.eval_sha: dict = {}
@@ -164,6 +207,12 @@ class Synthetic:
 
     def n_heads(self, side: str) -> int:
         return self.Hq if side == "q" else self.Hk
+
+    def mass(self, seed: int) -> np.ndarray:
+        """``[2, D]`` float64: the strong links with positive mass per side and document of a run
+        with seed ``seed`` (the sum of its credit over all neurons of the side)."""
+        lost = no_mass(seed, self.D) if self.planted_no_mass else np.zeros((2, self.D), dtype=np.int64)
+        return (self.den[None, :] - lost).astype(np.float64)
 
     def m_neurons(self, arm: str) -> int:
         return M_NEURONS + (EXTRA if arm in CAPACITY.values() else 0)
@@ -208,13 +257,19 @@ class Synthetic:
         return out
 
     def credit(self, arm: str, seed: int) -> dict:
-        """``{side: [D, H, M]}`` float32: for a budget-role arm the planted ``dc_num`` of every
-        definition; for a cap arm the planted dense credit share (all of it on one dense neuron)."""
+        """``{side: [D, H, M]}`` float32 whose sum over the neurons of a document is its number of
+        strong links with positive mass (:meth:`mass`): for a budget-role arm the planted
+        ``dc_num`` of every definition, the rest on a filler neuron below every threshold; for a
+        cap arm the planted dense credit share of the links with positive mass on one dense
+        neuron, the rest on a neuron dense only at threshold 0.1 and on one that is not dense
+        (neither may count)."""
         out = {}
+        mass = self.mass(seed)
         for j, side in enumerate(collect.SIDES):
             H, M = self.n_heads(side), self.m_neurons(arm)
             c = np.zeros((self.D, H * M))
-            car = self.sets(side)["carriers"]
+            st = self.sets(side)
+            car = st["carriers"]
             if arm in BUDGET_ARMS:
                 blocks = self.truth["blocks"][arm]
                 i = self.index(arm, seed)
@@ -225,13 +280,12 @@ class Synthetic:
                 c[:, car["b0"]] = dc("primary") - dc("thr50")
                 c[:, car["c1"]], c[:, car["c2"]], c[:, car["c3"]] = dc("win512"), dc("win1024"), dc("stream")
                 c[:, car["c0"]] = dc("thr10") - dc("primary") - dc("win512") - dc("win1024") - dc("stream")
+                c[:, st["n10"]] = mass[j] - dc("thr10")                  # the filler: below every threshold
             elif arm in CAP_ARMS:
-                # the dense credit on a neuron above the primary threshold; credit on a neuron dense
-                # only at threshold 0.1 and on one that is not dense must not count
                 share = self.truth["chain"]["cap"][arm]["dense_credit"][self.index(arm, seed), j]
-                c[:, car["a0"]] = share * self.den
-                c[:, car["c0"]] = 0.37 * self.den
-                c[:, H * M - 1] = 0.21 * self.den
+                c[:, car["a0"]] = share * mass[j]
+                c[:, car["c0"]] = 0.6 * (1 - share) * mass[j]
+                c[:, H * M - 1] = 0.4 * (1 - share) * mass[j]
             out[side] = c.reshape(self.D, H, M).astype(np.float32)
         return out
 
@@ -330,17 +384,25 @@ class Synthetic:
                                   "kl_attn_head": [ka * (1 + 0.1 * h) for h in range(self.Hq)],
                                   "kl_next_by_stratum": [kn] * 3, "kl_attn_by_stratum": [ka] * 3}
         noise = truth["chain"]["noise_arm"].get(arm, {})
-        ev = {**self.stamp(), "seed": seed, "arm": arm, "n_docs": self.D, "seq_len": T_LEN, "offsets": OFFSETS,
-              "weights_sha256": wsha, "npz_sha256": self.eval_sha[arm, seed], "n_parameters": 1000 + i,
-              "fidelity": fidelity,
+        ev = {**self.stamp(), "code_sha256": dict(CODE), "seed": seed, "arm": arm, "n_docs": self.D, "seq_len": T_LEN,
+              "offsets": OFFSETS, "weights_sha256": wsha, "npz_sha256": self.eval_sha[arm, seed],
+              "n_parameters": 1000 + i, "fidelity": fidelity,
               "noise_recheck": {f"{collect.KL_KEY[m]}_max_abs_diff": (float(np.asarray(noise[m])[i]) if m in noise
                                                                        else 1e-9) for m in collect.MEASURES}}
         if relu:
             arith = truth["chain"]["credit_arith"].get(arm)
+            mass = self.mass(seed)
+            # the evaluation's own dense credit: credit of the neurons with offset-0 rate >= 0.2 over
+            # the links with positive mass (its dense_credit_denominator)
+            dense = {s: float(np.einsum("dhm,hm->", credit[s].astype(np.float64),
+                                        rates[s][0][0].astype(np.float64) >= 0.2)) for s in collect.SIDES}
+            ev["links_sha256"] = LINKS_SHA
             ev["credit"] = {"arith_max_rel": 1e-5 if arith is None else float(np.asarray(arith)[i]),
                             "n80_pos_median": 322.0, "cancellation_median": 1.6, "pair_share_ratio": 0.4,
                             "pair_share_median": 0.3, "n_links": int(self.den.sum()),
-                            **{s: {"dense_credit": {"0.2": 0.5}} for s in collect.SIDES}}
+                            **{s: {"dense_credit": {"0.2": dense[s] / float(mass[j].sum())},
+                                   "dense_credit_denominator": float(mass[j].sum())}
+                               for j, s in enumerate(collect.SIDES)}}
             ev["rates"] = ev_rates
             ev["shards"] = {s: {"n_clusters": 1} for s in collect.SIDES}
         else:
@@ -360,6 +422,7 @@ class Synthetic:
         kn = np.zeros((n_def, 3, n_stage, D))
         ka = np.zeros((n_def, 3, n_stage, D, Hq))
         masks = {s: np.zeros((n_def, self.n_heads(s), self.m_neurons(arm)), dtype=bool) for s in collect.SIDES}
+        head_factor = self.dense_head_factor(arm, i)                     # [6, Hq], stages none .. r8
         for di, d in enumerate(defs):
             blk = blocks.get(d["name"]) or blocks["primary"]
             for s in collect.SIDES:
@@ -369,15 +432,22 @@ class Synthetic:
                 if d["name"] in blocks:
                     assert masks[s][di].sum() == blocks[d["name"]]["n_dense"][i, collect.SIDES.index(s)], \
                         "the layout does not give the planted n_dense"
+            intact_ka = np.asarray(blk["kl_stage"]["KA"])[i, 0]
             for j, stage in enumerate(self.stage_names):
                 st = stage if stage != "lin" else "intact"
                 v = {m: np.asarray(blk["kl_stage"][m])[i, endpoints.STAGES.index(st)] for m in collect.MEASURES}
                 extra = 0.5 if stage == "lin" else 0.0
+                # heads hold the value plus/minus a spread that averages out over the heads; in the scope
+                # both of the primary block the damage of each head is its planted share (head_factor,
+                # mean 1 over the heads, so the mean over the heads stays the planted value)
+                spread = (np.arange(Hq) - (Hq - 1) / 2) * 1e-3
+                g = (head_factor[endpoints.STAGES.index(st) - 1] if d["name"] == "primary" and st != "intact"
+                     else np.ones(Hq))
                 for ci in range(3):
                     kn[di, ci, j] = v["KN"] + extra + ci
-                    # heads hold the value plus/minus a spread that averages out over the heads
-                    spread = (np.arange(Hq) - (Hq - 1) / 2) * 1e-3
-                    ka[di, ci, j] = (v["KA"] + extra + ci)[:, None] + spread[None, :]
+                    per_head = (intact_ka[:, None] + (v["KA"] - intact_ka)[:, None] * g[None, :]) if ci == 0 \
+                        else v["KA"][:, None]
+                    ka[di, ci, j] = per_head + extra + ci + spread[None, :]
         kn32, ka32 = kn.astype(np.float32), ka.astype(np.float32)
         arrays = {"def_names": np.asarray([d["name"] for d in defs]), "def_source": np.asarray([d["source"] for d in defs]),
                   "def_tau": np.asarray([d["tau"] for d in defs], dtype=np.float64),
@@ -386,12 +456,17 @@ class Synthetic:
                   "scope_names": np.asarray(SCOPES)}
         intact_idx = self.stage_names.index("intact")
         intact_mean = float(ka32[0, 0, intact_idx].astype(np.float64).mean())
-        nb = truth["neighbors"]["ka_damage"][i] if arm == "A2" else np.zeros((T.N_DRAWS, 6))
+        intact_head = ka32[0, 0, intact_idx].astype(np.float64)                          # [D, Hq]
+        tnb = truth["neighbors"]
+        nb = (np.asarray(tnb["ka_damage_head"])[i] if arm == "A2"
+              else np.zeros((T.N_DRAWS, 6, Hq)))                                         # [draws, 6, Hq]
+        covered = np.asarray(tnb["covered"])[i] if arm == "A2" else np.ones((T.N_DRAWS, Hq), dtype=bool)
         nb_arr = np.empty((nb.shape[0], 6, D, Hq))
         for j, stage in enumerate(self.nb_stage_names):
-            nb_arr[:, j] = (intact_mean + nb[:, endpoints.STAGES[1:].index(stage)])[:, None, None]
+            nb_arr[:, j] = intact_head[None, :, :] + nb[:, endpoints.STAGES[1:].index(stage)][:, None, :]
         arrays["nb_kl_attn_doc_head"] = nb_arr.astype(np.float32)
         arrays["nb_stage_names"] = np.asarray(self.nb_stage_names)
+        arrays["nb_covered_head"] = covered.astype(bool)
         primary = truth["blocks"][arm]["primary"]["kl_stage"]
         for m in collect.MEASURES:
             base = np.repeat(np.asarray(primary[m])[i, 0][:, None], T_LEN, axis=1)
@@ -400,10 +475,11 @@ class Synthetic:
         npz = _np_bytes(**arrays)
         zsha = self.put(p.decompose_npz(seed, arm), npz)
         self.dec_sha[arm, seed] = zsha
-        uncovered = float(truth["neighbors"]["uncovered_share"][i]) if arm == "A2" else 0.0
+        uncovered = float(tnb["uncovered_share"][i]) if arm == "A2" else 0.0
+        damage_share = float(tnb["uncovered_damage_share"][i]) if arm == "A2" else 0.0
         self.put_json(p.decompose_json(seed, arm), {
-            **self.stamp(), "weights_sha256": self.weights_sha[arm, seed], "eval_npz_sha256": self.eval_sha[arm, seed],
-            "npz_sha256": zsha, "seed": seed, "arm": arm, "n_docs": D,
+            **self.stamp(), "code_sha256": dict(CODE), "weights_sha256": self.weights_sha[arm, seed],
+            "eval_npz_sha256": self.eval_sha[arm, seed], "npz_sha256": zsha, "seed": seed, "arm": arm, "n_docs": D,
             "definitions": [{**d, "same_set_as": None} for d in defs],
             "blocks": {d["name"]: {s: {"n_dense": int(masks[s][di].sum()),
                                        "n_dense_head": masks[s][di].sum(1).tolist(),
@@ -413,9 +489,31 @@ class Synthetic:
                        "kl_attn_head": ka32[0, 0, intact_idx].astype(np.float64).mean(0).tolist()},
             "per_head_attn": {d["name"]: {st: ka32[di, 0, self.stage_names.index(st)].astype(np.float64).mean(0).tolist()
                                           for st in REAL_STAGES[1:]} for di, d in enumerate(defs)},
-            "neighbors": {"n_draws": T.N_DRAWS, "uncovered_share": uncovered},
+            "neighbors": {"n_draws": T.N_DRAWS, "uncovered_share": uncovered, "uncovered_damage_share": damage_share,
+                          "uncovered_blocks": {"q": [], "k": [1] if i == 2 else []},
+                          "credit_ratio_mean": 0.9 + 0.01 * i},
             "blocks_logit": {"per_head": {"cov_share": {"dd": [0.5] * Hq}, "r2_dist_full": [0.9] * Hq}},
         })
+
+    def dense_head_factor(self, arm: str, i: int) -> np.ndarray:
+        """``[6, Hq]``: per stage none .. r8 the share of each query head in the damage of the
+        primary block of the budget arm (index ``i`` of its seeds), times the layer damage: the
+        planted ``ka_dense_head`` over the mean over the documents of the planted stage minus
+        intact; 1 for another arm and where the planted damage is 0.  Its mean over the heads must
+        be 1 (the layer value is the mean over the heads)."""
+        out = np.ones((len(endpoints.STAGES) - 1, self.Hq))
+        dense = self.truth["neighbors"].get("ka_dense_head") if arm == "A2" else None
+        if dense is None:
+            return out
+        ka = np.asarray(self.truth["blocks"][arm]["primary"]["kl_stage"]["KA"])[i]
+        for k in range(out.shape[0]):
+            layer = float((ka[k + 1] - ka[0]).mean())
+            if layer != 0.0:
+                out[k] = np.asarray(dense)[i, k] / layer
+            else:
+                assert np.all(np.asarray(dense)[i, k] == 0.0), "a planted head damage where the layer has none"
+        assert np.allclose(out.mean(axis=1), 1.0, rtol=0, atol=1e-12), "ka_dense_head does not average to the layer"
+        return out
 
     # ------------------------------------------------------------------ experiment level
     def write_baselines(self, overlap_docs=(3, 7), pool: dict | None = None) -> None:
@@ -436,7 +534,8 @@ class Synthetic:
                                                       for d in overlap_docs]}}
         pool_facts.update(pool or {})
         self.put_json(p.baselines_json, {
-            **self.stamp(), "npz_sha256": zsha, "n_docs": self.D, "seq_len": T_LEN, "offsets": OFFSETS,
+            **self.stamp(), "npz_sha256": zsha, "links_sha256": LINKS_SHA, "n_docs": self.D, "seq_len": T_LEN,
+            "offsets": OFFSETS,
             "native": {"ce": 3.0, "strong_links_per_doc": float(self.den.mean()),
                        "strong_links_head": links[0].astype(np.int64).sum(0).tolist(), "strong_links_per_24_docs": 24.0},
             "noise_floor": {"kl_next_mean": ch["noise_native"]["KN"], "kl_attn_mean": ch["noise_native"]["KA"]},
@@ -448,22 +547,49 @@ class Synthetic:
     def write_selfcheck(self) -> None:
         ch = self.truth["chain"]
         self.put_json(self.paths.selfcheck_json, {
+            **{k: v for k, v in self.stamp().items() if k != "provenance"},
             "rel_err_attn_out": ch["adapter_rel_err"], "rel_err_hook": ch["adapter_rel_err"] / 3,
             "kl_native_vs_rehooked": ch["adapter_kl"], "rel_err_logits": 1e-5, "rel_err_logits_noise": 2e-5,
             "kl_noise": 1e-9, "provenance": {"git": GIT}})
 
     def write_compare(self) -> None:
+        """The comparison files: ``f_sums`` split over the two query-position halves and
+        ``f_sums_head`` over the query heads in the shares ``F_HEAD``.  A neighbour draw
+        ``{"nb": sums, "block": sums}`` whose block value is the pair's block sums covers both heads
+        (its neighbour sums split as the others); one whose block value is ``F_HEAD[1]`` times them
+        (planted_truth) covers head 1 alone: head 1 holds its neighbour sums, head 0 other sums
+        that must not count."""
         sub, seeds = self.truth["subspace"], [int(s) for s in self.cfg.seeds]
-        records, sums = [], []
+        records, sums, heads = [], [], []
 
-        def add(kind, rank, draw, arms, pair, value):
+        def add(kind, rank, draw, arms, pair, value, head=None, covered=None):
+            """One record of ``value`` (sums xy, xx, yy over the query heads), split over the heads in
+            the shares F_HEAD, or with the per-head sums ``head`` [3, D_sub, Hq] (xy, xx, yy) as
+            given (``value`` their sum over the covered heads); f_sums holds the sums over all heads
+            split over the two halves."""
             a, b = (int(x) for x in pair.split("-")) if isinstance(pair, str) else (pair, pair)
-            xy, xx, yy = (np.asarray(value[k], dtype=np.float64) for k in ("xy", "xx", "yy"))
+            if head is None:
+                total = np.stack([np.asarray(value[k], dtype=np.float64) for k in ("xy", "xx", "yy")])   # [3, D_sub]
+                head = total[..., None] * np.asarray(F_HEAD)
+            else:
+                total = head.sum(axis=-1)
             if isinstance(pair, str) and pair in self.swap_pairs:
-                a, b, xx, yy = b, a, yy, xx
+                a, b, total, head = b, a, total[[0, 2, 1]], head[[0, 2, 1]]
             records.append({"kind": kind, "rank": rank, "draw": draw, "arm_a": arms[0], "seed_a": a, "arm_b": arms[1],
-                            "seed_b": b, "f": 0.9, "f_early": 0.9, "f_late": 0.9})
-            sums.append(np.stack([np.stack([0.25 * v, 0.75 * v]) for v in (xy, xx, yy)]))
+                            "seed_b": b, "f": 0.9, "f_early": 0.9, "f_late": 0.9, "covered_heads": covered})
+            sums.append(np.stack([np.stack([0.25 * t, 0.75 * t]) for t in total]))
+            heads.append(head)
+
+        def neighbor(pair, k, entry):
+            block = sub["block"].get(pair)
+            nb = [np.asarray(entry["nb"][key], dtype=np.float64) for key in ("xy", "xx", "yy")]
+            if block is None or all(np.array_equal(entry["block"][key], block[key]) for key in ("xy", "xx", "yy")):
+                return None, [0, 1]
+            assert all(np.array_equal(entry["block"][key], F_HEAD[1] * np.asarray(block[key])) for key in block), \
+                f"the writer cannot encode the neighbour draw {k} of {pair}: its block value is neither the pair's " \
+                "nor that of head 1"
+            other = (-2.0 * nb[0], 3.0 * nb[1], 0.5 * nb[2])           # head 0, not covered: must not count
+            return np.stack([np.stack([o, v], axis=-1) for o, v in zip(other, nb)]), [1]
 
         budget, path = "A2", {0: "A3", **PATH}
         for kind in ("block", "block_full"):
@@ -471,7 +597,8 @@ class Synthetic:
                 add(kind, None, None, (budget, budget), pair, v)
         for pair, draws in sub["neighbors"].items():
             for k in reversed(range(len(draws))):
-                add("neighbors", None, k, (budget, budget), pair, draws[k])
+                head, covered = neighbor(pair, k, draws[k])
+                add("neighbors", None, k, (budget, budget), pair, draws[k]["nb"], head, covered)
         for kind in ("path", "path_full"):
             for r, pairs in sub[kind].items():
                 for pair, v in pairs.items():
@@ -479,7 +606,7 @@ class Synthetic:
         for r, per_seed in sub["block_vs_path"].items():
             for s, v in per_seed.items():
                 add("block_vs_path", r, None, (budget, path[r]), int(s), v)
-        npz = _np_bytes(f_sums=np.stack(sums))
+        npz = _np_bytes(f_sums=np.stack(sums), f_sums_head=np.stack(heads))
         zsha = self.put(self.paths.compare_npz, npz)
         inputs = []
         for (arm, seed), w in sorted(self.weights_sha.items()):
@@ -488,8 +615,9 @@ class Synthetic:
         for (arm, seed), z in sorted(self.dec_sha.items()):
             if arm == "A2":
                 inputs.append({"seed": seed, "arm": arm, "file": "decompose_npz", "sha256": z})
-        self.put_json(self.paths.compare_json, {**self.stamp(), "seeds": seeds, "inputs": inputs, "missing": [],
-                                                "rejected": [], "compare_npz_sha256": zsha, "f_comparisons": records})
+        self.put_json(self.paths.compare_json, {**self.stamp(), "code_sha256": dict(CODE), "seeds": seeds,
+                                                "inputs": inputs, "missing": [], "rejected": [],
+                                                "compare_npz_sha256": zsha, "f_comparisons": records})
 
     def write_logs(self) -> None:
         gap = self.truth.get("training_gap")
@@ -520,9 +648,17 @@ class Synthetic:
                 if (arm, seed) not in self.eval_sha:
                     continue
                 self.put_json(self.paths.paircheck_json(seed, arm), {
-                    **self.stamp(), "weights_sha256": self.weights_sha[arm, seed],
-                    "eval_npz_sha256": self.eval_sha[arm, seed], "seed": seed, "arm": arm, "n_links": 6,
-                    "summary": {"n_classified": 6, "frac_shared_context": 0.5, "known_answer": {"passed": True}},
+                    **self.stamp(), "code_sha256": dict(CODE), "weights_sha256": self.weights_sha[arm, seed],
+                    "eval_npz_sha256": self.eval_sha[arm, seed], "links_sha256": LINKS_SHA, "seed": seed, "arm": arm,
+                    "n_links": 9, "n_no_pair": 1, "n_self_link": 2, "n_key_silent": 0,
+                    "links": {"chance_given_query": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, None, None, None],
+                              "chance": [0.05] * 6 + [None] * 3},
+                    "summary": {"n_classified": 6, "frac_shared_context": 0.5, "mean_chance_given_query": 0.35,
+                                "mean_chance": 0.05, "n_links_per_head": [4, 5], "n_classified_per_head": [3, 3],
+                                "by_class": {"dense_dense": {"n_links": 4, "frac_shared_context": 0.5},
+                                             "dense_sparse": {"n_links": 2, "frac_shared_context": 0.5},
+                                             "sparse_sparse": {"n_links": 0, "frac_shared_context": None}},
+                                "known_answer": {"passed": True}},
                     "skipped": {}})
 
     def write_calibration(self, name: str, passed=True, outside=False) -> None:
@@ -576,7 +712,11 @@ def assert_same(got, want, where: str = "bundle", rtol: float = 2e-6, atol: floa
 
 def planted_truth(n_docs: int = 12, **kw) -> dict:
     """The clear "Ja" of the rule tests with values that differ by seed and side wherever the
-    chain has a per-seed entry, a link without a total and the arms' objectives."""
+    chain has a per-seed entry, a link without a total and the arms' objectives; strong links
+    without positive mass (:func:`no_mass`, in every ``dc_den``); neighbour damage and dense
+    damage that differ by query head (``HEAD_NB``, ``HEAD_DENSE``), heads not covered in some
+    draws, a share of the damage without comparison set; F neighbour draws that cover one head
+    (every third draw: its block value is that of head 1, ``F_HEAD[1]`` times the pair's)."""
     truth = T.make_bundle(n_docs=n_docs, **kw)
     ch = truth["chain"]
     for a, v in ch["cap"].items():
@@ -596,12 +736,33 @@ def planted_truth(n_docs: int = 12, **kw) -> dict:
         for a in truth["links"]:
             truth["links"][a][s]["cancellation"] = truth["links"][a][s]["cancellation"].copy()
             truth["links"][a][s]["cancellation"][5] = np.nan
-    truth["neighbors"]["uncovered_share"] = np.array([0.0, 0.01, 0.02])[:len(truth["seeds"])]
+    S = len(truth["seeds"])
+    nb = truth["neighbors"]
+    nb["uncovered_share"] = np.array([0.0, 0.01, 0.02])[:S]
+    nb["uncovered_damage_share"] = np.array([0.0, 0.03, 0.05])[:S]
+    # per query head: the neighbour damage HEAD_NB times the layer value, head 0 not covered in every
+    # fourth draw (from draw 1), the damage of the dense blocks HEAD_DENSE times the layer value
+    nb["ka_damage_head"] = np.asarray(nb["ka_damage"])[..., None] * np.asarray(HEAD_NB)
+    nb["covered"] = np.ones(nb["ka_damage_head"].shape[:2] + (2,), dtype=bool)
+    nb["covered"][:, 1::4, 0] = False
+    nb["ka_dense_head"] = np.asarray(nb["ka_dense_head"]) * np.asarray(HEAD_DENSE)
+    # strong links without positive mass (no_mass): dc_den [S, 2, D] of every block
+    links = np.asarray(truth["blocks"]["A2"]["primary"]["dc_den"], dtype=np.float64)
+    for a, defs in truth["blocks"].items():
+        den = np.stack([links[None, :] - no_mass(int(s), len(links)) for s in truth["arms"][a]["seeds"]])
+        for blk in defs.values():
+            blk["dc_den"] = den.copy()
+    # F: every third neighbour draw covers query head 1 alone, its block value is that head's share
+    for pair, draws in truth["subspace"]["neighbors"].items():
+        block = truth["subspace"]["block"][pair]
+        truth["subspace"]["neighbors"][pair] = [
+            {"nb": e["nb"], "block": {key: F_HEAD[1] * np.asarray(v) for key, v in block.items()}} if k % 3 == 2 else e
+            for k, e in enumerate(draws)]
     return truth
 
 
 def expected_design(cfg) -> dict:
-    return {"cap": "A1", "budget": "A2", "budget_dense_start": "A2dense", "linear": "LIN", "alt_cap": "A1c5",
+    return {"kind": cfg.design.kind, "cap": "A1", "budget": "A2", "budget_dense_start": "A2dense", "linear": "LIN", "alt_cap": "A1c5",
             "alt_budget": "A2c5", "path": {0: "A3", **{r: a for r, a in PATH.items() if a in {x.name for x in cfg.arms}}},
             "capacity": {r: a for r, a in CAPACITY.items() if a in {x.name for x in cfg.arms}},
             "n_docs": cfg.data.eval_docs, "n_docs_subspace": T.N_SUB, "n_draws": T.N_DRAWS, "n_nb_f": 10,
@@ -657,20 +818,37 @@ def test_every_bundle_array_is_the_planted_one(planted):
         # readings the truth does not have are the window mean (the writer's constant value)
         for rd in set(b["arms"][a]["kl"]) - set(want["kl"]):
             assert_same(b["arms"][a]["kl"][rd], want["kl"]["primary"], f"arms[{a}].kl[{rd}]")
-    # blocks: every planted definition, stage order by name, dc_den shared by all
+    # blocks: every planted definition, stage order by name; dc_den [S, 2, D] = per side the
+    # credit over all neurons = the strong links with positive mass (no_mass subtracted)
     for a, defs in truth["blocks"].items():
         assert list(b["blocks"][a]) == [d["name"] for d in collect.definitions_of(syn.cfg)]
         for name, blk in defs.items():
             assert_same(b["blocks"][a][name]["n_dense"], blk["n_dense"], f"blocks[{a}][{name}].n_dense", rtol=0)
             assert_same(b["blocks"][a][name]["dc_num"], blk["dc_num"], f"blocks[{a}][{name}].dc_num", rtol=1e-5)
-            assert_same(b["blocks"][a][name]["dc_den"], blk["dc_den"], f"blocks[{a}][{name}].dc_den", rtol=0)
+            assert_same(b["blocks"][a][name]["dc_den"], blk["dc_den"], f"blocks[{a}][{name}].dc_den", rtol=1e-6)
             assert_same(b["blocks"][a][name]["kl_stage"], blk["kl_stage"], f"blocks[{a}][{name}].kl_stage")
-    # neighbours: raw draws minus the intact mean, stages by name
-    assert_same(b["neighbors"]["ka_damage"], truth["neighbors"]["ka_damage"], "neighbors.ka_damage", atol=2e-8)
-    assert_same(b["neighbors"]["uncovered_share"], truth["neighbors"]["uncovered_share"], "neighbors.uncovered")
-    # F sums: both query-position halves, the swapped pair 0-2 restored, draws in order
+    assert b["blocks"]["A2"]["primary"]["dc_den"].shape == (3, 2, syn.D)
+    den = b["blocks"]["A2"]["primary"]["dc_den"]
+    assert np.allclose(den[1, 0], syn.den - no_mass(1, syn.D)[0]) and not np.allclose(den[1, 0], den[1, 1])
+    # neighbours: raw draws minus the intact mean, stages by name; per query head minus the head's
+    # intact mean, the dense blocks' damage per head, the covered heads and both shares
+    nb, want = b["neighbors"], truth["neighbors"]
+    assert_same(nb["ka_damage"], want["ka_damage"], "neighbors.ka_damage", atol=2e-8)
+    assert_same(nb["ka_damage_head"], want["ka_damage_head"], "neighbors.ka_damage_head", atol=4e-8)
+    assert nb["covered"].dtype == np.bool_ and np.array_equal(nb["covered"], want["covered"])
+    assert not nb["covered"][:, 1, 0].any() and nb["covered"][:, 0].all()
+    assert_same(nb["ka_dense_head"], want["ka_dense_head"], "neighbors.ka_dense_head", atol=4e-8)
+    assert not np.allclose(nb["ka_dense_head"][:, :, 0], nb["ka_dense_head"][:, :, 1])
+    assert_same(nb["uncovered_share"], want["uncovered_share"], "neighbors.uncovered")
+    assert_same(nb["uncovered_damage_share"], want["uncovered_damage_share"], "neighbors.uncovered_damage_share")
+    # F sums: both query-position halves, the swapped pair 0-2 restored, draws in order; a neighbour
+    # draw holds its sums and the block's over the heads it covers (draw 2: head 1 alone)
     assert_same(b["subspace"], truth["subspace"], "subspace", rtol=1e-12)
     assert sorted(b["subspace"]["block"]) == ["0-1", "0-2", "1-2"]
+    for pair in ("0-1", "0-2"):
+        draw2, block = b["subspace"]["neighbors"][pair][2], truth["subspace"]["block"][pair]
+        np.testing.assert_array_equal(draw2["block"]["xx"], F_HEAD[1] * np.asarray(block["xx"]))
+        np.testing.assert_array_equal(draw2["nb"]["yy"], truth["subspace"]["neighbors"][pair][2]["nb"]["yy"])
     # links: cap arm and path arms, NaN cancellation where the total is 0
     assert sorted(b["links"]) == sorted(LINK_ARMS)
     assert_same(b["links"], truth["links"], "links", rtol=1e-6)
@@ -711,19 +889,39 @@ def test_tables_hold_the_planted_numbers(planted):
     assert a1["summary"]["KN"]["mean"] == pytest.approx(np.mean(kn), rel=1e-6)
     assert a1["summary"]["KN"]["sd"] == pytest.approx(np.std(kn, ddof=1), rel=1e-5)
     assert a1["summary"]["KN"]["n"] == 3
-    # dense credit as a share of all strong links next to the evaluation's own normalisation
-    side = a1["per_seed"][1]["credit_side"]["k"]
-    assert side["dense_credit_all_links"] == pytest.approx(truth["chain"]["cap"]["A1"]["dense_credit"][1, 1], rel=1e-5)
-    assert side["dense_credit_evaluation"] == 0.5
-    # E1 table: DC per seed and side = sum of dc_num over sum of dc_den
+    # dense credit over the links with positive mass next to the evaluation's own number, and the
+    # links without positive mass per side (section 3, "Credit")
+    for s in (0, 1, 2):
+        for j, side in enumerate(collect.SIDES):
+            row = a1["per_seed"][s]["credit_side"][side]
+            share = truth["chain"]["cap"]["A1"]["dense_credit"][s, j]
+            assert row["dense_credit_positive_mass"] == pytest.approx(share, rel=1e-5)
+            assert row["dense_credit_evaluation"] == pytest.approx(share, rel=1e-5)
+            assert row["n_links_no_mass"] == int(no_mass(s, syn.D)[j].sum())
+    assert a1["per_seed"][1]["credit_side"]["q"]["n_links_no_mass"] == 1
+    assert a1["per_seed"][2]["credit_side"]["k"]["n_links_no_mass"] == 3          # documents 3, 7, 11
+    # E1 table: DC per seed and side = sum of dc_num over the sum of dc_den of that side
     blk = tab["blocks"]["A2"]["thr10"][2]
-    want = truth["blocks"]["A2"]["thr10"]["dc_num"][2].sum(axis=1) / truth["blocks"]["A2"]["thr10"]["dc_den"].sum()
+    t10 = truth["blocks"]["A2"]["thr10"]
+    want = t10["dc_num"][2].sum(axis=1) / t10["dc_den"][2].sum(axis=1)
     assert [blk["dc"]["q"], blk["dc"]["k"]] == pytest.approx(want.tolist(), rel=1e-5)
     stage = truth["blocks"]["A2"]["thr10"]["kl_stage"]["KA"][2]
     assert blk["damage"]["KA"]["none"] == pytest.approx(float(np.mean(stage[1] - stage[0])), rel=1e-5)
     # parity table, paircheck summaries, logs
     assert tab["parity"]["A2"][1]["k"]["head_ratio_max"] == pytest.approx(truth["chain"]["budget"]["A2"]["head_ratio_max"][1, 1])
-    assert tab["paircheck"]["A1"][0]["n_classified"] == 6
+    pc = tab["paircheck"]["A1"][0]
+    assert pc["n_classified"] == 6 and pc["n_links"] == 9 and pc["mean_chance_given_query"] == 0.35
+    assert pc["excluded"] == {"no_pair": 1, "self_link": 2, "key_silent": 0}
+    assert pc["chance_given_query"][:2] == [0.1, 0.2] and pc["n_links_per_head"] == [4, 5]
+    assert pc["mean_chance"] == 0.05 and pc["by_class"]["dense_dense"]["n_links"] == 4
+    # the neighbour summary of the decomposition per seed
+    assert tab["neighbors"][2]["uncovered_damage_share"] == 0.05
+    assert tab["neighbors"][2]["uncovered_blocks"] == {"q": [], "k": [1]}
+    assert tab["neighbors"][1]["credit_ratio_mean"] == pytest.approx(0.91)
+    # the F records with the heads a neighbour draw covers
+    nb_rec = [e for e in tab["subspace"] if e["kind"] == "neighbors"]
+    assert {tuple(e["covered_heads"]) for e in nb_rec} == {(0, 1), (1,)}
+    assert all(e["covered_heads"] is None for e in tab["subspace"] if e["kind"] != "neighbors")
     assert tab["training_gap"] == res["bundle"]["training_gap"]
 
 
@@ -742,10 +940,11 @@ def test_exploratory_splits_by_hand(planted):
         want = (ka["A1"] - ka["A4r2"]) / (ka["A1"] - ka["A2"])
         assert row["recovery"]["A4r2"] == pytest.approx(want, rel=1e-4)
     # damage per head: per_head_attn primary/none minus intact; the planted none - intact at head h
-    # is the planted stage difference (spread cancels)
+    # is the planted stage difference times the head's share HEAD_DENSE[h] (spread cancels)
     stage = syn.truth["blocks"]["A2"]["primary"]["kl_stage"]["KA"]
     want = float(np.mean([(stage[i, 1] - stage[i, 0]).mean() for i in range(3)]))
-    assert hc["per_class"]["content"]["damage_none"] == pytest.approx(want, rel=1e-4)
+    assert hc["per_class"]["content"]["damage_none"] == pytest.approx(HEAD_DENSE[1] * want, rel=1e-4)
+    assert hc["per_class"]["positional"]["damage_none"] == pytest.approx(HEAD_DENSE[0] * want, rel=1e-4)
     # overlap: KN and KA of A1 and A2 without documents 3 and 7
     ov = ex["overlap"]
     assert ov["recorded"] and ov["docs"] == [3, 7] and ov["n_kept"] == 10
@@ -822,14 +1021,15 @@ def test_every_f_record_is_in_the_table_with_its_use(tmp_path):
 
 
 def rewrite_compare(syn: Synthetic, change):
-    """``change(records, sums)`` on the records of the comparison JSON and the rows of its
-    ``f_sums``; both files are written again, the JSON recording the new NPZ.  Returns what
-    ``change`` returns."""
+    """``change(records, sums, heads)`` on the records of the comparison JSON and the rows of its
+    ``f_sums`` and ``f_sums_head``; both files are written again, the JSON recording the new NPZ.
+    Returns what ``change`` returns."""
     cj = json.loads(syn.paths.compare_json.read_text())
     with np.load(syn.paths.compare_npz) as z:
-        sums = list(z["f_sums"])
-    out = change(cj["f_comparisons"], sums)
-    cj["compare_npz_sha256"] = syn.put(syn.paths.compare_npz, _np_bytes(f_sums=np.stack(sums)))
+        sums, heads = list(z["f_sums"]), list(z["f_sums_head"])
+    out = change(cj["f_comparisons"], sums, heads)
+    cj["compare_npz_sha256"] = syn.put(syn.paths.compare_npz, _np_bytes(f_sums=np.stack(sums),
+                                                                         f_sums_head=np.stack(heads)))
     syn.put_json(syn.paths.compare_json, cj)
     return out
 
@@ -837,10 +1037,11 @@ def rewrite_compare(syn: Synthetic, change):
 def test_f_records_that_cannot_be_used_are_marked(tmp_path):
     syn = write_world(tmp_path)
 
-    def change(records, sums):
+    def change(records, sums, heads):
         first = [i for i, r in enumerate(records) if r["kind"] == "block"][0]
         records.append(dict(records[first]))                     # the same comparison twice
         sums.append(sums[first])
+        heads.append(heads[first])
         path = [i for i, r in enumerate(records) if r["kind"] == "path" and r["rank"] == 4][1]
         records[path]["arm_b"] = "A4r8"                           # the arm of another rank
         nb = [i for i, r in enumerate(records) if r["kind"] == "neighbors"][0]
@@ -1115,11 +1316,14 @@ def test_a_damaged_npz_member_makes_the_run_unusable(tmp_path):
 
 def test_dense_credit_and_parity_by_hand(tmp_path):
     """Numbers set by hand in the files (not through the writer's inversion of the formulas):
-    the dense credit of A1 is the credit on neurons with offset-0 rate >= 0.2 over all strong links
-    (section 3: averaged over all strong links of the layer, links without credit included); the
-    parity of A2 against A1 (section 6, "Budget-Parität") is the ratio of active neurons per token
-    on the held-out stream (rate_mean * n_neurons), the largest ratio of a head's rate to its
-    budget, and the ratio of the summed offset-0 rates on the evaluation documents."""
+    the dense credit of A1 is the credit on neurons with offset-0 rate >= 0.2 over the strong
+    links with positive mass on the side (section 3, "Credit": the credit of a link sums to 1 over
+    the neurons; "Ein Link ohne positive Masse auf einer Seite zählt für deren Mittel nicht"), so
+    over the sum of the credit over all neurons, 8 here; the links without positive mass are the
+    rest of the strong links.  The parity of A2 against A1 (section 6, "Budget-Parität") is the
+    ratio of active neurons per token on the held-out stream (rate_mean * n_neurons), the largest
+    ratio of a head's rate to its budget, and the ratio of the summed offset-0 rates on the
+    evaluation documents."""
     syn = write_world(tmp_path)
     Hq = syn.Hq
     rate = np.full((Hq, M_NEURONS), 0.015625, dtype=np.float32)          # 1/64, not dense
@@ -1149,7 +1353,7 @@ def test_dense_credit_and_parity_by_hand(tmp_path):
     assert res["problems"] == ["A1, Seed 0: runs/syn/seed0/paircheck/A1.json passt nicht (andere Auswertung); nicht "
                                "gezeigt."]
     chain = res["bundle"]["chain"]
-    assert chain["cap"]["A1"]["dense_credit"][0, 0] == pytest.approx(3.0 / n_links, rel=1e-12)
+    assert chain["cap"]["A1"]["dense_credit"][0, 0] == pytest.approx(3.0 / 8.0, rel=1e-12)
     assert n_links > 8                       # the credit of the 8.0 does not fill the links: some carry none
     parity = chain["budget"]["A2"]
     assert parity["active_ratio_stream"][0, 0] == pytest.approx(1.0625, rel=1e-12)       # 0.06640625 / 0.0625
@@ -1157,7 +1361,8 @@ def test_dense_credit_and_parity_by_hand(tmp_path):
     # 21 neurons at 1/64, 0.1875, 0.25 and 0.5
     assert parity["active_ratio_eval"][0, 0] == pytest.approx(a2_rate_sum / 1.265625, rel=1e-12)
     side = res["tables"]["arms"]["A1"]["per_seed"][0]["credit_side"]["q"]
-    assert side["dense_credit_all_links"] == pytest.approx(3.0 / n_links, rel=1e-12)
+    assert side["dense_credit_positive_mass"] == pytest.approx(3.0 / 8.0, rel=1e-12)
+    assert side["n_links_no_mass"] == n_links - 8
     assert res["tables"]["parity"]["A2"][0]["q"]["head_ratio_max"] == pytest.approx(1.125, rel=1e-12)
 
 
@@ -1260,10 +1465,431 @@ def test_planted_worlds_give_their_verdict_through_the_files(tmp_path, _blas, wo
     b = res["bundle"]
     for a, want in truth["arms"].items():
         assert_same(b["arms"][a]["kl"], want["kl"], f"arms[{a}].kl")
-    assert_same(b["blocks"], truth["blocks"], "blocks", rtol=1e-5)
+    # the factory's dc_den [D] (every link has positive mass) is collect's [S, 2, D] for every seed and side
+    blocks = {a: {name: {**blk, "dc_den": np.broadcast_to(blk["dc_den"], (len(truth["arms"][a]["seeds"]), 2,
+                                                                         len(blk["dc_den"])))}
+                  for name, blk in defs.items()} for a, defs in truth["blocks"].items()}
+    assert_same(b["blocks"], blocks, "blocks", rtol=1e-5)
     assert_same(b["subspace"], truth["subspace"], "subspace", rtol=1e-12)
     out = endpoints.analyse(b, reps=4000, reps_median=500)
     assert out["verdict"] == verdict, T.brief(out)
     assert out["notes"] == []
     assert out["input_problems"] == []
 
+
+# =========================================================================== wave 2b: stamps, links, code, plan
+def test_a_diverged_run_did_not_run(tmp_path):
+    """The training records a diverged arm in its meta.json (``diverged``: step and error) and
+    keeps no weights of it, so there is no evaluation either: the run is named as diverged and
+    counts as not run; its missing files are not named besides."""
+    syn = write_world(tmp_path)
+    record(syn, syn.paths.arm_meta(1, "A3"), diverged={"step": 37, "error": "loss is NaN"})
+    for path in (syn.paths.weights(1, "A3"), syn.paths.eval_json(1, "A3"), syn.paths.eval_npz(1, "A3")):
+        path.unlink()
+    res = collect.collect(syn.cfg, tmp_path)
+    b = res["bundle"]
+    assert "A3" not in b["arms"] and b["design"]["planned"]["A3"] == [0, 1, 2]
+    assert [p for p in res["problems"] if "A3, Seed 1" in p] == [
+        "A3, Seed 1: Lauf divergiert bei Schritt 37: loss is NaN; der Lauf gilt als nicht gelaufen."]
+    assert not any("fehlt" in p and "seed1" in p and "A3" in p for p in res["problems"]), res["problems"]
+    assert res["tables"]["runs"]["A3"]["usable"] == [0, 2]
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda sc: {k: v for k, v in sc.items() if k not in ("experiment", "config_sha256", "pool_sha256",
+                                                            "pool_fingerprint")},
+     "runs/syn/selfcheck.json trägt den Stempel der Sitzung nicht (es fehlen experiment, config_sha256, "
+     "pool_sha256); die Prüfung des Adapters ist keiner Sitzung dieser Konfiguration zuzuordnen."),
+    (lambda sc: {**sc, "config_sha256": "1" * 64},
+     "runs/syn/selfcheck.json trägt den Stempel einer anderen Sitzung (config_sha256 anders); die Prüfung des "
+     "Adapters gehört nicht zu dieser Konfiguration."),
+    (lambda sc: {**sc, "experiment": "calib"},
+     "runs/syn/selfcheck.json trägt den Stempel einer anderen Sitzung (experiment anders); die Prüfung des "
+     "Adapters gehört nicht zu dieser Konfiguration."),
+    (lambda sc: {**sc, "pool_sha256": {**POOL_SHA, "eval": "9" * 64}},
+     "die Ergebnisdateien stammen aus verschiedenen Token-Pools (pool_sha256)."),
+], ids=["without_stamp", "other_config", "other_experiment", "other_pool"])
+def test_the_self_check_carries_the_stamp_of_the_session(tmp_path, change, reason):
+    """selfcheck.json is a stamped file of the data check (session.run_self_check writes the
+    session's stamp into it): without the stamp, or with another session's, the check "Daten"
+    fails; its numbers are still read."""
+    syn = write_world(tmp_path)
+    syn.put_json(syn.paths.selfcheck_json, change(json.loads(syn.paths.selfcheck_json.read_text())))
+    res = collect.collect(syn.cfg, tmp_path)
+    ch = res["bundle"]["chain"]
+    assert ch["data_ok"] is False and reason in res["tables"]["data_check"]["reasons"], res["tables"]["data_check"]
+    assert f"Datenprüfung: {reason}" in res["problems"]
+    assert ch["adapter_kl"] == syn.truth["chain"]["adapter_kl"]
+
+
+def test_strong_links_of_another_evaluation_are_not_used(tmp_path):
+    """The strong links of every ReLU evaluation must be those of baselines.json
+    (``links_sha256``): otherwise the run's dense credit, its denominator of DC and its link
+    records are not used (NaN, absent); its other numbers are."""
+    syn = write_world(tmp_path)
+    record(syn, syn.paths.eval_json(1, "A3"), links_sha256="d" * 64)
+    record(syn, syn.paths.eval_json(2, "A2"), links_sha256=None)
+    res = collect.collect(syn.cfg, tmp_path)
+    b = res["bundle"]
+    assert b["arms"]["A3"]["seeds"] == b["arms"]["A2"]["seeds"] == [0, 1, 2]
+    cap = b["chain"]["cap"]["A3"]["dense_credit"]
+    assert np.isnan(cap[1]).all() and np.isfinite(cap[[0, 2]]).all()
+    assert sorted(b["links"]["A3"]) == [0, 2] and sorted(b["links"]["A1"]) == [0, 1, 2]
+    for blk in b["blocks"]["A2"].values():
+        assert np.isnan(blk["dc_den"][2]).all() and np.isfinite(blk["dc_den"][:2]).all()
+    side = res["tables"]["arms"]["A3"]["per_seed"][1]["credit_side"]["q"]
+    assert math.isnan(side["dense_credit_positive_mass"])
+    tail = "; dichter Kredit, Nenner von DC und Link-Datensätze dieses Laufs werden nicht verwendet."
+    assert ("A3, Seed 1: die Auswertung wurde auf anderen starken Links gerechnet als baselines.json (links_sha256)"
+            + tail) in res["problems"]
+    assert "A2, Seed 2: die Auswertung hält ihre starken Links nicht fest (links_sha256)" + tail in res["problems"]
+
+
+def test_results_computed_with_other_code_are_named_not_excluded(tmp_path):
+    """Every result JSON that records the SHA-256 of a module (``code_sha256``) must record the
+    same one: a disagreement is named with the modules and files, and nothing is excluded."""
+    syn = write_world(tmp_path)
+    record(syn, syn.paths.eval_json(2, "K1"), code_sha256={**CODE, "dauerfeuer.evaluate": "3" * 64})
+    res = collect.collect(syn.cfg, tmp_path)
+    b = res["bundle"]
+    assert b["arms"]["K1"]["seeds"] == [0, 1, 2] and b["chain"]["data_ok"] is True
+    named = [p for p in res["problems"] if "code_sha256" in p]
+    assert len(named) == 1 and "dauerfeuer.credit" not in named[0]
+    assert named[0].startswith("Die Ergebnisdateien wurden mit verschiedenem Code berechnet (code_sha256): "
+                               "dauerfeuer.evaluate: 111111111111 in runs/syn/compare/")
+    assert named[0].endswith("; 333333333333 in runs/syn/seed2/eval/K1.json. Die Werte werden trotzdem verwendet.")
+
+
+@pytest.mark.parametrize("rate_head, target, want, named", [
+    ([0.0, 0.05], [0.0, 0.0625], 0.8, False),            # budget 0, rate 0: 0 / 0 = 0, the head is at parity
+    ([0.01, 0.05], [0.0, 0.0625], math.inf, True),       # a head fires over a budget of 0: the parity breaks
+    ([0.2, "NaN"], [0.1, 0.1], math.nan, False),          # an unknown head leaves the largest ratio unknown
+], ids=["budget_0_rate_0", "budget_0_rate_positive", "unknown_head"])
+def test_head_ratio_of_the_parity_with_a_budget_of_zero(tmp_path, rate_head, target, want, named):
+    """Section 6, "Budget-Parität", "je Head und Seite höchstens 110 % seines Budgets": the
+    largest ratio of a head's held-out rate to its budget, with ``x / 0 = inf`` for ``x > 0``
+    and ``0 / 0 = 0`` (the convention of train and pilot); +inf wherever a head is +inf, NaN
+    wherever a head is unknown, whatever the order of the heads."""
+    syn = write_world(tmp_path)
+    meta = json.loads(syn.paths.arm_meta(1, "A2").read_text())
+    meta["heldout_rates"]["k"]["rate_head"] = rate_head
+    meta["budget"]["k"]["target"] = target
+    syn.put_json(syn.paths.arm_meta(1, "A2"), meta)
+    res = collect.collect(syn.cfg, tmp_path)
+    got = res["bundle"]["chain"]["budget"]["A2"]["head_ratio_max"]
+    if math.isnan(want):
+        assert math.isnan(got[1, 1])
+    else:
+        assert got[1, 1] == pytest.approx(want, rel=1e-15)
+    assert np.isfinite(np.delete(got.ravel(), 3)).all()
+    problem = "A2: ein Head feuert, obwohl sein Budget 0 ist (Verhältnis unendlich); die Budget-Parität hält nicht."
+    assert (problem in res["problems"]) is named
+
+
+def test_a_side_on_which_the_budget_source_is_silent_breaks_the_parity(tmp_path):
+    """Section 6, "Budget-Parität": "A2 hat in jedem Seed je Seite höchstens 102 % der aktiven
+    Neuronen pro Token von A1".  On a side on which A1 has no active neuron on the held-out stream
+    (``rate_mean`` 0) while A2 and A2dense (both budgeted from A1) have some, the ratio is
+    x / 0 = inf (the convention of train and pilot): it is named, and the rule reads the parity as
+    not held ("widerlegt"), not as unknown.  The heads stay at their budgets; A2c5 (budgeted from
+    A1c5) is not touched."""
+    syn = write_world(tmp_path)
+    meta = json.loads(syn.paths.arm_meta(1, "A1").read_text())
+    meta["heldout_rates"]["k"]["rate_mean"] = 0.0
+    syn.put_json(syn.paths.arm_meta(1, "A1"), meta)
+    res = collect.collect(syn.cfg, tmp_path)
+    budget = res["bundle"]["chain"]["budget"]
+    for arm in ("A2", "A2dense"):
+        stream = budget[arm]["active_ratio_stream"]
+        assert stream[1, 1] == math.inf and np.isfinite(np.delete(stream.ravel(), 3)).all()
+        assert np.isfinite(budget[arm]["head_ratio_max"]).all() and np.isfinite(budget[arm]["active_ratio_eval"]).all()
+        assert (f"{arm}: die Budgetquelle A1 hat auf dem zurückgehaltenen Strom keine aktiven Neuronen, {arm} schon "
+                "(Seed 1, Seite k; Verhältnis unendlich); die Budget-Parität hält nicht.") in res["problems"]
+    assert np.isfinite(budget["A2c5"]["active_ratio_stream"]).all()
+    assert not any("Budget 0" in p or "A2c5:" in p for p in res["problems"]), res["problems"]
+    prepared = endpoints.prepare(res["bundle"])
+    assert endpoints.parity_ok(prepared, "A2") is False and endpoints.parity_ok(prepared, "A2dense") is False
+    assert endpoints.chain_states(prepared)[0]["budget_parity"] == "fail"
+
+
+def test_more_links_with_positive_mass_than_strong_links_is_named(tmp_path):
+    """The credit of a link sums to 1 over the neurons of a side (section 3, "Credit"), so the
+    links with positive mass are at most the strong links: credit that sums to more is named."""
+    syn = write_world(tmp_path)
+    with np.load(syn.paths.eval_npz(0, "K2")) as z:
+        n_links = int(z["n_links_doc_head"].astype(np.int64).sum())
+        with_mass = 2.0 * float(z["credit_q_doc"].astype(np.float64).sum())
+
+    def double(arrays):
+        arrays["credit_q_doc"] = arrays["credit_q_doc"] * np.float32(2.0)
+    record(syn, syn.paths.eval_json(0, "K2"), npz_sha256=rewrite_npz(syn, syn.paths.eval_npz(0, "K2"), double))
+    assert with_mass > n_links + 1e-3
+    res = collect.collect(syn.cfg, tmp_path)
+    assert (f"K2, Seed 0: auf der Seite q haben {with_mass:.6g} Links positive Masse, mehr als die {n_links} starken "
+            "Links; die Summe des Credits je Link ist nicht 1.") in res["problems"]
+    assert not any("Seite k haben" in p for p in res["problems"])
+
+
+@pytest.mark.parametrize("what", ["covered", "damage_share_null", "damage_share_absent", "damage_share_outside"])
+def test_missing_neighbour_inputs_of_the_decomposition_are_named(tmp_path, what):
+    """The neighbour draws per query head need ``nb_covered_head`` [n_draws, Hq] (bool) and the
+    share of the dense blocks' damage without comparison set; without them the per-head arrays,
+    or the share of that seed, are missing (the rule names it), and so is said here."""
+    syn = write_world(tmp_path)
+    reason = "no query head has a positive damage S_h of the dense removal: the denominator is 0"
+    if what == "covered":
+        def drop(arrays):
+            del arrays["nb_covered_head"]
+        record(syn, syn.paths.decompose_json(1, "A2"),
+               npz_sha256=rewrite_npz(syn, syn.paths.decompose_npz(1, "A2"), drop))
+    else:
+        dj = json.loads(syn.paths.decompose_json(1, "A2").read_text())
+        if what == "damage_share_null":
+            dj["neighbors"]["uncovered_damage_share"] = None
+            dj["skipped"] = {"neighbors/damage": reason}
+        elif what == "damage_share_absent":
+            del dj["neighbors"]["uncovered_damage_share"]
+        else:
+            dj["neighbors"]["uncovered_damage_share"] = 1.5
+        syn.put_json(syn.paths.decompose_json(1, "A2"), dj)
+    res = collect.collect(syn.cfg, tmp_path)
+    nb = res["bundle"]["neighbors"]
+    want = {"covered": "A2, Seed 1: der Zerlegung fehlt, welche Heads in den Nachbarziehungen abgedeckt sind "
+                       f"(nb_covered_head [{T.N_DRAWS}, 2], bool); die Nachbarkontrolle je Head fehlt.",
+            "damage_share_null": "A2, Seed 1: die Zerlegung hält keinen Anteil des Schadens ohne Vergleichsmenge fest "
+                                 f"(uncovered_damage_share ist null): {reason}.",
+            "damage_share_absent": "A2, Seed 1: der Zerlegung fehlt der Anteil des Schadens ohne Vergleichsmenge "
+                                   "(uncovered_damage_share).",
+            "damage_share_outside": "A2, Seed 1: der Anteil des Schadens ohne Vergleichsmenge der Zerlegung ist 1.5, "
+                                    "kein Anteil zwischen 0 und 1 (uncovered_damage_share); er gilt als unbekannt."}[what]
+    assert want in res["problems"], res["problems"]
+    planted = np.asarray(syn.truth["neighbors"]["uncovered_damage_share"])
+    if what == "covered":
+        assert "covered" not in nb and "ka_damage_head" in nb and "ka_dense_head" in nb
+        np.testing.assert_array_equal(nb["uncovered_damage_share"], planted)
+    else:
+        np.testing.assert_array_equal(nb["covered"], syn.truth["neighbors"]["covered"])
+        assert math.isnan(nb["uncovered_damage_share"][1])
+        np.testing.assert_array_equal(nb["uncovered_damage_share"][[0, 2]], planted[[0, 2]])
+
+
+def without_primary_block(syn: Synthetic, seed: int, decomposition: dict) -> None:
+    """Seed ``seed`` of A2 without a dense neuron under the primary definition: every offset-0 rate
+    of 0.2 or more is lowered to 0.15 in the evaluation, the decomposition's masks follow the rates
+    (the definitions above 0.15 lose every neuron and hold the intact arm's values at every stage:
+    nothing was removed), and its JSON gets ``decomposition`` merged in; every file that names the
+    changed files by hash follows."""
+    def lower(arrays):
+        for s in collect.SIDES:
+            arrays[f"rate_{s}"][0][arrays[f"rate_{s}"][0] >= 0.2] = 0.15
+    esha = rewrite_npz(syn, syn.paths.eval_npz(seed, "A2"), lower)
+    record(syn, syn.paths.eval_json(seed, "A2"), npz_sha256=esha)
+    defs = collect.definitions_of(syn.cfg)
+
+    def no_block(arrays):
+        intact = list(syn.stage_names).index("intact")
+        for i, d in enumerate(defs):
+            if d["source"] == "offset:0" and d["tau"] > 0.15:
+                arrays["dense_mask_q"][i] = arrays["dense_mask_k"][i] = False
+                for key in ("kl_next_doc", "kl_attn_doc_head"):
+                    arrays[key][i] = arrays[key][i][:, intact:intact + 1].copy()
+    zsha = rewrite_npz(syn, syn.paths.decompose_npz(seed, "A2"), no_block)
+    dj = json.loads(syn.paths.decompose_json(seed, "A2").read_text())
+    dj.update(eval_npz_sha256=esha, npz_sha256=zsha)
+    for key, value in decomposition.items():
+        dj[key] = {**dj.get(key, {}), **value} if isinstance(value, dict) else value
+    syn.put_json(syn.paths.decompose_json(seed, "A2"), dj)
+    pj = json.loads(syn.paths.paircheck_json(seed, "A2").read_text())
+    pj["eval_npz_sha256"] = esha
+    syn.put_json(syn.paths.paircheck_json(seed, "A2"), pj)
+    cj = json.loads(syn.paths.compare_json.read_text())
+    for item in cj["inputs"]:
+        if (item["arm"], item["seed"], item["file"]) == ("A2", seed, "decompose_npz"):
+            item["sha256"] = zsha
+    syn.put_json(syn.paths.compare_json, cj)
+
+
+def test_a_seed_without_a_dense_block_records_its_shares_without_comparison_set_as_unknown(tmp_path):
+    """The decomposition records the shares without comparison set of a seed whose primary
+    definition has no dense neuron as unknown by design (``uncovered_share`` NaN,
+    ``uncovered_damage_share`` null, ``skipped["neighbors"]``): that seed has no block, and the rule
+    reads the shares only for the seeds with a block (section 6, "Nachbarn": "Fehlt eine dieser
+    Angaben für einen Seed mit Block, ist die Spezifität nicht prüfbar").  Seed 1 of A2 without a
+    dense neuron: both shares are NaN, nothing is named.  The same null for a seed with a block is
+    named (:func:`test_missing_neighbour_inputs_of_the_decomposition_are_named`), and so is a share
+    that is absent or outside [0, 1] for a seed without one (a file of another form)."""
+    syn = write_world(tmp_path)
+    no_neighbours = {"neighbors": {"uncovered_share": math.nan, "uncovered_damage_share": None},
+                     "skipped": {"neighbors": "no dense neuron under the primary definition"}}
+    without_primary_block(syn, 1, no_neighbours)
+    res = collect.collect(syn.cfg, tmp_path)
+    assert res["problems"] == []
+    b = res["bundle"]
+    assert b["blocks"]["A2"]["primary"]["n_dense"][1].tolist() == [0, 0]
+    assert b["blocks"]["A2"]["primary"]["n_dense"][[0, 2]].min() > 0
+    nb = b["neighbors"]
+    for key in ("uncovered_share", "uncovered_damage_share"):
+        assert math.isnan(nb[key][1])
+        np.testing.assert_array_equal(nb[key][[0, 2]], np.asarray(syn.truth["neighbors"][key])[[0, 2]])
+    # another form of the file is named whether or not the seed has a block
+    for share, problem in ((1.5, "A2, Seed 1: der Anteil des Schadens ohne Vergleichsmenge der Zerlegung ist 1.5, "
+                                 "kein Anteil zwischen 0 und 1 (uncovered_damage_share); er gilt als unbekannt."),
+                           (None, "A2, Seed 1: der Zerlegung fehlt der Anteil des Schadens ohne Vergleichsmenge "
+                                  "(uncovered_damage_share).")):
+        dj = json.loads(syn.paths.decompose_json(1, "A2").read_text())
+        if share is None:
+            del dj["neighbors"]["uncovered_damage_share"]
+        else:
+            dj["neighbors"]["uncovered_damage_share"] = share
+        syn.put_json(syn.paths.decompose_json(1, "A2"), dj)
+        got = collect.collect(syn.cfg, tmp_path)
+        assert got["problems"] == [problem]
+        assert math.isnan(got["bundle"]["neighbors"]["uncovered_damage_share"][1])
+
+
+def test_neighbour_values_of_f_without_their_heads_are_unknown(tmp_path):
+    """A neighbour value of F is computed over the heads its record lists as covered, from
+    ``f_sums_head``: a record without valid covered heads gives an unknown value (and a problem);
+    a comparison file without ``f_sums_head`` gives no neighbour value at all (named once); the
+    other comparisons stay."""
+    syn = write_world(tmp_path)
+
+    def change(records, sums, heads):
+        i = next(i for i, r in enumerate(records) if r["kind"] == "neighbors" and r["draw"] == 4
+                 and {r["seed_a"], r["seed_b"]} == {0, 1})
+        records[i]["covered_heads"] = [1, 1]
+        return i
+    i = rewrite_compare(syn, change)
+    res = collect.collect(syn.cfg, tmp_path)
+    values = res["bundle"]["subspace"]["neighbors"]["0-1"]
+    assert values[4] is None and all(v is not None for k, v in enumerate(values) if k != 4)
+    assert (f"Vergleich F Nr. {i} (Nachbarn, Ziehung 4, Seeds 0/1): die Ziehung nennt keine gültigen abgedeckten "
+            "Heads (covered_heads = [1, 1]); ihr Wert ist unbekannt.") in res["problems"]
+    cj = json.loads(syn.paths.compare_json.read_text())
+    with np.load(syn.paths.compare_npz) as z:
+        f_sums = z["f_sums"]
+    cj["compare_npz_sha256"] = syn.put(syn.paths.compare_npz, _np_bytes(f_sums=f_sums))
+    syn.put_json(syn.paths.compare_json, cj)
+    res = collect.collect(syn.cfg, tmp_path)
+    sub = res["bundle"]["subspace"]
+    assert all(v is None for values in sub["neighbors"].values() for v in values)
+    assert sorted(sub["neighbors"]) == sorted(sub["block"]) == ["0-1", "0-2", "1-2"]
+    rel = syn.paths.compare_npz.relative_to(tmp_path).as_posix()
+    assert [p for p in res["problems"] if "f_sums_head" in p or "covered_heads" in p] == [
+        f"{rel}: f_sums_head fehlt; die Werte der Nachbarziehungen (F über die abgedeckten Heads) sind unbekannt."]
+
+
+def test_a_seed_subset_is_collected_against_the_full_config(tmp_path):
+    """Section 13: the seeds that ran first are evaluated before the others.  The files carry
+    the stamp of the whole config, against which they are checked; the bundle holds the subset's
+    seeds (in config order), and every arm is planned for its planned seeds among them."""
+    cfg = syn_cfg(arm_seeds={"A1c5": [0], "A2c5": [0]})
+    truth = planted_truth()
+    Synthetic(tmp_path, cfg, truth).write()
+    res = collect.collect(cfg, tmp_path, seeds=[2, 0])
+    assert res["problems"] == []
+    b = res["bundle"]
+    assert b["seeds"] == [0, 2] and b["chain"]["data_ok"] is True
+    want = {a.name: ([0] if a.name in ("A1c5", "A2c5") else [0, 2]) for a in cfg.arms}
+    assert b["design"]["planned"] == want and b["design"]["kind"] == "main_grid"
+    for arm, entry in b["arms"].items():
+        assert entry["seeds"] == want[arm], arm
+        rows = [truth["arms"][arm]["seeds"].index(s) for s in want[arm]]
+        assert_same(entry["kl"]["primary"], {m: np.asarray(v)[rows] for m, v in truth["arms"][arm]["kl"]["primary"].items()},
+                    f"arms[{arm}]")
+    assert sorted(b["subspace"]["block"]) == ["0-2"] and sorted(b["subspace"]["block_vs_path"][2]) == [0, 2]
+    assert b["neighbors"]["ka_damage_head"].shape[0] == 2
+    assert endpoints.cuts_not_allowed(b["design"], b["seeds"]) == []
+    assert collect.subset_seeds(cfg, None) == [0, 1, 2] and collect.subset_seeds(cfg, [2, 1]) == [1, 2]
+    for bad, match in (([], "empty or names a seed twice"), ([1, 1], "empty or names a seed twice"),
+                       ([0, 5], r"names the seeds \[5\], which the config does not have")):
+        with pytest.raises(ValueError, match=match):
+            collect.collect(cfg, tmp_path, seeds=bad)
+
+
+def test_a_seed_subset_without_a_seed_of_the_5_percent_pair_leaves_the_pair_out(tmp_path):
+    """The configuration cuts the 5 % pair to seed 0 (section 12, cut 1); the subset 1, 2 holds no
+    seed of it.  There the pair is planned for no seed: neither arm nor its block enters the bundle
+    and nothing is named missing, while ``full_plan`` keeps the plan of the whole configuration, in
+    which the cut is one that section 12 allows.  The arms of the subset are those of the plant."""
+    cfg = syn_cfg(arm_seeds={"A1c5": [0], "A2c5": [0]})
+    truth = planted_truth()
+    Synthetic(tmp_path, cfg, truth).write()
+    res = collect.collect(cfg, tmp_path, seeds=[2, 1])
+    assert res["problems"] == []
+    b = res["bundle"]
+    pair = ("A1c5", "A2c5")
+    assert b["seeds"] == [1, 2] and b["chain"]["data_ok"] is True
+    assert b["design"]["planned"] == {a.name: [1, 2] for a in cfg.arms if a.name not in pair}
+    assert b["design"]["full_plan"] == {"seeds": [0, 1, 2], "planned": collect.design_of(cfg)["planned"]}
+    assert sorted(b["arms"]) == sorted(b["design"]["planned"]) and "A2c5" not in b["blocks"]
+    assert not any(a in b["chain"][part] for a in pair for part in ("cap", "budget", "noise_arm", "credit_arith"))
+    for arm, entry in b["arms"].items():
+        assert_same(entry["kl"]["primary"], {m: np.asarray(v)[[1, 2]] for m, v in truth["arms"][arm]["kl"]["primary"].items()},
+                    f"arms[{arm}]")
+    for arm in pair:
+        assert res["tables"]["runs"][arm] == {**res["tables"]["runs"][arm], "planned": [], "usable": [], "in_bundle": False}
+    assert endpoints.cuts_not_allowed(b["design"], b["seeds"]) == []
+    plan = endpoints.plan_record(endpoints.prepare(b))
+    assert (plan["not_allowed"], plan["one_seed_pair"], plan["without_results"]) == ([], False, [])
+
+
+def test_the_design_of_a_seed_subset_carries_the_plan_of_the_whole_config():
+    """Section 12 judges the plan of the configuration, also in the report of a seed subset
+    (section 13).  A configuration with the seeds 0 to 4 cuts the 5 % pair to seed 3 ("A1c5 und
+    A2c5 auf einen Seed"): the design of the subset 0, 1, 2 plans neither arm of the pair, and
+    ``full_plan`` holds the seeds and the plan of the whole configuration, so the cut is one that
+    section 12 allows.  The design of every seed (in any order) is the full design, without
+    ``full_plan``."""
+    cfg = syn_cfg(seeds=(0, 1, 2, 3, 4), arm_seeds={"A1c5": [3], "A2c5": [3]})
+    every = [0, 1, 2, 3, 4]
+    full = {a.name: ([3] if a.name in ("A1c5", "A2c5") else every) for a in cfg.arms}
+    for seeds in (None, every, [4, 0, 3, 2, 1]):
+        design = collect.design_of(cfg, seeds=seeds)
+        assert "full_plan" not in design and design["planned"] == full
+        assert endpoints.cuts_not_allowed(design, every) == []
+    sub = collect.design_of(cfg, seeds=[2, 0, 1])
+    assert sub["planned"] == {a: [0, 1, 2] for a in full if a not in ("A1c5", "A2c5")}
+    assert sub["full_plan"] == {"seeds": every, "planned": full}
+    assert {k: v for k, v in sub.items() if k not in ("planned", "full_plan")} == \
+        {k: v for k, v in collect.design_of(cfg).items() if k != "planned"}
+    assert endpoints.cuts_not_allowed(sub, [0, 1, 2]) == []
+    assert endpoints.prepare({**T.make_bundle(), "design": sub})["design"]["full_plan"] == sub["full_plan"]
+    with_pair = collect.design_of(cfg, seeds=[3, 4])
+    assert with_pair["planned"]["A1c5"] == [3] and with_pair["full_plan"]["planned"] == full
+    assert endpoints.cuts_not_allowed(with_pair, [3, 4]) == []
+    # a plan of the whole configuration that section 12 does not allow is named in the subset too: the pair on the
+    # seeds 1 and 3 is neither on every seed nor on one, though in the subset 0, 1, 2 it is on one seed, seed 1
+    other = syn_cfg(seeds=(0, 1, 2, 3, 4), arm_seeds={"A1c5": [1, 3], "A2c5": [1, 3]})
+    item = ("A1c5 and A2c5 are planned for the seeds [1, 3] and [1, 3]; section 12 plans both for every seed or cuts "
+            "both to the same single seed")
+    assert endpoints.cuts_not_allowed(collect.design_of(other), every) == [item]
+    part = collect.design_of(other, seeds=[0, 1, 2])
+    assert part["planned"]["A1c5"] == part["planned"]["A2c5"] == [1]
+    assert endpoints.cuts_not_allowed(part, [0, 1, 2]) == [item]
+
+
+def test_a_main_grid_without_rank_8_is_refused_and_not_allowed(tmp_path):
+    """Section 12 never cuts A4r8 and K8.  A main grid (``design.kind`` main_grid) is one by its
+    kind, not by the arms it names: the session refuses to replace the recorded plan of the main
+    grid by one without them (``open_session`` without model and pool), and the analysis records
+    them under the cuts that section 12 does not allow."""
+    from dauerfeuer import session
+
+    full = syn_cfg()
+    session.open_session(full, tmp_path, need_model=False, need_pool=False)
+    path = RunPaths.make(tmp_path, full.name).config_json
+    recorded = json.loads(path.read_text())
+    assert recorded["config_sha256"] == collect.config_sha256(full)
+    cut = syn_cfg(drop=("A4r8", "K8"))
+    assert cut.design.kind == "main_grid" and 8 not in cut.design.path and 8 not in cut.design.capacity
+    never = ["path[8] has no arm in the configuration; section 12 never cuts it",
+             "capacity[8] has no arm in the configuration; section 12 never cuts it"]
+    with pytest.raises(RuntimeError, match=re.escape("section 12 allows, so it is not recorded: " + "; ".join(never))):
+        session.open_session(cut, tmp_path, need_model=False, need_pool=False)
+    assert json.loads(path.read_text()) == recorded
+    design = collect.design_of(cut)
+    assert design["kind"] == "main_grid" and endpoints.main_grid(design)
+    assert endpoints.cuts_not_allowed(design, [0, 1, 2]) == never
+    # another experiment's design without them cuts nothing
+    assert endpoints.cuts_not_allowed(collect.design_of(syn_cfg(drop=("A4r8", "K8"), kind="exploratory")), [0, 1, 2]) == []

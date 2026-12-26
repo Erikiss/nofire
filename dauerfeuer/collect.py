@@ -7,11 +7,13 @@ NPZ files with json and numpy and imports only the pure modules ``config``, ``pa
 once, as bytes; the SHA-256 of these bytes is recorded under ``inputs`` and the same bytes are
 parsed.
 
-:func:`collect` ``(cfg, out_root)`` returns
+:func:`collect` ``(cfg, out_root, seeds=None)`` returns (``seeds``: a subset of the config's
+seeds, prereg section 13; see :func:`collect`)
 
     bundle       the bundle of ``endpoints.analyse`` (layout: module docstring of
-                 ``dauerfeuer/endpoints.py``), or None when the design names no cap or no budget
-                 arm (the experiment is then reported descriptively)
+                 ``dauerfeuer/endpoints.py``; its ``design`` is :func:`design_of`), or None when
+                 the design names no cap or no budget arm (the experiment is then reported
+                 descriptively)
     tables       the descriptive tables of the report (:meth:`_Collector.tables`)
     pilot        the pilot of the experiment (:meth:`_Collector.pilot`), or None without one
     calibration  for an experiment with ``design.reference``: its calibration check
@@ -62,27 +64,46 @@ decomposition's ``def_names``, every dense mask checked against the evaluation's
     n_dense [S, 2]         dense neurons per side (q, k): sum of ``dense_mask_{q,k}``
     dc_num [S, 2, D]       per document the credit of the dense neurons: ``credit_{q,k}_doc`` of
                            the evaluation NPZ summed over the dense neurons of every head
-    dc_den [D]             strong links per document: ``n_links_doc_head`` summed over the query
-                           heads.  The links are a property of the native model, so this is one
-                           array for every arm and seed; if the files disagree, the data check
-                           fails and every block carries its own ``[S, D]``
+    dc_den [S, 2, D]       per document and side the strong links with positive mass: the sum
+                           of ``credit_{q,k}_doc`` over all neurons (float64), the denominator of
+                           the evaluation's ``dense_credit`` (``dense_credit_denominator``).  A
+                           link whose positive mass on a side is 0 carries no credit there and
+                           is not counted (prereg section 3, "Credit")
     kl_stage[m] [S, 7, D]  scope "both", the stages looked up by name in ``stage_names``, in the
                            order of ``endpoints.STAGES``: KN from ``kl_next_doc``, KA from
                            ``kl_attn_doc_head`` averaged over the query heads
 
-``neighbors`` (role budget): ``ka_damage`` ``[S, n_draws, 6]`` = mean over documents and query
-heads of the RAW ``nb_kl_attn_doc_head`` of the decomposition NPZ (stages by ``nb_stage_names``,
-in the order of ``endpoints.STAGES[1:]``) minus the same mean of the intact arm
-(``kl_attn_doc_head``, primary definition, scope both, stage intact); ``uncovered_share``
-``[S]`` = ``neighbors.uncovered_share`` of the decomposition JSON.
+``neighbors`` (role budget), from the decomposition NPZ and JSON; the intact arm is
+``kl_attn_doc_head`` (primary definition, scope both, stage intact), the stages of the draws are
+looked up by ``nb_stage_names`` and put in the order of ``endpoints.STAGES[1:]``:
+
+    ka_damage [S, n_draws, 6]        mean over documents and query heads of the RAW
+                                     ``nb_kl_attn_doc_head`` minus the same mean of the intact arm
+    ka_damage_head [S, n_draws, 6, Hq]  the same per query head: mean over documents only
+    covered [S, n_draws, Hq]         ``nb_covered_head`` (bool): every dense block the head reads
+                                     has a comparison set in the draw
+    ka_dense_head [S, 6, Hq]         mean over documents of ``kl_attn_doc_head`` (primary
+                                     definition, scope both, stages none .. r8 by
+                                     ``stage_names``) minus the intact arm's, per query head
+    uncovered_share [S]              ``neighbors.uncovered_share`` of the decomposition JSON
+    uncovered_damage_share [S]       ``neighbors.uncovered_damage_share`` (NaN, and a problem,
+                                     where the JSON lacks it or records no finite share in [0, 1];
+                                     NaN where it records null, a problem -- quoting
+                                     ``skipped["neighbors/damage"]`` -- only for a seed whose
+                                     primary definition has a dense neuron: without one the share
+                                     is null by design)
 
 ``subspace``: the comparison NPZ's ``f_sums`` ``[n_cmp, 3, 2, n_docs]`` summed over the
 query-position split (both splits together are all query positions), keyed by the records of
 ``f_comparisons``; a pair is ``"s1-s2"`` in the order of the config's seeds (``xx`` and ``yy``
-exchanged where the record holds the pair the other way round).  Only records that
-:meth:`_Collector.subspace` accepts enter it: the design's arms for the kind and rank, seeds the
-config plans for those arms, usable runs, inputs recorded and equal to the files of those runs,
-no duplicate.
+exchanged where the record holds the pair the other way round).  A neighbour draw is
+``{"nb": sums, "block": sums}``: per document the sums ``xy, xx, yy`` of ``f_sums_head``
+``[n_cmp, 3, n_docs, Hq]`` over the query heads the record lists as ``covered_heads`` (covered
+in the draw in both seeds), for the neighbour record and for the block record of the same pair
+over the same heads; the draw is unknown (None) without ``covered_heads`` or ``f_sums_head``
+(named) or without the block record.  Only records that :meth:`_Collector.subspace` accepts
+enter it: the design's arms for the kind and rank, seeds the config plans for those arms, usable
+runs, inputs recorded and equal to the files of those runs, no duplicate.
 
 ``links[a][seed]`` for the cap arm and every path arm (rank 0: ``design.bias``): ``doc``,
 ``cancellation`` = ``link_abs / |link_total|`` (NaN where the total is 0) and ``n80`` (NaN where
@@ -148,7 +169,8 @@ TERCILE_KEYS = ("surprisal", "surprisal_minus_prior_entropy")
 # why one side (arm, seed) of an F record of the comparison cannot be used: the reason in the table
 # and the problem that names the runs
 SIDE_REASONS = {"unplanned": "Seed für den Arm nicht geplant", "unusable": "Lauf unbrauchbar",
-                "unrecorded": "Eingaben nicht festgehalten", "stale": "aus anderen Dateien berechnet"}
+                "unrecorded": "Eingaben nicht festgehalten", "stale": "aus anderen Dateien berechnet",
+                "subset": "Seed nicht unter den ausgewerteten"}
 SIDE_PROBLEMS = {
     SIDE_REASONS["unplanned"]: "Der Vergleich F enthält {names}: die Konfiguration plant diesen Seed für den Arm nicht; "
                                "diese Vergleiche fehlen.",
@@ -158,6 +180,7 @@ SIDE_PROBLEMS = {
     SIDE_REASONS["stale"]: "Der Vergleich F wurde für {names} aus anderen Dateien berechnet als den hier gelesenen; "
                            "diese Vergleiche fehlen.",
 }
+# a side outside the evaluated seed subset is left out without a problem (only the table names it)
 
 
 # ============================================================================ plain values
@@ -324,25 +347,53 @@ def definitions_of(cfg: ExperimentCfg) -> list[dict]:
     return defs
 
 
-def design_of(cfg: ExperimentCfg) -> dict | None:
+def subset_seeds(cfg: ExperimentCfg, seeds: list[int] | None) -> list[int]:
+    """The seeds a collection covers, in config order: every seed of the config (``seeds`` None),
+    or the subset ``seeds`` (prereg section 13: the seeds that ran first are evaluated before the
+    others).  ValueError for an empty subset, a seed twice or a seed the config does not have."""
+    every = [int(s) for s in cfg.seeds]
+    if seeds is None:
+        return every
+    chosen = [int(s) for s in seeds]
+    if not chosen or len(set(chosen)) != len(chosen):
+        raise ValueError(f"the seed subset {chosen} is empty or names a seed twice")
+    foreign = [s for s in chosen if s not in every]
+    if foreign:
+        raise ValueError(f"the seed subset names the seeds {foreign}, which the config does not have (seeds {every})")
+    return [s for s in every if s in chosen]
+
+
+def design_of(cfg: ExperimentCfg, seeds: list[int] | None = None) -> dict | None:
     """The ``design`` of the bundle, or None if the config names no cap or no budget arm.
 
-    Roles as in ``cfg.design``; ``path`` = ``{0: design.bias}`` (if set) and ``design.path``;
-    the planned sizes ``n_docs`` (``data.eval_docs``), ``n_docs_subspace`` (``eval.block_docs``),
-    ``n_draws`` (``eval.neighbor_sets``) and ``n_nb_f`` = min(``endpoints.N_NEIGHBOR_F``,
-    ``eval.neighbor_sets``) (F is computed for the first 10 draws, as far as there are draws);
-    ``planned`` = every arm of the config with the seeds it is planned for (``cfg.arm_seeds``)."""
+    ``kind`` = ``design.kind`` of the config (``main_grid``, ``exploratory``, ``smoke``,
+    ``calibration`` or None); roles as in ``cfg.design``; ``path`` = ``{0: design.bias}`` (if
+    set) and ``design.path``; the planned sizes ``n_docs`` (``data.eval_docs``),
+    ``n_docs_subspace`` (``eval.block_docs``), ``n_draws`` (``eval.neighbor_sets``) and ``n_nb_f``
+    = min(``endpoints.N_NEIGHBOR_F``, ``eval.neighbor_sets``) (F is computed for the first 10
+    draws, as far as there are draws); ``planned`` = every arm of the config with the seeds it is
+    planned for (``cfg.arm_seeds``), restricted to the subset ``seeds`` (:func:`subset_seeds`) if
+    one is given: an arm planned for none of them is not planned.  For a proper subset the design
+    also carries ``full_plan`` = ``{"seeds": every seed of the config, "planned": the plan of the
+    whole config}``: the analysis judges the cuts of section 12 against it, because a cut stands
+    in the configuration (``endpoints.cuts_not_allowed``)."""
     d = cfg.design
     if d.cap is None or d.budget is None:
         return None
+    every, chosen = subset_seeds(cfg, None), subset_seeds(cfg, seeds)
     path = {0: d.bias} if d.bias else {}
     path.update({int(r): a for r, a in sorted(d.path.items())})
-    return {"cap": d.cap, "budget": d.budget, "budget_dense_start": d.budget_dense_start, "linear": d.linear,
-            "alt_cap": d.alt_cap, "alt_budget": d.alt_budget, "path": path,
-            "capacity": {int(r): a for r, a in sorted(d.capacity.items())},
-            "n_docs": int(cfg.data.eval_docs), "n_docs_subspace": int(cfg.eval.block_docs),
-            "n_draws": int(cfg.eval.neighbor_sets), "n_nb_f": min(endpoints.N_NEIGHBOR_F, int(cfg.eval.neighbor_sets)),
-            "planned": {a.name: list(cfg.arm_seeds(a.name)) for a in cfg.arms}}
+    full = {a.name: [int(s) for s in cfg.arm_seeds(a.name)] for a in cfg.arms}
+    planned = {name: [s for s in got if s in chosen] for name, got in full.items()}
+    out = {"kind": d.kind, "cap": d.cap, "budget": d.budget, "budget_dense_start": d.budget_dense_start,
+           "linear": d.linear, "alt_cap": d.alt_cap, "alt_budget": d.alt_budget, "path": path,
+           "capacity": {int(r): a for r, a in sorted(d.capacity.items())},
+           "n_docs": int(cfg.data.eval_docs), "n_docs_subspace": int(cfg.eval.block_docs),
+           "n_draws": int(cfg.eval.neighbor_sets), "n_nb_f": min(endpoints.N_NEIGHBOR_F, int(cfg.eval.neighbor_sets)),
+           "planned": {name: got for name, got in planned.items() if got}}
+    if chosen != every:
+        out["full_plan"] = {"seeds": every, "planned": {name: got for name, got in full.items() if got}}
+    return out
 
 
 def tercile_labels(values: np.ndarray) -> tuple[np.ndarray, list[float]]:
@@ -390,12 +441,13 @@ class _Run:
 class _Collector:
     """Reads the result files of one experiment; see the module docstring."""
 
-    def __init__(self, cfg: ExperimentCfg, out_root: str | os.PathLike) -> None:
+    def __init__(self, cfg: ExperimentCfg, out_root: str | os.PathLike, seeds: list[int] | None = None) -> None:
         self.cfg = cfg
         self.out_root = Path(out_root)
         self.paths = RunPaths.make(out_root, cfg.name)
-        self.sha = config_sha256(cfg)
-        self.design = design_of(cfg)
+        self.sha = config_sha256(cfg)                # of the full config, also for a seed subset
+        self.seeds = subset_seeds(cfg, seeds)
+        self.design = design_of(cfg, seeds)
         self.offsets = [int(o) for o in cfg.data.eval_offsets]
         self.D, self.T = int(cfg.data.eval_docs), int(cfg.data.seq_len)
         self.inputs: dict[str, str] = {}
@@ -411,12 +463,19 @@ class _Collector:
         self.link_doc: dict[int, np.ndarray] = {}    # per seed: link_doc (float64) shared by the link arms
         self.link_ref: dict[int, tuple[str, tuple]] = {}   # per seed: (arm, identity arrays)
         self.link_mismatch: list[str] = []
-        self.dc_den: dict[tuple[str, int], np.ndarray] = {}
+        self.dc_den: dict[tuple[str, int], np.ndarray] = {}   # [2, D] links with positive mass per side
+        self.links_unusable: set[tuple[str, int]] = set()      # runs whose links are not the baselines'
+        self.code_seen: dict[str, dict[str, list[str]]] = {}   # module -> code SHA-256 -> files
         self._calibration: dict[str, dict | None] = {}
         d = cfg.design
         roles = {role: getattr(d, role) for role in BUDGET_ROLES}
         self.budget_roles = {name: role for role, name in roles.items() if name}
         self.link_arms = ([d.cap] + ([d.bias] if d.bias else []) + list(d.path.values())) if self.design else []
+
+    def arm_seeds(self, arm: str) -> list[int]:
+        """The seeds ``arm`` is planned for (``cfg.arm_seeds``, config order) within the seeds of
+        this collection (:func:`subset_seeds`)."""
+        return [int(s) for s in self.cfg.arm_seeds(arm) if int(s) in self.seeds]
 
     # ------------------------------------------------------------------ files
     def rel(self, path: str | os.PathLike) -> str:
@@ -491,8 +550,36 @@ class _Collector:
         return arrays, self.inputs[self.rel(path)]
 
     def entered(self, path: Path, obj: dict) -> None:
-        """``obj`` (read from ``path``) enters the bundle: its stamp takes part in the data check."""
+        """``obj`` (read from ``path``) enters the bundle: its stamp takes part in the data check
+        and its ``code_sha256`` in :meth:`code_agrees`."""
         self.stamps[self.rel(path)] = {k: obj.get(k) for k in STAMP_KEYS}
+        self.code_of(path, obj)
+
+    def code_of(self, path: Path, obj: dict) -> None:
+        """Note the ``code_sha256`` (``{module: SHA-256 of its source file}``) that the result
+        JSON ``obj`` (read from ``path``) records, if it records one."""
+        code = obj.get("code_sha256")
+        if not isinstance(code, dict):
+            return
+        rel = self.rel(path)
+        for module, digest in code.items():
+            files = self.code_seen.setdefault(str(module), {}).setdefault(str(digest), [])
+            if rel not in files:
+                files.append(rel)
+
+    def code_agrees(self) -> None:
+        """Every result JSON that records the code of a module (``code_sha256``) records the same
+        SHA-256 for it.  A disagreement is named under problems with the modules and the files
+        of each version; it excludes nothing."""
+        parts = []
+        for module in sorted(self.code_seen):
+            versions = self.code_seen[module]
+            if len(versions) > 1:
+                parts.append(f"{module}: " + "; ".join(f"{digest[:12]} in {', '.join(sorted(files))}"
+                                                       for digest, files in sorted(versions.items())))
+        if parts:
+            self.problem("Die Ergebnisdateien wurden mit verschiedenem Code berechnet (code_sha256): "
+                         + " | ".join(parts) + ". Die Werte werden trotzdem verwendet.")
 
     # ------------------------------------------------------------------ baselines
     def read_baselines(self) -> None:
@@ -543,11 +630,24 @@ class _Collector:
     # ------------------------------------------------------------------ runs
     def read_run(self, seed: int, arm: str) -> _Run | None:
         """One (seed, arm) if it is usable (module docstring), else None with the reason under
-        problems."""
+        problems.  A run whose ``meta.json`` records ``diverged`` (``{step, error}``, written by
+        the training) is named as diverged and did not run; its missing files (the training
+        keeps no weights of a diverged arm) are not named besides.  The strong links of a ReLU
+        run's evaluation (``links_sha256``) must be those of ``baselines.json``; otherwise the
+        run's link-based numbers (dense credit, the denominator of DC, the link records) are
+        not used (:meth:`links_of_run`)."""
         cfg, p, D, T = self.cfg, self.paths, self.D, self.T
         spec = cfg.arm(arm)
         where = f"{arm}, Seed {seed}"
         files = (p.arm_meta(seed, arm), p.eval_json(seed, arm), p.eval_npz(seed, arm))
+        if files[0].exists():
+            meta = self.read_json(files[0])
+            diverged = meta.get("diverged") if meta is not None else None
+            if diverged is not None:
+                step, error = ((diverged.get("step"), diverged.get("error")) if isinstance(diverged, dict)
+                               else (None, diverged))
+                self.problem(f"{where}: Lauf divergiert bei Schritt {step}: {error}; der Lauf gilt als nicht gelaufen.")
+                return None
         missing = [self.rel(f) for f in files if not f.exists()]
         if missing:
             self.problem(f"{where}: {', '.join(missing)} fehlt; der Lauf gilt als nicht gelaufen.")
@@ -599,17 +699,21 @@ class _Collector:
                                   for key, lab in self.labels.items()}
         dec_files: list[tuple[Path, dict]] = []
         if relu:
-            run.relu = self._relu_numbers(where, arrays)
+            run.relu = self._relu_numbers(where, ev, arrays)
             if run.relu is None:
                 return None
+            if not self.links_of_run(where, ev):
+                self.links_unusable.add((arm, seed))
+                run.relu["dense_credit"] = {s: NAN for s in SIDES}
+                run.relu["dc_den"] = np.full_like(run.relu["dc_den"], NAN)
             if arm in self.budget_roles:
                 run.dec = self.read_decomposition(run, arrays, dec_files)
                 if run.dec is None:
                     return None
-            if self.budget_roles.get(arm) == "budget" and self.labels:
+            if self.budget_roles.get(arm) == "budget" and self.labels and (arm, seed) not in self.links_unusable:
                 run.terciles["block_share"] = self._block_share_terciles(arrays)
             run.relu.pop("arrays")
-        if arm in self.link_arms:
+        if arm in self.link_arms and (arm, seed) not in self.links_unusable:
             self._links(run, arrays)
         self.entered(files[0], meta)
         self.entered(files[1], ev)
@@ -653,13 +757,18 @@ class _Collector:
             self.problem(f"{where}: nicht endliche KL in den Lesarten {', '.join(bad)} (bleiben unbekannt).")
         return readings
 
-    def _relu_numbers(self, where: str, arrays: dict) -> dict | None:
-        """Firing and credit numbers of a ReLU run: summed offset-0 rates per side, the credit of
-        the dense neurons at
-        ``eval.dense_primary`` as a share of all strong links (section 3: the credit share
-        averaged over all strong links of the layer; dense = offset-0 rate >= tau), the strong
-        links per document and head.  ``arrays`` (rates and credit, for the decomposition) is
-        removed by the caller.  None (and a problem) if the shapes do not fit together."""
+    def _relu_numbers(self, where: str, ev: dict, arrays: dict) -> dict | None:
+        """Firing and credit numbers of a ReLU run: summed offset-0 rates per side; per side the
+        links with positive mass ``dc_den`` ``[2, D]`` = per document the credit summed over all
+        neurons (float64; a link with positive mass contributes 1, one without contributes 0,
+        prereg section 3, "Credit"); the dense credit at ``eval.dense_primary`` per side = credit
+        of the neurons with offset-0 rate >= tau summed over documents, divided by the sum of
+        ``dc_den`` of that side (the evaluation's ``dense_credit_denominator``; NaN if it is
+        0); the strong links per document and head and their total ``n_links``; per side
+        ``n_links_no_mass`` = ``n_links`` minus the rounded number of links with positive mass.
+        A number of links with positive mass above ``n_links`` by more than 1e-3 is named.
+        ``arrays`` (rates and credit, for the decomposition) is removed by the caller.  None
+        (and a problem) if the shapes do not fit together."""
         n_off, D = len(self.offsets), self.D
         rate = {s: arrays[f"rate_{s}"] for s in SIDES}
         stream = {s: arrays[f"rate_{s}_stream"] for s in SIDES}
@@ -675,14 +784,38 @@ class _Collector:
         links = links.astype(np.int64)
         total = int(links.sum())
         tau = float(self.cfg.eval.dense_primary)
-        dense_credit = {}
-        for s in SIDES:
+        dense_credit, no_mass = {}, {}
+        den = np.stack([credit[s].astype(np.float64).sum(axis=(1, 2)) for s in SIDES])     # [2, D]
+        assert den.shape == (len(SIDES), D), den.shape
+        for j, s in enumerate(SIDES):
             dense = rate[s][0].astype(np.float64) >= tau
             num = float(np.einsum("dhm,hm->", credit[s].astype(np.float64), dense))
-            dense_credit[s] = num / total if total > 0 else NAN
+            with_mass = float(den[j].sum())
+            dense_credit[s] = num / with_mass if with_mass > 0 else NAN
+            if with_mass > total + 1e-3:
+                self.problem(f"{where}: auf der Seite {s} haben {with_mass:.6g} Links positive Masse, mehr als die "
+                             f"{total} starken Links; die Summe des Credits je Link ist nicht 1.")
+            no_mass[s] = total - int(round(with_mass))
         return {"rate_sum_eval": {s: float(rate[s][0].astype(np.float64).sum()) for s in SIDES},
-                "dense_credit": dense_credit, "n_links_doc_head": links, "n_links": total,
-                "arrays": {"rate": rate, "stream": stream, "credit": credit}}
+                "dense_credit": dense_credit, "n_links_doc_head": links, "n_links": total, "dc_den": den,
+                "n_links_no_mass": no_mass, "arrays": {"rate": rate, "stream": stream, "credit": credit}}
+
+    def links_of_run(self, where: str, ev: dict) -> bool:
+        """Are the strong links of a ReLU run's evaluation those of ``baselines.json``: both
+        record ``links_sha256`` (evaluate.links_sha256 of the strong-link list) and they are
+        equal?  False (and a problem) otherwise; without ``baselines.json`` nothing is compared
+        and True is returned (its absence is named by :meth:`read_baselines`)."""
+        if self.baselines is None:
+            return True
+        want, got = self.baselines.get("links_sha256"), ev.get("links_sha256")
+        if isinstance(want, str) and want and got == want:
+            return True
+        why = ("baselines.json hält keine starken Links fest (links_sha256)" if not (isinstance(want, str) and want)
+               else "die Auswertung hält ihre starken Links nicht fest (links_sha256)" if got is None
+               else "die Auswertung wurde auf anderen starken Links gerechnet als baselines.json (links_sha256)")
+        self.problem(f"{where}: {why}; dichter Kredit, Nenner von DC und Link-Datensätze dieses Laufs werden nicht "
+                     "verwendet.")
+        return False
 
     def read_decomposition(self, run: _Run, arrays: dict, entered: list) -> dict | None:
         """The decomposition of a budget-role run (module docstring): blocks per definition,
@@ -698,8 +831,8 @@ class _Collector:
             return None
         dj = self.read_json(jpath)
         role = self.budget_roles[arm]
-        optional = ("nb_kl_attn_doc_head", "nb_stage_names", "kl_next_tok_none", "kl_next_tok_intact",
-                    "kl_attn_tok_none", "kl_attn_tok_intact") if role == "budget" else ()
+        optional = ("nb_kl_attn_doc_head", "nb_stage_names", "nb_covered_head", "kl_next_tok_none",
+                    "kl_next_tok_intact", "kl_attn_tok_none", "kl_attn_tok_intact") if role == "budget" else ()
         got = self.read_npz(zpath, ("def_names", "def_source", "def_tau", "dense_mask_q", "dense_mask_k", "kl_next_doc",
                                     "kl_attn_doc_head", "computed", "stage_names", "scope_names"), optional)
         if dj is None or got is None:
@@ -782,15 +915,30 @@ class _Collector:
                                  f"{b:.6g} (relative Abweichung über {INTACT_RTOL:g}).")
         out = {"json": dj, "npz_sha256": zsha, "blocks": blocks, "neighbors": None, "terciles": {}}
         if role == "budget":
-            out["neighbors"] = self._neighbors(where, dj, z, ka[0, both, stage_names.index("intact")], Hq)
+            # a seed without a dense neuron under the primary definition has no dense block: its
+            # shares without comparison set are NaN by design (unknown if the primary definition
+            # could not be read)
+            has_block = primary is None or int(primary["n_dense"].sum()) > 0
+            out["neighbors"] = self._neighbors(where, dj, z, ka[0, both], stage_names, Hq, has_block)
             if self.labels:
                 out["terciles"] = self._damage_terciles(z)
         entered.append((jpath, dj))
         return out
 
-    def _neighbors(self, where: str, dj: dict, z: dict, intact_attn: np.ndarray, Hq: int) -> dict | None:
-        """``ka_damage`` [n_draws, 6] and ``uncovered_share`` of one seed of the budget arm."""
-        nb, names = z.get("nb_kl_attn_doc_head"), z.get("nb_stage_names")
+    def _neighbors(self, where: str, dj: dict, z: dict, ka_both: np.ndarray, stage_names: list[str],
+                   Hq: int, has_block: bool) -> dict | None:
+        """The neighbour draws of one seed of the budget arm (module docstring): ``ka_damage``
+        ``[n_draws, 6]``, ``ka_damage_head`` ``[n_draws, 6, Hq]``, ``covered`` ``[n_draws, Hq]``
+        (None, and a problem, without ``nb_covered_head`` of that form), ``ka_dense_head``
+        ``[6, Hq]``, ``uncovered_share`` (NaN, and a problem, where the JSON records none) and
+        ``uncovered_damage_share`` (NaN, and a problem, where the JSON lacks it or records no
+        finite share in [0, 1]; NaN where it records null, a problem -- with the reason of
+        ``skipped["neighbors/damage"]`` -- only for a seed with a dense block, ``has_block``: the
+        decomposition records null for a seed without one by design, and the rule reads the share
+        only for the seeds with a block).  ``ka_both``: ``kl_attn_doc_head`` of the primary
+        definition in scope both, ``[n_stage, D, Hq]``, its stages named by ``stage_names``.  None
+        (and a problem) without the draws."""
+        nb, names, cov = z.get("nb_kl_attn_doc_head"), z.get("nb_stage_names"), z.get("nb_covered_head")
         need = list(STAGES[1:])
         if nb is None or names is None:
             self.problem(f"{where}: der Zerlegung fehlt die Nachbarkontrolle.")
@@ -799,12 +947,44 @@ class _Collector:
         if any(s not in names for s in need) or nb.ndim != 4 or nb.shape[1] != len(names) or nb.shape[2:] != (self.D, Hq):
             self.problem(f"{where}: die Nachbarkontrolle der Zerlegung hat nicht die erwartete Form; sie fehlt.")
             return None
-        intact = float(intact_attn.astype(np.float64).mean())
+        n_draws = nb.shape[0]
+        intact64 = ka_both[stage_names.index("intact")].astype(np.float64)              # [D, Hq]
+        intact, intact_head = float(intact64.mean()), intact64.mean(axis=0)
         damage = np.stack([nb[:, names.index(s)].astype(np.float64).mean(axis=(1, 2)) for s in need], axis=1) - intact
-        unc = number(((dj.get("neighbors") or {}) if isinstance(dj.get("neighbors"), dict) else {}).get("uncovered_share"))
+        damage_head = (np.stack([nb[:, names.index(s)].astype(np.float64).mean(axis=1) for s in need], axis=1)
+                       - intact_head[None, None, :])
+        dense_head = np.stack([(ka_both[stage_names.index(s)].astype(np.float64) - intact64).mean(axis=0)
+                               for s in need])
+        assert damage.shape == (n_draws, len(need)) and damage_head.shape == (n_draws, len(need), Hq), damage_head.shape
+        assert dense_head.shape == (len(need), Hq), dense_head.shape
+        covered = None
+        if cov is None or cov.dtype != np.bool_ or cov.shape != (n_draws, Hq):
+            self.problem(f"{where}: der Zerlegung fehlt, welche Heads in den Nachbarziehungen abgedeckt sind "
+                         f"(nb_covered_head [{n_draws}, {Hq}], bool); die Nachbarkontrolle je Head fehlt.")
+        else:
+            covered = cov.copy()
+        nbj = dj.get("neighbors") if isinstance(dj.get("neighbors"), dict) else {}
+        unc = number(nbj.get("uncovered_share"))
         if unc is None:
             self.problem(f"{where}: der Zerlegung fehlt der Anteil des Credits ohne Vergleichsmenge (uncovered_share).")
-        return {"ka_damage": damage, "uncovered_share": NAN if unc is None else unc}
+        unc_damage = finite(nbj.get("uncovered_damage_share"))
+        if "uncovered_damage_share" not in nbj:
+            self.problem(f"{where}: der Zerlegung fehlt der Anteil des Schadens ohne Vergleichsmenge "
+                         "(uncovered_damage_share).")
+        elif nbj["uncovered_damage_share"] is None:
+            if has_block:
+                skipped = dj.get("skipped") if isinstance(dj.get("skipped"), dict) else {}
+                why = skipped.get("neighbors/damage")
+                self.problem(f"{where}: die Zerlegung hält keinen Anteil des Schadens ohne Vergleichsmenge fest "
+                             f"(uncovered_damage_share ist null){f': {why}' if why else ''}.")
+        elif unc_damage is None or not 0.0 <= unc_damage <= 1.0:
+            unc_damage = None
+            self.problem(f"{where}: der Anteil des Schadens ohne Vergleichsmenge der Zerlegung ist "
+                         f"{json.dumps(nbj['uncovered_damage_share'])}, kein Anteil zwischen 0 und 1 "
+                         "(uncovered_damage_share); er gilt als unbekannt.")
+        return {"ka_damage": damage, "ka_damage_head": damage_head, "covered": covered, "ka_dense_head": dense_head,
+                "uncovered_share": NAN if unc is None else unc,
+                "uncovered_damage_share": NAN if unc_damage is None else unc_damage}
 
     def _damage_terciles(self, z: dict) -> dict:
         """Exploratory: the per-token damage of removing the primary block (scope both, stage
@@ -854,33 +1034,36 @@ class _Collector:
     # ------------------------------------------------------------------ the arms
     def read_all_runs(self) -> None:
         for spec in self.cfg.arms:
-            for seed in self.cfg.arm_seeds(spec.name):
+            for seed in self.arm_seeds(spec.name):
                 run = self.read_run(int(seed), spec.name)
                 if run is not None:
                     self.runs[(spec.name, int(seed))] = run
                     if run.relu is not None:
-                        self.dc_den[(spec.name, int(seed))] = run.relu["n_links_doc_head"].sum(axis=1)
+                        self.dc_den[(spec.name, int(seed))] = run.relu["dc_den"]
 
     def complete(self, arm: str) -> list[_Run] | None:
-        """The runs of an arm for all its planned seeds (config order), or None."""
-        runs = [self.runs.get((arm, int(s))) for s in self.cfg.arm_seeds(arm)]
-        return None if any(r is None for r in runs) else runs
+        """The runs of an arm for all its planned seeds within this collection (config order);
+        None if one of them is missing, or if the arm is planned for none of these seeds (an arm
+        of a seed subset that the configuration plans only for other seeds is not planned here)."""
+        seeds = self.arm_seeds(arm)
+        runs = [self.runs.get((arm, int(s))) for s in seeds]
+        return None if not seeds or any(r is None for r in runs) else runs
 
-    def links_agree(self) -> bool:
-        """Do the strong links per document and head agree for every ReLU run and with the
-        baselines?  (They are a property of the native model.)"""
+    def links_agree(self) -> None:
+        """The strong links per document and head agree for every ReLU run and with the
+        baselines (they are a property of the native model); a disagreement fails the data
+        check."""
         arrays = [(f"{a}, Seed {s}", run.relu["n_links_doc_head"]) for (a, s), run in self.runs.items()
                   if run.relu is not None]
         if self.base_links is not None:
             arrays.insert(0, ("baselines", self.base_links))
         if not arrays:
-            return True
+            return
         ref_name, ref = arrays[0]
         differ = [name for name, a in arrays[1:] if a.shape != ref.shape or not np.array_equal(a, ref)]
         if differ:
             self.data_fails(f"die starken Links je Dokument und Head sind nicht überall dieselben "
                             f"({', '.join(differ[:5])}{' …' if len(differ) > 5 else ''} gegen {ref_name}).")
-        return not differ
 
     def bundle_arms(self) -> dict:
         out = {}
@@ -897,7 +1080,10 @@ class _Collector:
             }
         return out
 
-    def bundle_blocks(self, same_links: bool) -> dict:
+    def bundle_blocks(self) -> dict:
+        """The blocks of every budget-role arm with a usable run for each planned seed (module
+        docstring); ``dc_den`` ``[S, 2, D]`` per run and side (NaN for a run whose strong links
+        are not those of baselines.json)."""
         out: dict[str, dict] = {}
         for arm in self.budget_roles:
             runs = self.complete(arm)
@@ -912,10 +1098,11 @@ class _Collector:
                     continue
                 parts = [r.dec["blocks"][name] for r in runs]
                 den = np.stack([self.dc_den[(arm, r.seed)] for r in runs]).astype(np.float64)
+                assert den.shape == (len(runs), len(SIDES), self.D), den.shape
                 out[arm][name] = {
                     "n_dense": np.stack([b["n_dense"] for b in parts]),
                     "dc_num": np.stack([b["dc_num"] for b in parts]),
-                    "dc_den": den[0] if same_links else den,
+                    "dc_den": den,
                     "kl_stage": {m: np.stack([b["kl_stage"][m] for b in parts]) for m in MEASURES},
                 }
         return out
@@ -937,8 +1124,14 @@ class _Collector:
         if n_draws != {int(self.cfg.eval.neighbor_sets)}:
             self.problem(f"{budget}: {n_draws.pop()} Nachbarziehungen je Seed statt der geplanten "
                          f"{self.cfg.eval.neighbor_sets}.")
-        return {"ka_damage": np.stack([p["ka_damage"] for p in parts]),
-                "uncovered_share": np.array([p["uncovered_share"] for p in parts], dtype=np.float64)}
+        out = {"ka_damage": np.stack([p["ka_damage"] for p in parts]),
+               "uncovered_share": np.array([p["uncovered_share"] for p in parts], dtype=np.float64),
+               "uncovered_damage_share": np.array([p["uncovered_damage_share"] for p in parts], dtype=np.float64)}
+        # the per-head arrays enter only when every seed has them (the rule code names their absence)
+        for key in ("ka_damage_head", "covered", "ka_dense_head"):
+            if all(p[key] is not None for p in parts) and len({p[key].shape for p in parts}) == 1:
+                out[key] = np.stack([p[key] for p in parts])
+        return out
 
     def bundle_links(self) -> dict:
         if self.link_mismatch:
@@ -950,7 +1143,10 @@ class _Collector:
             runs = self.complete(arm)
             if runs is None:
                 continue
-            out[arm] = {r.seed: {"doc": self.link_doc[r.seed], **r.links} for r in runs}
+            # a run whose strong links are not those of baselines.json gives no link records
+            got = {r.seed: {"doc": self.link_doc[r.seed], **r.links} for r in runs if r.links is not None}
+            if got:
+                out[arm] = got
         return out
 
     # ------------------------------------------------------------------ subspace
@@ -974,10 +1170,11 @@ class _Collector:
                          "Funktion über Seeds (F).")
             return None, []
         cj = self.read_json(p.compare_json)
-        got = self.read_npz(p.compare_npz, ("f_sums",))
+        got = self.read_npz(p.compare_npz, ("f_sums",), ("f_sums_head",))
         if cj is None or got is None:
             return None, []
         f_sums, zsha = got[0]["f_sums"], got[1]
+        f_head = got[0].get("f_sums_head")
         records = cj.get("f_comparisons")
         if cj.get("compare_npz_sha256") != zsha:
             self.problem(f"{self.rel(p.compare_npz)} ist nicht die Datei, mit der {self.rel(p.compare_json)} "
@@ -986,6 +1183,14 @@ class _Collector:
         if not isinstance(records, list) or f_sums.ndim != 4 or f_sums.shape[:3] != (len(records), 3, 2):
             self.problem(f"{self.rel(p.compare_json)}: f_comparisons und f_sums passen nicht zusammen; kein F.")
             return None, []
+        if f_head is not None and (f_head.ndim != 4 or f_head.shape[:3] != (len(records), 3, f_sums.shape[3])):
+            self.problem(f"{self.rel(p.compare_npz)}: f_sums_head hat nicht die Form [{len(records)}, 3, "
+                         f"{f_sums.shape[3]}, Hq]; die Werte der Nachbarziehungen (F über die abgedeckten Heads) "
+                         "sind unbekannt.")
+            f_head = None
+        elif f_head is None and any(isinstance(r, dict) and r.get("kind") == "neighbors" for r in records):
+            self.problem(f"{self.rel(p.compare_npz)}: f_sums_head fehlt; die Werte der Nachbarziehungen (F über die "
+                         "abgedeckten Heads) sind unbekannt.")
         recorded: dict[tuple, list[tuple]] = {}            # (arm, seed) -> [(file, sha256)] read by the stage
         for item in cj.get("inputs") if isinstance(cj.get("inputs"), list) else []:
             if isinstance(item, dict) and isinstance(item.get("arm"), str) and whole(item.get("seed")):
@@ -1000,10 +1205,11 @@ class _Collector:
         sides: dict[str, set] = {}                         # side problem -> {(arm, seed)}
         table: list[dict] = []
         found: dict[tuple, list[tuple]] = {}               # key -> [(record number, where, sums)]
+        swapped: dict[int, bool] = {}                      # record number -> pair held the other way round
         for i, rec in enumerate(records):
             rec = rec if isinstance(rec, dict) else {}
             entry = {k: rec.get(k) for k in ("kind", "rank", "draw", "arm_a", "seed_a", "arm_b", "seed_b",
-                                             "f", "f_early", "f_late")}
+                                             "f", "f_early", "f_late", "covered_heads")}
             table.append(entry)
             kind, rank, draw = entry["kind"], entry["rank"], entry["draw"]
             sa, sb, aa, ab = entry["seed_a"], entry["seed_b"], entry["arm_a"], entry["arm_b"]
@@ -1043,13 +1249,17 @@ class _Collector:
                 where = f"{first}-{second}"
                 sums = {"xy": xy, "xx": xx, "yy": yy} if first == sa else {"xy": xy, "xx": yy, "yy": xx}
                 key = (kind, rank, where, draw)
+                swapped[i] = first != sa
             found.setdefault(key, []).append((i, where, sums))
         for why, runs in sides.items():
+            if why == SIDE_REASONS["subset"]:
+                continue
             names = ", ".join(f"{a}/Seed {s}" for a, s in sorted(runs, key=str))
             self.problem(SIDE_PROBLEMS[why].format(names=names))
         sub: dict[str, dict] = {"block": {}, "block_full": {}, "neighbors": {}, "path": {}, "path_full": {},
                                 "block_vs_path": {}}
-        nb_draws: dict[str, dict[int, dict]] = {}
+        nb_draws: dict[str, dict[int, int]] = {}           # pair -> {draw: record number}
+        block_record: dict[str, int] = {}                  # pair -> record number of the block F
         for (kind, rank, _, draw), hits in found.items():
             if len(hits) > 1:
                 numbers_ = ", ".join(str(i) for i, _, _ in hits)
@@ -1062,17 +1272,48 @@ class _Collector:
             table[i].update(used=True, reason=None)
             if kind in ("block", "block_full"):
                 sub[kind][where] = sums
+                if kind == "block":
+                    block_record[where] = i
             elif kind == "neighbors":
-                nb_draws.setdefault(where, {})[draw] = sums
+                nb_draws.setdefault(where, {})[draw] = i
             else:
                 sub[kind].setdefault(int(rank), {})[where] = sums
         for pair, draws in nb_draws.items():
             if sorted(draws) != list(range(len(draws))):
                 self.problem(f"Vergleich F der Nachbarn, Paar {pair}: die Ziehungen {sorted(draws)} sind nicht die "
                              "ersten in Folge.")
-            sub["neighbors"][pair] = [draws[k] for k in sorted(draws)]
+            sub["neighbors"][pair] = [self._neighbor_value(records, f_head, swapped, draws[k], block_record.get(pair))
+                                      for k in sorted(draws)]
         self.entered(p.compare_json, cj)
         return sub, table
+
+    def _neighbor_value(self, records: list, f_head: np.ndarray | None, swapped: dict[int, bool], i: int,
+                        i_block: int | None) -> dict | None:
+        """One neighbour draw of F (record ``i``): ``{"nb": sums, "block": sums}``, the per-document
+        sums ``xy, xx, yy`` of ``f_head`` over the query heads the record lists as covered
+        (``covered_heads``), for the record and for the block record ``i_block`` of the same
+        pair, each with ``xx`` and ``yy`` exchanged where its record holds the pair the other way
+        round.  None if the block record is missing, without ``f_sums_head`` (named once by
+        :meth:`subspace`), or (and a problem) without a valid ``covered_heads`` (distinct query
+        heads in ascending order)."""
+        rec = records[i]
+        where = f"Vergleich F Nr. {i} (Nachbarn, Ziehung {rec.get('draw')}, Seeds {rec.get('seed_a')}/{rec.get('seed_b')})"
+        heads = rec.get("covered_heads")
+        if f_head is None:
+            return None
+        Hq = f_head.shape[3]
+        if not (isinstance(heads, list) and all(whole(h) and 0 <= h < Hq for h in heads)
+                and heads == sorted(set(heads))):
+            self.problem(f"{where}: die Ziehung nennt keine gültigen abgedeckten Heads (covered_heads = {heads!r}); "
+                         "ihr Wert ist unbekannt.")
+            return None
+        if i_block is None:
+            return None
+
+        def sums(k: int) -> dict:
+            xy, xx, yy = (f_head[k, j][:, heads].astype(np.float64).sum(axis=-1) for j in range(3))
+            return {"xy": xy, "xx": yy, "yy": xx} if swapped[k] else {"xy": xy, "xx": xx, "yy": yy}
+        return {"nb": sums(i), "block": sums(i_block)}
 
     def _compared_run(self, arm: Any, seed: Any, recorded: list[tuple] | None) -> str | None:
         """Why the side (arm, seed) of an F record cannot be used (a value of
@@ -1082,6 +1323,8 @@ class _Collector:
         decomposition's ``npz_sha256``; any other file cannot be matched)."""
         if arm not in {a.name for a in self.cfg.arms} or not whole(seed) or not self.cfg.planned(seed, arm):
             return SIDE_REASONS["unplanned"]
+        if int(seed) not in self.seeds:
+            return SIDE_REASONS["subset"]
         run = self.runs.get((arm, seed))
         if run is None:
             return SIDE_REASONS["unusable"]
@@ -1106,8 +1349,10 @@ class _Collector:
         noise_arm[a][m]     [S] ``noise_recheck.kl_*_max_abs_diff`` of the evaluation JSON
         credit_arith[a]     [S] ``credit.arith_max_rel`` (ReLU arms)
         cap[a]              arms with a per-neuron cap: ``dense_credit`` [S, 2] (credit of the
-                            neurons with offset-0 rate >= ``eval.dense_primary`` as a share of all
-                            strong links, :meth:`_relu_numbers`) and ``frac_over`` [S, 2]
+                            neurons with offset-0 rate >= ``eval.dense_primary`` as a share of the
+                            strong links with positive mass on the side, :meth:`_relu_numbers`;
+                            NaN for a run whose strong links are not the baselines') and
+                            ``frac_over`` [S, 2]
                             (meta.json ``heldout_rates[side].frac_over_cap``)
         budget[a]           arms with a budget from an arm of this config:
                             ``active_ratio_stream`` [S, 2] = meta ``rate_mean * n_neurons`` (the
@@ -1115,7 +1360,10 @@ class _Collector:
                             over that of its source, ``head_ratio_max`` [S, 2] = max over heads of
                             meta ``rate_head`` over ``budget[side].target``, ``active_ratio_eval``
                             [S, 2] = summed offset-0 rates of the evaluation, arm over source; all
-                            three with :func:`ratio` (x / 0 = inf for x > 0, 0 / 0 = 0)
+                            three with :func:`ratio` (x / 0 = inf for x > 0, 0 / 0 = 0).  A ratio
+                            of +inf (a head firing over a budget of 0, a side of the source
+                            without active neuron where the arm has some) breaks the parity and is
+                            named as a problem (:meth:`parity`)
         calibration         see :meth:`calibration_for_chain`
         data_ok             set by :func:`collect` after everything has been read"""
         ch: dict[str, Any] = {}
@@ -1123,6 +1371,7 @@ class _Collector:
         if sc is None:
             self.problem(f"{self.rel(self.paths.selfcheck_json)} fehlt: die Prüfung des Adapters fehlt.")
         else:
+            self.selfcheck_stamp(sc)
             a, b, kl = (finite(sc.get(k)) for k in ("rel_err_attn_out", "rel_err_hook", "kl_native_vs_rehooked"))
             if a is None or b is None or kl is None:
                 self.problem(f"{self.rel(self.paths.selfcheck_json)}: die Zahlen der Adapterprüfung sind unvollständig.")
@@ -1177,6 +1426,26 @@ class _Collector:
             ch["calibration"] = cal
         return ch
 
+    def selfcheck_stamp(self, sc: dict) -> None:
+        """``selfcheck.json`` is one of the stamped files of the data check: it enters the stamps
+        (:meth:`entered`), and it fails the data check, with the reason, without the stamp of
+        the session (``experiment``, ``config_sha256``, ``pool_sha256``: session.SELFCHECK_STAMP
+        without ``pool_fingerprint``, which a pool without fingerprint does not record) or with
+        another experiment or configuration than the one read.  Another token pool than the
+        other files' is named by :meth:`data_ok`."""
+        path = self.paths.selfcheck_json
+        rel = self.rel(path)
+        self.entered(path, sc)
+        missing = [k for k in ("experiment", "config_sha256", "pool_sha256") if k not in sc]
+        if missing:
+            self.data_fails(f"{rel} trägt den Stempel der Sitzung nicht (es fehlen {', '.join(missing)}); die "
+                            "Prüfung des Adapters ist keiner Sitzung dieser Konfiguration zuzuordnen.")
+            return
+        other = [k for k, want in (("experiment", self.cfg.name), ("config_sha256", self.sha)) if sc.get(k) != want]
+        if other:
+            self.data_fails(f"{rel} trägt den Stempel einer anderen Sitzung ({', '.join(other)} anders); die Prüfung "
+                            "des Adapters gehört nicht zu dieser Konfiguration.")
+
     @staticmethod
     def _heldout(run: _Run, side: str, key: str) -> float:
         v = number(((run.meta.get("heldout_rates") or {}).get(side) or {}).get(key))
@@ -1184,7 +1453,10 @@ class _Collector:
 
     def parity(self, name: str, runs: list[_Run]) -> dict | None:
         """The budget parity numbers of a budget arm (see :meth:`chain`); None (and a problem)
-        if its source is not an arm of this config or a source run is missing."""
+        if its source is not an arm of this config or a source run is missing.  A ratio of +inf
+        is named: a head that fires over a budget of 0, and per number of active neurons (held-out
+        stream, evaluation documents) the seeds and sides on which the source has no active
+        neuron while the arm has some."""
         source = self.cfg.arm(name).budget_from
         if ":" in source:
             self.problem(f"{name}: die Budgetquelle {source} liegt in einem anderen Experiment; die Budget-Parität "
@@ -1206,7 +1478,11 @@ class _Collector:
                 if heads is None or target is None or heads.shape != target.shape or heads.size == 0:
                     row_h.append(NAN)
                 else:
-                    row_h.append(max(ratio(h, t) for h, t in zip(heads, target)))
+                    # a head over a budget of 0 (inf) breaks the parity whatever the others are; any
+                    # other unknown head leaves the largest ratio unknown
+                    per_head = [ratio(float(h), float(t)) for h, t in zip(heads, target)]
+                    row_h.append(math.inf if math.inf in per_head else NAN if any(map(math.isnan, per_head))
+                                 else max(per_head))
                 row_e.append(ratio(r.relu["rate_sum_eval"][side], s.relu["rate_sum_eval"][side]))
             stream.append(row_s)
             head.append(row_h)
@@ -1214,8 +1490,15 @@ class _Collector:
         out = {"active_ratio_stream": np.array(stream), "head_ratio_max": np.array(head),
                "active_ratio_eval": np.array(evald)}
         if np.isinf(out["head_ratio_max"]).any():
-            self.problem(f"{name}: ein Head feuert, obwohl sein Budget 0 ist (Verhältnis unendlich); die Regel "
-                         "liest das als unbekannt.")
+            self.problem(f"{name}: ein Head feuert, obwohl sein Budget 0 ist (Verhältnis unendlich); die "
+                         "Budget-Parität hält nicht.")
+        for key, where in (("active_ratio_stream", "auf dem zurückgehaltenen Strom"),
+                           ("active_ratio_eval", "auf den Auswertungsdokumenten")):
+            silent = [f"Seed {r.seed}, Seite {side}" for i, r in enumerate(runs) for j, side in enumerate(SIDES)
+                      if math.isinf(out[key][i, j])]
+            if silent:
+                self.problem(f"{name}: die Budgetquelle {source} hat {where} keine aktiven Neuronen, {name} schon "
+                             f"({'; '.join(silent)}; Verhältnis unendlich); die Budget-Parität hält nicht.")
         return out
 
     def calibration_for_chain(self) -> dict | None:
@@ -1317,7 +1600,7 @@ class _Collector:
         w_p, w_o = float(cfg.train.w_pattern), float(cfg.train.w_output)
         per_seed: dict[str, list[float]] = {k: [] for k in GAP_WINDOWS}
         logs: dict[tuple[int, int], list[dict] | None] = {}
-        for seed in [s for s in cfg.arm_seeds(budget) if s in cfg.arm_seeds(cap)]:
+        for seed in [s for s in self.arm_seeds(budget) if s in self.arm_seeds(cap)]:
             fid, steps = {}, set()
             for arm in (cap, budget):
                 run = self.runs.get((arm, int(seed)))
@@ -1403,7 +1686,7 @@ class _Collector:
             self.problem(f"Kalibrierung: {text}")
             return {**out, "passed": None, "outside_factor3": None, "pending": [], "problems": [text]}
         cap = cfg.design.cap
-        seeds = cfg.arm_seeds(cap) if cap else []
+        seeds = self.arm_seeds(cap) if cap else []
         pilot_choice = self.calibration_pilot()
         values = None
         if cap is None or len(seeds) != 1:
@@ -1522,17 +1805,21 @@ class _Collector:
         arms           per arm and seed (and mean / sample SD over seeds): KN, KA per window
                        (mean over all tokens), per position stratum, the objective and its parts,
                        parameters, rates, the credit summary of the evaluation (the source's
-                       Table-1 quantities, with the dense credit as a share of all strong links
-                       next to the evaluation's own normalisation), the medians over strong links,
+                       Table-1 quantities, with the dense credit over the links with positive mass
+                       computed here next to the evaluation's own number, and per side the links
+                       without positive mass), the medians over strong links,
                        the block shares and the shard summary
         blocks         per budget-role arm, definition and seed: dense neurons per side and per
                        head, the block's share of its head's credit per head (decomposition
                        JSON), DC per side (sum of dc_num over sum of dc_den) and the damage per
                        stage (mean over documents of the stage minus intact)
         neighbors      per seed of the budget arm: the neighbour summary of the decomposition
-        subspace       every F record of the comparison file, in its order, with ``used``
-                       (whether it entered the bundle) and ``reason`` (German, None when used;
-                       :meth:`subspace`)
+                       (the shares of credit and damage without comparison set, the blocks
+                       without one, the credit ratio per block and the draw counts)
+        subspace       every F record of the comparison file, in its order (kind, rank, draw,
+                       arms, seeds, F values, the covered query heads of a neighbour draw), with
+                       ``used`` (whether it entered the bundle) and ``reason`` (German, None when
+                       used; :meth:`subspace`)
         paircheck      per arm and seed: the summary of the pair-or-co-activation control
         logit_blocks   per seed of the budget arm: covariance shares and distance R2 per block
         parity         per budget arm, seed and side: the three parity ratios and the meta
@@ -1545,7 +1832,7 @@ class _Collector:
                                "paircheck": {}, "logit_blocks": {}, "parity": {}, "training_gap": gap,
                                "unchecked_weights": list(self.unchecked_weights)}
         for spec in cfg.arms:
-            planned = [int(s) for s in cfg.arm_seeds(spec.name)]
+            planned = [int(s) for s in self.arm_seeds(spec.name)]
             usable = [s for s in planned if (spec.name, s) in self.runs]
             out["runs"][spec.name] = {"planned": planned, "usable": usable, "complete": usable == planned,
                                       "in_bundle": spec.name in arms, "role": spec.role,
@@ -1553,16 +1840,20 @@ class _Collector:
             if usable:
                 out["arms"][spec.name] = self._arm_table(spec.name, usable)
         for arm in self.budget_roles:
-            runs = [self.runs[(arm, s)] for s in cfg.arm_seeds(arm) if (arm, s) in self.runs]
+            runs = [self.runs[(arm, s)] for s in self.arm_seeds(arm) if (arm, s) in self.runs]
             if runs:
                 out["blocks"][arm] = self._block_table(arm, runs)
         budget = cfg.design.budget
-        for run in [self.runs[(budget, s)] for s in cfg.arm_seeds(budget) if (budget, s) in self.runs] if budget else []:
+        for run in [self.runs[(budget, s)] for s in self.arm_seeds(budget) if (budget, s) in self.runs] if budget else []:
             dj = run.dec["json"]
             nb = dj.get("neighbors") if isinstance(dj.get("neighbors"), dict) else {}
             out["neighbors"][run.seed] = {k: nb.get(k) for k in ("n_draws", "n_draws_logits", "n_draws_fully_matched",
-                                                                 "uncovered_share", "matched_frac", "target_ratio",
+                                                                 "uncovered_share", "uncovered_damage_share",
+                                                                 "uncovered_blocks", "matched_frac", "target_ratio",
                                                                  "credit_ratio_mean", "n_zero_credit_mean")}
+            blocks = out["neighbors"][run.seed]["uncovered_blocks"]
+            if isinstance(blocks, dict):            # the sides in the order q, k (the JSON stores them sorted)
+                out["neighbors"][run.seed]["uncovered_blocks"] = {s: blocks.get(s) for s in SIDES}
             bl = dj.get("blocks_logit") if isinstance(dj.get("blocks_logit"), dict) else {}
             per_head = bl.get("per_head") if isinstance(bl.get("per_head"), dict) else {}
             out["logit_blocks"][run.seed] = {
@@ -1571,7 +1862,7 @@ class _Collector:
             out["logit_blocks"][run.seed]["r2_dist_full"] = _mean_finite(per_head.get("r2_dist_full"))
             out["logit_blocks"][run.seed]["r2_dist_native"] = _mean_finite(per_head.get("r2_dist_native"))
         for name, parity in (chain.get("budget") or {}).items():
-            seeds = [int(s) for s in cfg.arm_seeds(name)]
+            seeds = [int(s) for s in self.arm_seeds(name)]
             out["parity"][name] = {s: {side: {k: float(parity[k][i, j]) for k in parity} for j, side in enumerate(SIDES)}
                                    for i, s in enumerate(seeds)}
             for s in seeds:
@@ -1616,9 +1907,10 @@ class _Collector:
                                                             "n80_pos_median", "n_suff_net_median", "pair_share_ratio",
                                                             "pair_share_median", "arith_max_rel", "links_subsampled",
                                                             "medians_over", "block_share")}
-                row["credit_side"] = {side: {"dense_credit_all_links": r.relu["dense_credit"][side],
+                row["credit_side"] = {side: {"dense_credit_positive_mass": r.relu["dense_credit"][side],
                                              "dense_credit_evaluation": ((credit.get(side) or {}).get("dense_credit")
                                                                          or {}).get(tau),
+                                             "n_links_no_mass": r.relu["n_links_no_mass"][side],
                                              **{k: (credit.get(side) or {}).get(k) for k in
                                                 ("credit_weighted_rate", "top10_share", "n80_neurons",
                                                  "median_rate_nonzero", "n_links_no_credit")}}
@@ -1645,10 +1937,11 @@ class _Collector:
                 dj = r.dec["json"]
                 info = ((dj.get("blocks") or {}).get(name)) if isinstance(dj.get("blocks"), dict) else None
                 info = info if isinstance(info, dict) else {}
-                den = float(self.dc_den[(arm, r.seed)].sum())
+                den = self.dc_den[(arm, r.seed)].sum(axis=1)          # links with positive mass per side
                 rows[r.seed] = {
                     "n_dense": {side: int(blk["n_dense"][j]) for j, side in enumerate(SIDES)},
-                    "dc": {side: float(blk["dc_num"][j].sum()) / den if den > 0 else NAN for j, side in enumerate(SIDES)},
+                    "dc": {side: float(blk["dc_num"][j].sum()) / float(den[j]) if den[j] > 0 else NAN
+                           for j, side in enumerate(SIDES)},
                     "per_head": {side: {k: (info.get(side) or {}).get(k) for k in ("n_dense_head", "credit_head")}
                                  for side in SIDES},
                     "damage": {m: {stage: float(np.mean(blk["kl_stage"][m][j] - blk["kl_stage"][m][0]))
@@ -1658,14 +1951,21 @@ class _Collector:
         return out
 
     def _paircheck_table(self) -> dict:
+        """Per arm (cap, budget) and seed the pair-or-co-activation control (prereg section 6):
+        the probed links, the classified ones, the chance value given the query side (per link
+        and its mean) next to the one under independence, per query head the probed and the
+        classified links, the links without verdict by reason (``no_pair``, ``self_link``,
+        ``key_silent``), the classes and the known answer; ``{"stale": [...]}`` for a file that
+        does not belong to the run read here."""
         out: dict[str, dict] = {}
         for arm in [a for a in (self.cfg.design.cap, self.cfg.design.budget) if a]:
-            for seed in self.cfg.arm_seeds(arm):
+            for seed in self.arm_seeds(arm):
                 path = self.paths.paircheck_json(seed, arm)
                 pj = self.read_json(path)
                 if pj is None:
                     self.problem(f"{arm}, Seed {seed}: {self.rel(path)} fehlt (Kontrolle „Paar oder Gleichlauf“).")
                     continue
+                self.code_of(path, pj)
                 run = self.runs.get((arm, int(seed)))
                 stale = []
                 if pj.get("config_sha256") != self.sha:
@@ -1682,10 +1982,14 @@ class _Collector:
                     out.setdefault(arm, {})[int(seed)] = {"stale": stale}
                     continue
                 summary = pj.get("summary") if isinstance(pj.get("summary"), dict) else {}
+                links = pj.get("links") if isinstance(pj.get("links"), dict) else {}
                 out.setdefault(arm, {})[int(seed)] = {
                     "n_links": pj.get("n_links"), "skipped": pj.get("skipped"),
-                    **{k: summary.get(k) for k in ("n_classified", "frac_shared_context", "mean_chance", "by_class",
-                                                   "known_answer")}}
+                    "excluded": {k: pj.get(f"n_{k}") for k in ("no_pair", "self_link", "key_silent")},
+                    "chance_given_query": links.get("chance_given_query"),
+                    **{k: summary.get(k) for k in ("n_classified", "frac_shared_context", "mean_chance_given_query",
+                                                   "mean_chance", "n_links_per_head", "n_classified_per_head",
+                                                   "by_class", "known_answer")}}
         return out
 
     def _exploratory(self, arms: dict) -> dict:
@@ -1694,11 +1998,11 @@ class _Collector:
         if self.labels:
             ter: dict[str, Any] = {"edges": self.edges, "kl": {}, "block_share": {}, "damage": {}}
             for arm in [a for a in (cfg.design.cap, cfg.design.budget) if a]:
-                runs = [self.runs[(arm, s)] for s in cfg.arm_seeds(arm) if (arm, s) in self.runs]
+                runs = [self.runs[(arm, s)] for s in self.arm_seeds(arm) if (arm, s) in self.runs]
                 if runs:
                     ter["kl"][arm] = {r.seed: r.terciles.get("kl") for r in runs}
             budget = cfg.design.budget
-            for r in [self.runs[(budget, s)] for s in cfg.arm_seeds(budget) if (budget, s) in self.runs] if budget else []:
+            for r in [self.runs[(budget, s)] for s in self.arm_seeds(budget) if (budget, s) in self.runs] if budget else []:
                 ter["block_share"][r.seed] = r.terciles.get("block_share")
                 ter["damage"][r.seed] = (r.dec or {}).get("terciles")
             out["terciles"] = ter
@@ -1754,14 +2058,14 @@ class _Collector:
         ka = {}
         for arm in arms:
             vals = [numbers(((self.runs[(arm, s)].ev.get("fidelity") or {}).get("0") or {}).get("kl_attn_head"))
-                    for s in cfg.arm_seeds(arm) if (arm, s) in self.runs]
+                    for s in self.arm_seeds(arm) if (arm, s) in self.runs]
             vals = [v for v in vals if v is not None and v.shape == (len(classes),)]
             if vals:
                 ka[arm] = np.mean(vals, axis=0)
         damage = None
         if d.budget:
             parts = []
-            for s in cfg.arm_seeds(d.budget):
+            for s in self.arm_seeds(d.budget):
                 run = self.runs.get((d.budget, s))
                 if run is None:
                     continue
@@ -1848,13 +2152,16 @@ def _design_role(cfg: ExperimentCfg, arm: str) -> str | None:
 
 
 # ============================================================================ entry point
-def collect(cfg: ExperimentCfg, out_root: str | os.PathLike) -> dict:
+def collect(cfg: ExperimentCfg, out_root: str | os.PathLike, seeds: list[int] | None = None) -> dict:
     """The bundle, tables, pilot, calibration, problems and inputs of one experiment (module
-    docstring)."""
-    c = _Collector(cfg, out_root)
+    docstring).  ``seeds``: a subset of the config's seeds (prereg section 13, the seeds that
+    ran first): the bundle's seeds are these (config order), every arm is planned for its
+    planned seeds among them (an arm planned for none of them is not planned), only their runs
+    are read; the stamps are still checked against the full config (its ``config_sha256``)."""
+    c = _Collector(cfg, out_root, seeds)
     c.read_baselines()
     c.read_all_runs()
-    same_links = c.links_agree()
+    c.links_agree()
     bundle = None
     sub_table: list[dict] = []
     chain: dict = {}
@@ -1864,8 +2171,8 @@ def collect(cfg: ExperimentCfg, out_root: str | os.PathLike) -> dict:
         subspace, sub_table = c.subspace()
         chain = c.chain(arms)
         gap = c.training_gap()
-        bundle = {"seeds": [int(s) for s in cfg.seeds], "design": c.design, "arms": arms,
-                  "blocks": c.bundle_blocks(same_links), "neighbors": c.bundle_neighbors(),
+        bundle = {"seeds": list(c.seeds), "design": c.design, "arms": arms,
+                  "blocks": c.bundle_blocks(), "neighbors": c.bundle_neighbors(),
                   "subspace": subspace, "links": c.bundle_links(), "chain": chain}
         if gap is not None:
             bundle["training_gap"] = gap
@@ -1889,6 +2196,7 @@ def collect(cfg: ExperimentCfg, out_root: str | os.PathLike) -> dict:
         c.problem(f"Für {len(c.unchecked_weights)} Läufe fehlt die Gewichtsdatei; ob ihre Auswertung zu ihrem Training "
                   "gehört, ist nicht geprüft.")
     tables = c.tables(arms, sub_table, gap, chain)
+    c.code_agrees()                      # after the tables: the pair checks record their code as well
     tables["data_check"] = {"ok": data_ok, "reasons": list(c.data_reasons)}
     tables["chain_extra"] = {k: chain.get(k) for k in ("rel_err_logits", "rel_err_logits_noise", "kl_noise")
                              if k in chain}

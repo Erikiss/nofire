@@ -76,8 +76,10 @@ eval:
   bootstrap_reps: 500
   noise_batch_sizes: [4, 3]
 
-# The same roles as in the main grid, so that the pilot and the report apply their rules here too.
+# The same roles as in the main grid, so that the pilot and the report apply their rules here too; kind smoke:
+# a function test of the chain and of the rule, not the main grid.
 design:
+  kind: smoke
   cap: A1
   budget: A2
   budget_dense_start: A2dense

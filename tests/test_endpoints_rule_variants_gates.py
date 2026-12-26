@@ -183,6 +183,56 @@ def f_sums(key, f: float, n: int = N_SUB) -> dict:
     return {"xy": f * a * b, "xx": a * a, "yy": b * b}
 
 
+# query heads of the per-head neighbour arrays that :func:`add_head_keys` writes: with two equal
+# heads a sum over the heads divided by 2 is the layer value bitwise (x + x = 2x, 2x / 2 = x)
+N_HEADS = 2
+
+
+def add_head_keys(bundle: dict) -> dict:
+    """The keys of the per-head form of wave 2b, derived in place from the layer form of a scenario,
+    so that the analysis of the result is the layer form's: ``neighbors`` gets ``ka_damage_head``
+    (the layer damage ``ka_damage`` in each of :data:`N_HEADS` heads), ``covered`` (every head in
+    every draw), ``ka_dense_head`` (per seed of the budget arm and stage none .. r8 the mean over the
+    documents of KA(stage) - KA(intact) of its primary block, in each head: the dense blocks' damage
+    that the layer form compared with) and ``uncovered_damage_share`` 0; every neighbour value of F
+    in the layer form (sums) becomes ``{"nb": the sums, "block": the sums of the pair's block}`` (the
+    block over all heads, which are all covered).  A key that is there already is kept, and a part
+    whose source is missing or not in the layer form is left as it is (prepare names it)."""
+    nb = bundle.get("neighbors")
+    if isinstance(nb, dict):
+        dmg = nb.get("ka_damage")
+        try:
+            dmg = None if dmg is None else np.asarray(dmg, dtype=np.float64)
+        except (TypeError, ValueError):
+            dmg = None
+        if dmg is not None and dmg.ndim == 3:
+            nb.setdefault("ka_damage_head", np.repeat(dmg[..., None], N_HEADS, axis=-1))
+            nb.setdefault("covered", np.ones((*dmg.shape[:2], N_HEADS), dtype=bool))
+        design = bundle.get("design") if isinstance(bundle.get("design"), dict) else {}
+        blk = ((bundle.get("blocks") or {}).get(design.get("budget")) or {}).get("primary")
+        try:
+            ka = np.asarray(blk["kl_stage"]["KA"], dtype=np.float64)
+        except (TypeError, KeyError, ValueError):
+            ka = None
+        if ka is not None and ka.ndim == 3 and ka.shape[1] >= len(STAGES):
+            damage = ka[:, 1:len(STAGES)] - ka[:, :1]                # [S, 6, D]: as endpoints._damage
+            per_seed = np.array([[float(damage[i, k].mean()) for k in range(len(STAGES) - 1)]
+                                 for i in range(ka.shape[0])])
+            nb.setdefault("ka_dense_head", np.repeat(per_seed[..., None], N_HEADS, axis=-1))
+        unc = nb.get("uncovered_share")
+        if unc is not None and np.ndim(unc) == 1:
+            nb.setdefault("uncovered_damage_share", np.zeros(len(unc)))
+    sub = bundle.get("subspace")
+    if isinstance(sub, dict) and isinstance(sub.get("neighbors"), dict):
+        block = sub.get("block") if isinstance(sub.get("block"), dict) else {}
+        for pair, values in sub["neighbors"].items():
+            if isinstance(values, list):
+                sub["neighbors"][pair] = [
+                    {"nb": v, "block": block.get(pair)} if isinstance(v, dict) and set(v) != {"nb", "block"} else v
+                    for v in values]
+    return bundle
+
+
 def make_links(seeds, n_docs: int, factors: dict, n_links: int = 600) -> dict:
     """Aligned strong links.  ``factors``: arm -> (factor on cancellation, factor on n80)
     relative to the values of the cap arm."""
@@ -223,7 +273,7 @@ def make_bundle(seeds=(0, 1, 2), n_docs: int = 200, *, levels: dict | None = Non
     levels, objectives, blocks, arm_seeds = levels or {}, objectives or {}, blocks or {}, arm_seeds or {}
     path = {r: a for r, a in PATH.items() if r not in drop_ranks}
     ctrl = {r: a for r, a in CTRL.items() if r not in drop_ranks}
-    design = {"cap": "A1", "budget": "A2", "budget_dense_start": "A2dense", "linear": "LIN",
+    design = {"kind": "main_grid", "cap": "A1", "budget": "A2", "budget_dense_start": "A2dense", "linear": "LIN",
               "alt_cap": "A1c5", "alt_budget": "A2c5", "path": dict(PATH), "capacity": dict(CTRL)}
     names = ["A1", "A2", "A2dense", "LIN", "A1c5", "A2c5", *path.values(), *ctrl.values()]
 
@@ -299,7 +349,7 @@ def make_bundle(seeds=(0, 1, 2), n_docs: int = 200, *, levels: dict | None = Non
               "subspace": subspace, "links": links, "chain": chain, "training_gap": {"gap_75": 0.10, "gap_end": 0.09}}
     if mutate is not None:
         mutate(bundle)
-    return bundle
+    return add_head_keys(bundle)
 
 
 # a clear refutation of the gap (E2, row "widerlegt"): l_m = 0.02 in the main analysis, with
@@ -1077,6 +1127,67 @@ def test_budget_parity_criteria_of_a2(field, entry, value, passes):
     # je Head und Seite höchstens 110 % seines Budgets (zurückgehaltener Strom), und auf den
     # Auswertungsdokumenten je Seite höchstens 110 % der aktiven Neuronen von A1."
     assert (chain_state("budget_parity", setitem("chain", "budget", "A2", field, entry, value)) == PASS) is passes
+
+
+BUDGET_0 = [(0.0, PASS, True), (np.inf, FAIL, False), (np.nan, NA, None)]
+BUDGET_0_IDS = ["budget_0_rate_0", "budget_0_rate_positive", "unknown"]
+
+
+@pytest.mark.parametrize("value, state, holds", BUDGET_0, ids=BUDGET_0_IDS)
+def test_budget_parity_with_a_head_whose_budget_is_zero(value, state, holds):
+    # "je Head und Seite höchstens 110 % seines Budgets": a head with budget 0 that does not fire has the
+    # ratio 0 (0 / 0 = 0, the convention of train and pilot; 0 <= 1.10 x 0) and is at parity; one that fires
+    # over a budget of 0 has the ratio +inf and breaks the parity; an unknown ratio leaves the check missing
+    # (section 4, "Fehlende Werte").  The same for the parity of A2dense, which decides whether the
+    # variant "Startpunkt" counts.
+    assert chain_state("budget_parity", setitem("chain", "budget", "A2", "head_ratio_max", (1, 0), value)) == state
+    b = endpoints.prepare(make_bundle(mutate=setitem("chain", "budget", "A2dense", "head_ratio_max", (2, 1), value)))
+    assert endpoints.parity_ok(b, "A2dense") is holds
+    assert endpoints.parity_ok(b, "A2") is True
+
+
+def test_a_dense_start_that_fires_over_a_budget_of_zero_does_not_count():
+    # section 6, "Startpunkt des Budget-Arms": the variant counts only with A2dense at budget parity
+    res = analyse(make_bundle(mutate=setitem("chain", "budget", "A2dense", "head_ratio_max", (2, 1), np.inf)))
+    entry = res["variants"]["start"]
+    assert entry["ran"] is True and entry["note"] == "A2dense does not hold budget parity"
+    assert entry["readings_not_counted"] == entry["readings"] and list(entry["readings"]) == ["start"]
+    assert res["chain"]["budget_parity"] == PASS
+
+
+SILENT_SOURCE = ("active_ratio_stream", "active_ratio_eval")
+SILENT_SOURCE_IDS = ["source_0_arm_0", "source_0_arm_active", "unknown"]
+
+
+@pytest.mark.parametrize("field", SILENT_SOURCE)
+@pytest.mark.parametrize("value, state, holds", BUDGET_0, ids=SILENT_SOURCE_IDS)
+def test_budget_parity_on_a_side_on_which_the_source_has_no_active_neuron(field, value, state, holds):
+    # "A2 hat in jedem Seed je Seite höchstens 102 % der aktiven Neuronen pro Token von A1 ... und auf den
+    # Auswertungsdokumenten je Seite höchstens 110 % der aktiven Neuronen von A1": on a side on which A1 has no
+    # active neuron, a budget arm without one is at parity (0 / 0 = 0), a budget arm with some is not (x / 0 = inf:
+    # more than 102 % or 110 % of nothing, collect writes it so), and an unknown ratio leaves the check missing
+    # (section 4, "Fehlende Werte").  The same for the parity of A2dense, which decides whether the variant
+    # "Startpunkt" counts.
+    assert chain_state("budget_parity", setitem("chain", "budget", "A2", field, (1, 0), value)) == state
+    b = endpoints.prepare(make_bundle(mutate=setitem("chain", "budget", "A2dense", field, (2, 1), value)))
+    assert endpoints.parity_ok(b, "A2dense") is holds
+    assert endpoints.parity_ok(b, "A2") is True
+    # an unknown ratio is named, a ratio of +inf (x / 0) is a number
+    named = [p for p in b[endpoints.PREPARED]["problems"] if "budget" in p]
+    assert bool(named) is (holds is None), named
+
+
+@pytest.mark.parametrize("field", SILENT_SOURCE)
+def test_a_dense_start_with_active_neurons_where_the_source_has_none_does_not_count(field):
+    # section 6, "Startpunkt des Budget-Arms": "Die Variante zählt nur, wenn A2dense die Budget-Parität hält"; A2dense
+    # with active neurons on a side on which A1 has none does not hold it.  The variant ran (its numbers are known)
+    # and is not counted, so its caveat stands; the main analysis does not read A2dense
+    res = analyse(make_bundle(mutate=setitem("chain", "budget", "A2dense", field, (2, 1), np.inf)))
+    entry = res["variants"]["start"]
+    assert entry["ran"] is True and entry["note"] == "A2dense does not hold budget parity"
+    assert entry["readings_not_counted"] == entry["readings"] and list(entry["readings"]) == ["start"]
+    assert res["chain"]["budget_parity"] == PASS and res["verdict"] == JA and res["notes"] == [C_START], brief(res)
+    assert not any("budget" in p for p in res["input_problems"]), res["input_problems"]
 
 
 @pytest.mark.parametrize("check, mutate", [
@@ -1879,9 +1990,10 @@ def test_rule_1_the_two_criteria_of_the_cap(fields, holds):
 
 
 def test_rule_2_smallest_objective_among_budget_arms_with_parity():
-    # "2. Die Budget-Arme bekommen die Einstellung, deren Budget-Arm das kleinste Trainingsziel hat, unter denen,
-    # bei denen er die Budget-Parität gegenüber dem gewählten Deckel-Arm einhält (die beiden Kriterien des
-    # zurückgehaltenen Stroms)."
+    # "2. Die Budget-Arme (A2, A2dense und A2c5) bekommen die Einstellung, deren Budget-Arm das kleinste
+    # Trainingsziel hat, unter denen, bei denen er die Budget-Parität gegenüber dem gewählten Deckel-Arm einhält
+    # (die beiden Kriterien des zurückgehaltenen Stroms) und sein Budget nutzt: je Seite mindestens 95 % der
+    # aktiven Neuronen pro Token des Deckel-Arms auf dem zurückgehaltenen Strom, wie in E2." (section 10)
     arms = budget_arms({(1.0, 10.0): 1.0, (0.3, 10.0): 0.5, (1.0, 1.0): 0.6})
     arm_at(arms, 0.3, 10.0)["active_ratio_stream"] = [1.0, 1.05]    # more than 102 % of the active neurons on one side
     arm_at(arms, 1.0, 1.0)["head_ratio_max"] = [1.25, 1.0]          # a head at 125 % of its budget
@@ -1893,13 +2005,15 @@ def test_rule_2_smallest_objective_among_budget_arms_with_parity():
 
 @pytest.mark.parametrize("fields, holds", [
     ({"active_ratio_stream": 1.02, "head_ratio_max": 1.10}, True),      # "höchstens 102 %", "höchstens 110 %"
-    ({"active_ratio_stream": [1.02, 0.9], "head_ratio_max": [1.10, 1.0]}, True),
+    ({"active_ratio_stream": [1.02, 0.95], "head_ratio_max": [1.10, 1.0]}, True),    # uses its budget: >= 95 %
+    ({"active_ratio_stream": [1.02, 0.949], "head_ratio_max": [1.10, 1.0]}, False),  # below 95 % on one side
+    ({"active_ratio_stream": [0.94, 1.0], "head_ratio_max": [1.10, 1.0]}, False),
     ({"active_ratio_stream": 1.021, "head_ratio_max": 1.0}, False),
     ({"active_ratio_stream": [0.9, 1.03], "head_ratio_max": [1.0, 1.0]}, False),
     ({"active_ratio_stream": 1.0, "head_ratio_max": 1.11}, False),
     ({"active_ratio_stream": [1.0, 1.0], "head_ratio_max": [1.0, 1.2]}, False),
-    # only "die beiden Kriterien des zurückgehaltenen Stroms": the pilot does not ask for the
-    # evaluation documents
+    # only the criteria of the held-out stream (parity and the budget use of at least 95 %, section
+    # 10, rule 2): the pilot does not ask for the evaluation documents
     ({"active_ratio_stream": 1.0, "head_ratio_max": 1.0, "active_ratio_eval": 1.5}, True),
 ])
 def test_rule_2_the_two_stream_criteria_of_parity(fields, holds):

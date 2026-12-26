@@ -55,8 +55,23 @@ dauerfeuer status       --config configs/pythia410m_core.yaml --out OUT
 
 `run-all` trainiert, misst, zerlegt und vergleicht; jeder Schritt überspringt, was schon fertig
 ist. `report` braucht keine GPU und kein Modell: Es liest nur die Ergebnisdateien und schreibt
-`OUT/runs/<experiment>/report/` (`bericht.md`, `summary.json`). Mehrere GPUs:
-`run-seeds --gpus 0,1,...`.
+`OUT/runs/<experiment>/report/` (`bericht.md`, `summary.json`); `report --seeds 0,1,2` wertet nur
+diese Seeds aus, wenn die Config weitere plant (die gestaffelte Option der Präregistrierung,
+Abschnitt 13); nennt `--seeds` alle Seeds der Config, ist es der vollständige Bericht. Nennt ein
+Befehl mit `--seeds` oder `--arms` Paare aus Seed und Arm, die die Config nicht plant, überspringt
+er sie und meldet „nicht geplant und übersprungen: …“ (mit `--gpus` im Log des Seeds); ohne diese
+Optionen arbeitet er auf dem, was die Config plant, und meldet nichts.
+
+Mehrere GPUs: `run-seeds --gpus 0,1,...` startet bei mehr als einem Seed je Seed einen Prozess
+auf einer GPU der Liste (mit einem Seed rechnet der Befehl selbst, auf `--device`). Vorher
+rechnet ein Prozess auf der ersten GPU der Liste einmal die nativen Baselines
+(`evaluate --baselines-only`), bei `run-all` nach den Seeds auch den Unterraumvergleich; der
+aufrufende Prozess selbst belegt keine GPU. Die Ausgaben dieser Prozesse stehen in
+`OUT/runs/<experiment>/logs/`. Der Unterraumvergleich (`compare`) hält je Dokument für jede
+Entität (Arm und Seed, deren dichter Teil verglichen wird) eine float32-Karte von etwa 62 MiB
+(T = 1 024, 16 Köpfe) und für F Karten in float64; für die drei Seeds des Hauptrasters
+(24 Entitäten) ergibt diese Rechnung etwa 3 GiB auf dem Gerät, auf dem er rechnet (geschätzt,
+nicht gemessen); der Bedarf wächst linear mit der Zahl der Seeds.
 
 ## Aufbau
 
@@ -67,5 +82,10 @@ ist. `report` braucht keine GPU und kein Modell: Es liest nur die Ergebnisdateie
 | `notebooks/` | dünne Notebooks, erzeugt von `scripts/build_notebooks.py` |
 | `tests/` | Tests mit bekannten Antworten auf winzigen Modellen beider Architekturen |
 | `docs/` | Präregistrierung, Entscheidungen, Quellenprüfung, Nachtrag, Befund |
+
+Ein Arm einer Config mit `center_inputs: false` zentriert seine Eingabe nicht (Standard: an; jede
+mitgelieferte Config zentriert jeden Arm; Präregistrierung, Abschnitte 2 und 13). Der Abschnitt
+`design` einer Config nennt die Art des Experiments (`kind`: `main_grid`, `calibration`,
+`exploratory` oder `smoke`); `kind: null` lädt nur, wenn der Abschnitt sonst nichts angibt.
 
 Tests: `pip install -e ".[dev]" && pytest tests -q` (CPU, ohne Netz außer den markierten Tests).

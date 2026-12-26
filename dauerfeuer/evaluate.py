@@ -79,6 +79,20 @@ Conventions
                             divided by ``max(|dl|, REL_ERR_FLOOR)`` instead of ``sum |C|``, for
                             arms without a dense path.  It grows with the number of links
                             wherever a link's ``|dl|`` is small (see ``_credit_pass``).
+* Dense credit (``credit.q`` / ``credit.k``, decision 3; preregistration, section 3: a link
+  without positive mass on a side does not count for that side's mean): every strong link with
+  positive mass on a side adds credit shares that sum to 1 over that side's neurons, a link
+  without adds nothing.  ``dense_credit[t]`` is the sum of ``credit_{side}_doc`` over the
+  neurons with rate ``>= t`` divided by ``dense_credit_denominator``, the sum of
+  ``credit_{side}_doc`` over all documents, heads and neurons -- the number of strong links
+  with positive mass on that side (``n_links_positive_mass`` = ``n_links -
+  n_links_no_credit``) up to rounding.  The JSON states this in
+  ``dense_credit_normalisation``.  (Computed as before decision 3 was written down:
+  ``credit.credit_summary`` receives ``credit_{side}_doc.sum(0) / n_links`` and divides it by
+  its own sum, which makes the sum of ``credit_{side}_doc`` the effective denominator, so the
+  stored numbers are those of earlier results to the last bit.)  ``credit_weighted_rate``,
+  ``top10_share`` and ``n80_neurons`` use the same pooled credit; ``per_head.dense_credit`` is
+  the dense share within each head's own credit.
 * Ratios of signed sums (``pair_share_ratio``, pooled and per head, and the block shares) are
   NaN, not an unbounded number, when ``|denominator| < RATIO_GUARD_REL * sum |terms|`` (the
   terms are the per-link values whose sum is the denominator); the JSON counts the heads with
@@ -166,6 +180,13 @@ F64_CHUNK_ELEMENTS = 1 << 24
 POOL_KEYS = ("text_separation", "counts", "content_sha256", "format_version", "fingerprint", "eval_train_overlap")
 
 NAN = float("nan")
+
+# How the dense credit of a side is normalised (decision 3), as recorded in the JSON.
+DENSE_CREDIT_NORMALISATION = (
+    "dense_credit[t] = sum of credit_{side}_doc over the neurons with rate >= t / dense_credit_denominator; "
+    "dense_credit_denominator = sum of credit_{side}_doc over all documents, heads and neurons = the number of "
+    "strong links with positive mass on this side (n_links_positive_mass, up to rounding); a link without "
+    "positive mass on this side does not count")
 
 # Per-link records of the credit pass: name -> dtype of the stored array.
 LINK_DTYPES = {
@@ -1161,17 +1182,28 @@ def _credit_pass(sess: Session, folded: FoldedQK, dense_q: torch.Tensor, dense_k
 
 def _credit_side(credit_doc: np.ndarray, n_links: int, rate0: np.ndarray, n_no_credit: int,
                  thresholds: list[float]) -> dict:
-    """Source summaries of one side.  ``credit_doc`` ``[n_docs, H, M]`` summed credit shares,
-    ``rate0`` ``[H, M]`` stored firing rates of the primary window.  The pooled credit is
-    ``p = credit_doc.sum(0) / n_links``; ``credit.credit_summary`` renormalises it to sum 1, which
-    only matters when links without positive credit exist (``n_links_no_credit``).  ``per_head``
-    is the dense share WITHIN each head's credit (NaN for a head without credit)."""
+    """Source summaries of one side.  ``credit_doc`` ``[n_docs, H, M]`` summed credit shares
+    (float64), ``rate0`` ``[H, M]`` stored firing rates of the primary window, ``n_links`` all
+    strong links, ``n_no_credit`` those without positive mass on this side.
+
+    The pooled credit handed to ``credit.credit_summary`` is ``credit_doc.sum(0) / n_links``
+    (as before decision 3 was written down, so that the stored numbers do not move in the last
+    bit); ``credit_summary`` divides it by its own sum, so the effective denominator is
+    ``dense_credit_denominator = credit_doc.sum()``.  Every link with positive mass on this side
+    adds shares summing to 1 and a link without adds nothing, so that sum is the number of
+    links with positive mass on this side (``n_links_positive_mass = n_links - n_no_credit``,
+    up to rounding) and ``dense_credit[t]`` is the mean over those links of the share of the
+    neurons with rate >= t (``DENSE_CREDIT_NORMALISATION``; NaN without such a link).
+    ``per_head`` is the dense share WITHIN each head's credit (NaN for a head without credit)."""
     p = torch.from_numpy(credit_doc.sum(0) / max(n_links, 1))
     rate = torch.from_numpy(rate0)
     heads = [credit.credit_summary(p[h], rate[h], thresholds)["dense_credit"] for h in range(p.shape[0])]
     r0 = rate0.astype(np.float64)
     return {
         **credit.credit_summary(p, rate, thresholds),
+        "dense_credit_denominator": float(credit_doc.sum()),
+        "n_links_positive_mass": int(n_links) - int(n_no_credit),
+        "dense_credit_normalisation": DENSE_CREDIT_NORMALISATION,
         "median_rate_nonzero": _median(r0[r0 > 0]),
         "n_links_no_credit": int(n_no_credit),
         "per_head": {"dense_credit": {str(t): [float(d[str(t)]) for d in heads] for t in thresholds}},
@@ -1494,12 +1526,15 @@ def run_evaluation(sess: Session, seeds=None, arms=None, force: bool = False) ->
 
     ``seeds`` / ``arms`` (arm names) default to all of the config; a seed or arm the config does
     not have raises ``ValueError`` before anything runs.  A pair that the config does not plan
-    (``cfg.planned(seed, arm)`` is False: the arm's ``seeds`` leave the seed out) is left out
-    without a trace.  Returns ``{"evaluated": [...], "skipped": [...], "missing_weights":
-    [...]}`` with ``[seed, arm]`` entries: ``skipped`` are the pairs whose stored result was
-    returned (``force`` not set), ``missing_weights`` the planned pairs without a weights
-    file."""
+    (``cfg.planned(seed, arm)`` is False: the arm's ``seeds`` leave the seed out) is left out.
+    Returns ``{"evaluated": [...], "skipped": [...], "missing_weights": [...], "not_planned":
+    [...]}`` with ``[seed, arm]`` entries in the order of ``seeds`` and ``arms``: ``skipped`` are
+    the pairs whose stored result was returned (``force`` not set), ``missing_weights`` the
+    planned pairs without a weights file, ``not_planned`` the pairs left out because the config
+    does not plan them -- listed only when ``seeds`` or ``arms`` is given (empty when both take
+    their defaults)."""
     cfg, paths = sess.cfg, sess.paths
+    explicit = seeds is not None or arms is not None
     seeds = list(cfg.seeds) if seeds is None else list(seeds)
     known = [a.name for a in cfg.arms]
     arms = known if arms is None else list(arms)
@@ -1508,10 +1543,12 @@ def run_evaluation(sess: Session, seeds=None, arms=None, force: bool = False) ->
     unknown_seeds = [s for s in seeds if s not in cfg.seeds]
     _require(not unknown_seeds, f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
     run_baselines(sess, force=force)
-    summary: dict[str, list] = {"evaluated": [], "skipped": [], "missing_weights": []}
+    summary: dict[str, list] = {"evaluated": [], "skipped": [], "missing_weights": [], "not_planned": []}
     for seed in seeds:
         for arm in arms:
             if not cfg.planned(seed, arm):
+                if explicit:
+                    summary["not_planned"].append([seed, arm])
                 continue
             if not paths.weights(seed, arm).exists():
                 summary["missing_weights"].append([seed, arm])

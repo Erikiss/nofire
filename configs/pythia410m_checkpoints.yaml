@@ -57,8 +57,10 @@ train:
   log_every: 50
   prefix_autocast: float16  # frozen prefix on GPU while training, as in the main grid (docs/entscheidungen.md, section "Messung")
 
-# The two arms are Arm 1 and Arm 2 of the main grid; one seed carries no confirmatory claim.
+# The two arms are Arm 1 and Arm 2 of the main grid; one seed carries no confirmatory claim (exploratory,
+# docs/praeregistrierung.md, section "Explorativ": A1 and A2 at a few checkpoints, one seed each).
 design:
+  kind: exploratory
   cap: A1
   budget: A2
 

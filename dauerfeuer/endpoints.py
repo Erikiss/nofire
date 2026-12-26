@@ -9,12 +9,16 @@ The bundle
 ``S`` seeds of an arm, ``D`` evaluation documents, measures ``m`` in :data:`MEASURES`::
 
     seeds     list of the design's seeds
-    design    arm names by role: cap, budget, budget_dense_start, linear, alt_cap, alt_budget (str),
+    design    ``kind`` (the config's ``design.kind``: "main_grid", "exploratory", "smoke",
+              "calibration" or None; only "main_grid" is the main grid, :func:`main_grid`);
+              arm names by role: cap, budget, budget_dense_start, linear, alt_cap, alt_budget (str),
               path, capacity ({rank: arm} for the ranks 0, 1, 2, 4, 8); optional planned sizes:
               n_docs (D; without it, the documents of the cap arm's primary KL), n_seeds
               (checked by "Vollständigkeit" when given), n_draws (default 40), n_docs_subspace
               (48), n_nb_f (10); optional ``planned``: {arm: [seeds]}, every arm of the
-              configuration with the seeds it is planned for (see "The plan" below)
+              configuration with the seeds it is planned for (see "The plan" below); optional
+              ``full_plan`` (a bundle of a seed subset): {"seeds": [...], "planned": {arm: [seeds]}},
+              the seeds and the plan of the whole configuration
     arms      {arm: {"seeds": [...],
                      "kl": {reading: {m: [S, D]}},     per-document mean KL; readings "primary"
                                                         (window from 0), "shifted" (windows from
@@ -23,22 +27,43 @@ The bundle
                      "objective": [S]}}                 held-out training objective, no hinge
               only arms whose result files are complete for all of their seeds
     blocks    {budget arm: {definition: {"n_dense": [S, 2] dense neurons per side (q, k),
-                                         "dc_num": [S, 2, D], "dc_den": [D] or [S, D],
+                                         "dc_num": [S, 2, D],
+                                         "dc_den": [D], [S, D] or [S, 2, D],
                                          "kl_stage": {m: [S, n_stage, D]}}}}
+              ``dc_den``: per document the strong links with positive mass, one array for every
+              seed and side ([D]), per seed ([S, D]) or per seed and side ([S, 2, D], what
+              collect writes: the credit summed over all neurons of a side);
               definitions: "primary", "thr10", "thr50", "win512", "win1024", "stream";
               stage axis in the order of :data:`STAGES`; a seed without dense neuron holds the
               intact value at every stage and zeros in ``dc_num`` (section 3: DC = 0 and every
               damage S = 0 there; the analysis enforces it whatever the arrays hold)
-    neighbors {"ka_damage": [S, n_draws, n_stage - 1]  mean over documents of KA(set replaced)
-                                                        minus KA(intact), stages as STAGES[1:]
-               "uncovered_share": [S]}                  share of the dense credit in blocks for
-                                                        which no comparison set could be drawn;
-                                                        without it the specificity cannot be
-                                                        tested (section 6, "Nachbarn")
-    subspace  {"block": {pair: sums}, "block_full": {pair: sums}, "neighbors": {pair: [sums, ...]},
+    neighbors {"ka_damage": [S, n_draws, n_stage - 1]  mean over documents and query heads of
+                                                        KA(set replaced) minus KA(intact), stages
+                                                        as STAGES[1:] (descriptive)
+               "ka_damage_head": [S, n_draws, n_stage - 1, Hq]  the same per query head (mean
+                                                        over documents): D^nb_h of section 6
+               "covered": [S, n_draws, Hq]              bool: every dense block the head reads
+                                                        has a comparison set in the draw
+               "ka_dense_head": [S, n_stage - 1, Hq]    per query head the mean over documents
+                                                        of KA(dense blocks removed at the stage)
+                                                        minus KA(intact): D_h of section 6
+               "uncovered_share": [S]                   share of the pooled dense credit (both
+                                                        sides) in blocks without comparison set
+               "uncovered_damage_share": [S]}           share of the damage S_KA(nichts) of the
+                                                        dense removal (per query head, negative
+                                                        values as 0) in the query heads that read
+                                                        a block without comparison set (a set in
+                                                        fewer than half of the planned draws);
+                                                        NaN where unknown; without these two the
+                                                        specificity cannot be tested in a seed
+                                                        with a block (section 6, "Nachbarn")
+    subspace  {"block": {pair: sums}, "block_full": {pair: sums},
+               "neighbors": {pair: [{"nb": sums, "block": sums} or None, ...]},
                "path": {rank: {pair: sums}}, "path_full": {rank: {pair: sums}},
                "block_vs_path": {rank: {seed: sums}}}
-              pair = "s1-s2"; sums = {"xy": [n], "xx": [n], "yy": [n]} per document
+              pair = "s1-s2"; sums = {"xy": [n], "xx": [n], "yy": [n]} per document; a
+              neighbour draw holds the sums of the neighbour and of the block comparison over the
+              query heads covered in the draw in both seeds (None: unknown)
     links     {arm: {seed: {"doc": [L], "cancellation": [L], "n80": [L]}}}  NaN = not defined;
               links of all arms of a seed are aligned
     chain     raw numbers of the measuring chain, see :func:`chain_states`
@@ -82,9 +107,9 @@ with its planned seeds: a dict of arm names, each with a non-empty list of seeds
 its design that it does not have, so an arm it cuts is missing from the design's roles as well:
 the cuts are judged by ROLE (cap, budget, budget_dense_start, linear, alt_cap, alt_budget, and
 path and capacity of every rank), and a role the design does not name is not planned.  Section
-12 concerns the main grid only (:func:`main_grid`: the design names the path arm or the control
-of rank 8, which section 12 never cuts); in the design of another experiment nothing is cut and
-nothing is checked against section 12.  With a plan the analysis reads the cuts from it:
+12 concerns the main grid only (:func:`main_grid`: ``design["kind"] == "main_grid"``); in the
+design of another experiment nothing is cut and nothing is checked against section 12.  With a
+plan the analysis reads the cuts from it:
 
 * an arm counts as run only with results for exactly its planned seeds.  An arm entry for other
   seeds (fewer, more or others) did not run, and the entry of an arm that is not planned (a cut
@@ -102,7 +127,17 @@ nothing is checked against section 12.  With a plan the analysis reads the cuts 
 * every cut that section 12 does not allow (a never-cut role missing from the design or the plan,
   or planned for fewer seeds; the 5 % pair missing, cut apart or to more than one seed; the ranks
   2 and 4 cut in part, or an arm of theirs planned for fewer seeds; cut 2 without cut 1) is
-  listed under ``plan["not_allowed"]`` of the result and in ``input_problems``.
+  listed under ``plan["not_allowed"]`` of the result and in ``input_problems``, and makes the
+  verdict "nicht entscheidbar" ("Steht eine solche Kürzung trotzdem in der Konfiguration, ist
+  das Urteil nicht entscheidbar."; :func:`analyse`).
+
+A bundle of a subset of the configuration's seeds (section 13: the seeds that ran first are
+evaluated before the others) has as ``planned`` the plan restricted to its seeds (an arm planned
+for none of them is not planned) and as ``full_plan`` the seeds and the plan of the whole
+configuration.  The arms are read against ``planned``; the cuts are judged against
+``full_plan`` (:func:`cuts_not_allowed`), because a cut stands in the configuration: the 5 % pair
+cut to one seed outside the subset is cut 1, not a cut that section 12 does not allow (in the
+subset the pair is not planned, so the variant "Deckel 5 %" did not run).
 
 Without ``planned`` (older bundles) the cuts are inferred from the results as before: the ranks
 2 and 4 are cut when none of their four arms has results, and the 5 % pair runs with one seed
@@ -135,7 +170,6 @@ CUT_ARMS = {"path": CUT_RANKS, "capacity": CUT_RANKS}        # what section 12 m
 # only cut of seeds
 NEVER_CUT_ROLES = ("cap", "budget", "budget_dense_start", "linear")
 ONE_SEED_PAIR = ("alt_cap", "alt_budget")
-GRID_RANK = max(REQUIRED_RANKS)    # rank 8: its path arm or control marks the design of the main grid
 CUTS_INFERRED = "Kürzungen erschlossen, nicht aus der Konfiguration gelesen."
 
 # planned sizes (section 4, "Fehlende Werte"); the design may state them
@@ -165,6 +199,8 @@ CHAIN_LIMITS = {
     "cap_dense_credit": 0.01, "cap_frac_over": 0.01, "active_ratio_stream": 1.02,
     "head_ratio": 1.10, "active_ratio_eval": 1.10, "active_ratio_eval_note": 1.05,
 }
+# the numbers of the budget parity of a budget arm, each [S, 2] (``chain["budget"][arm]``)
+BUDGET_FIELDS = ("active_ratio_stream", "head_ratio_max", "active_ratio_eval")
 
 
 # --------------------------------------------------------------------------- tests and families
@@ -287,6 +323,9 @@ def _criterion(a, b, one_seed_ok: bool = False) -> bool:
 PREPARED = "_prepared"      # key of the record that :func:`prepare` leaves in the bundle it returns
 SECTIONS = ("design", "arms", "blocks", "neighbors", "subspace", "links", "chain", "training_gap")
 _SUMS = ("xy", "xx", "yy")
+# the per-seed arrays of bundle["neighbors"] (one row per seed of the budget arm)
+NEIGHBOR_ARRAYS = ("ka_damage", "ka_damage_head", "covered", "ka_dense_head", "uncovered_share",
+                   "uncovered_damage_share")
 _INT = re.compile(r"[+-]?[0-9]+")
 
 
@@ -415,25 +454,51 @@ def _prepare_design(d) -> dict:
     return out
 
 
-def _prepare_planned(planned, seeds: list[int]) -> dict[str, list[int]]:
-    """``design["planned"]`` as ``{arm: [int seeds]}`` in the given order.  Raises for a plan that
-    is not a dict keyed by arm names, and for a list of seeds that is not one (an entry that is not
-    an integer, a seed twice), that is empty (a cut arm is absent from the plan, it is not planned
-    for no seed) or that names a seed the bundle does not have."""
+def _prepare_planned(planned, seeds: list[int], label: str = "design['planned']",
+                     whose: str = "the bundle") -> dict[str, list[int]]:
+    """``design["planned"]`` (named ``label`` in the messages) as ``{arm: [int seeds]}`` in the
+    given order.  Raises for a plan that is not a dict keyed by arm names, and for a list of seeds
+    that is not one (an entry that is not an integer, a seed twice), that is empty (a cut arm is
+    absent from the plan, it is not planned for no seed) or that names a seed not in ``seeds``
+    (the seeds of ``whose``)."""
     if not isinstance(planned, dict):
-        raise ValueError("design['planned'] must be a dict {arm: [seeds]}")
+        raise ValueError(f"{label} must be a dict {{arm: [seeds]}}")
     out: dict[str, list[int]] = {}
     for arm, raw in planned.items():
         if not isinstance(arm, str):
-            raise ValueError(f"design['planned']: the key {arm!r} is not an arm name")
-        got = _seed_list(raw, f"design['planned'][{arm!r}]")
+            raise ValueError(f"{label}: the key {arm!r} is not an arm name")
+        got = _seed_list(raw, f"{label}[{arm!r}]")
         if not got:
-            raise ValueError(f"design['planned'][{arm!r}] names no seed (a cut arm is absent from the plan)")
+            raise ValueError(f"{label}[{arm!r}] names no seed (a cut arm is absent from the plan)")
         foreign = [s for s in got if s not in seeds]
         if foreign:
-            raise ValueError(f"design['planned'][{arm!r}] names the seeds {foreign}, which are not seeds of the bundle")
+            raise ValueError(f"{label}[{arm!r}] names the seeds {foreign}, which are not seeds of {whose}")
         out[arm] = got
     return out
+
+
+def _prepare_full_plan(full, planned: dict[str, list[int]] | None, seeds: list[int]) -> dict:
+    """``design["full_plan"]`` of a bundle of a seed subset (module docstring, "The plan") as
+    ``{"seeds": [int], "planned": {arm: [int seeds]}}``.  Raises unless it is a dict with exactly
+    the keys "seeds" (the configuration's seeds, integers, none twice, every seed of the bundle
+    among them) and "planned" (a plan for those seeds, :func:`_prepare_planned`), and unless the
+    bundle's ``planned`` (``planned``, already prepared; required) is that plan restricted to the
+    bundle's seeds: per arm its planned seeds among them (the order is not compared), an arm with
+    none of them left out."""
+    if not isinstance(full, dict) or set(full) != {"seeds", "planned"}:
+        raise ValueError("design['full_plan'] must be a dict with the keys 'seeds' and 'planned'")
+    every = _seed_list(full["seeds"], "design['full_plan']['seeds']")
+    outside = [s for s in seeds if s not in every]
+    if outside:
+        raise ValueError(f"design['full_plan']['seeds'] {every} lacks the seeds {outside} of the bundle")
+    plan = _prepare_planned(full["planned"], every, "design['full_plan']['planned']", "design['full_plan']")
+    if planned is None:
+        raise ValueError("design['full_plan'] needs design['planned'], the plan of the bundle's seeds")
+    restricted = {arm: {s for s in got if s in seeds} for arm, got in plan.items()}
+    if {arm: got for arm, got in restricted.items() if got} != {arm: set(got) for arm, got in planned.items()}:
+        raise ValueError("design['planned'] is not design['full_plan']['planned'] restricted to the seeds of the "
+                         "bundle")
+    return {"seeds": every, "planned": plan}
 
 
 def _arms_of_the_plan(arms: dict, raw_arms: dict, planned: dict[str, list[int]], problems: list[str]) -> dict:
@@ -459,14 +524,13 @@ def _arms_of_the_plan(arms: dict, raw_arms: dict, planned: dict[str, list[int]],
 
 
 def main_grid(design: dict) -> bool:
-    """Is the design the plan of the main grid, the only one that section 12 cuts?  Section 12 never
-    cuts A4r8 and K8, the path arm and the control of rank 8, and the reduced designs of the other
-    experiments (``configs/smoke_pythia70m.yaml``: ranks up to 2; ``configs/pythia410m_checkpoints.yaml``:
-    cap and budget arm only) have neither.  So a design that names one of the two is the main
-    grid's: every other role of the main grid that it does not name was cut (a validated
-    configuration removes a cut arm from its design too).  A design that names neither is another
-    experiment's: it cuts nothing, and section 12 does not apply to it."""
-    return design["path"].get(GRID_RANK) is not None or design["capacity"].get(GRID_RANK) is not None
+    """Is the design the plan of the main grid, the only one that section 12 cuts?  It is iff its
+    ``kind`` (the config's ``design.kind``) is "main_grid"; a design without a kind (None) is not.
+    Every role of the main grid that its design does not name was cut (a validated configuration
+    removes a cut arm from its design too), so a main grid without the arms of rank 8, which
+    section 12 never cuts, records them under ``plan["not_allowed"]``.  Another experiment's design
+    cuts nothing, and section 12 does not apply to it."""
+    return design.get("kind") == "main_grid"
 
 
 def _role_arm(design: dict, role: str, rank: int | None = None) -> str | None:
@@ -513,7 +577,15 @@ def cuts_not_allowed(design: dict, seeds: list[int]) -> list[str]:
     both for the same single seed; the four roles of the ranks 2 and 4 are planned all, each for
     every seed, or none; and the ranks 2 and 4 are cut only together with cut 1.  The messages only
     report: what the analysis does follows from the plan alone (a cut arm is not used, a planned
-    arm without results for its planned seeds did not run, a rank cut in part did not run)."""
+    arm without results for its planned seeds did not run, a rank cut in part did not run).
+
+    A cut stands in the configuration, so the design of a seed subset (``design["full_plan"]``,
+    module docstring) is judged by the plan of the whole configuration and against its seeds,
+    ``full_plan["seeds"]`` in place of ``seeds``: the 5 % pair planned for one seed outside the
+    subset is cut 1, which section 12 allows."""
+    full = design.get("full_plan")
+    if full is not None:
+        design, seeds = {**design, "planned": full["planned"]}, list(full["seeds"])
     planned = design.get("planned")
     if planned is None or not main_grid(design):
         return []
@@ -605,9 +677,9 @@ def _prepare_block(blk, S: int, D: int | None) -> dict | None:
     if n_dense is None or (n_dense < 0).any():
         return None
     dc_num = _array(blk.get("dc_num"), (S, len(SIDES), D), finite=False)
-    dc_den = _array(blk.get("dc_den"), (D,), finite=False)
-    if dc_den is None:
-        dc_den = _array(blk.get("dc_den"), (S, D), finite=False)
+    dc_den = None
+    for shape in ((D,), (S, D), (S, len(SIDES), D)):
+        dc_den = _array(blk.get("dc_den"), shape, finite=False) if dc_den is None else dc_den
     stage = blk.get("kl_stage")
     if dc_num is None or dc_den is None or not isinstance(stage, dict):
         return None
@@ -628,11 +700,11 @@ def decomposition_unknown(blk: dict, seeds) -> list[str]:
     and the stages of a seed without block are not read (section 4, "Fehlende Werte":
     "Ausgenommen sind die Stufen der Zerlegung in einem Seed ohne dichten Block")."""
     has = _has_block(blk)
-    den = np.asarray(blk["dc_den"], dtype=np.float64)
+    den = np.asarray(blk["dc_den"], dtype=np.float64)       # [D], [S, D] or [S, 2, D]
     out = [] if den.ndim != 1 or np.isfinite(den).all() else ["dc_den"]
     for i, s in enumerate(seeds):
         what = []
-        if den.ndim == 2 and not np.isfinite(den[i]).all():
+        if den.ndim >= 2 and not np.isfinite(den[i]).all():
             what.append("dc_den")
         if has[i] and not np.isfinite(np.asarray(blk["dc_num"][i], dtype=np.float64)).all():
             what.append("dc_num")
@@ -671,30 +743,77 @@ def _prepare_blocks(raw: dict, arms: dict, D: int | None, problems: list[str]) -
     return out
 
 
+def _bool_array(x, shape: tuple) -> np.ndarray | None:
+    """``x`` as a new bool array of ``shape`` (``None`` matches any length): a bool array, or a
+    numeric one that holds only 0 and 1; None otherwise."""
+    if x is None:
+        return None
+    try:
+        raw = np.asarray(x)
+    except (TypeError, ValueError):
+        return None
+    if raw.ndim != len(shape) or any(n is not None and raw.shape[i] != n for i, n in enumerate(shape)):
+        return None
+    if raw.dtype.kind == "b":
+        return raw.astype(bool)
+    if raw.dtype.kind not in "iuf" or not np.isin(raw, (0, 1)).all():
+        return None
+    return raw.astype(bool)
+
+
 def _prepare_neighbors(raw, budget_arm: dict | None, design: dict, problems: list[str]) -> dict | None:
-    """``ka_damage`` [S, n, >= 6] with S the budget arm's seeds and n at most the planned draws
-    (missing draws count as draws that do not count); ``uncovered_share`` [S].  Either becomes
-    None otherwise.  NaN stays: whether a draw counts is decided per draw."""
+    """The neighbour draws of the budget arm (S its seeds, n at most the planned draws; missing
+    draws count as draws that do not count): ``ka_damage`` [S, n, >= 6]; ``ka_damage_head``
+    [S, n, >= 6, Hq] and ``covered`` [S, n, Hq] (bool, or 0/1) with the same n and Hq;
+    ``ka_dense_head`` [S, >= 6, Hq]; ``uncovered_share`` and ``uncovered_damage_share`` [S].
+    Each becomes None (and a problem) if it is not in that form; the per-head arrays all
+    become None if they do not agree in n and Hq.  NaN stays: whether a draw counts is decided
+    per draw."""
     if raw is None:
         return None
     S = len(budget_arm["seeds"]) if budget_arm is not None else None
+    n_max, n_st = design.get("n_draws", N_DRAWS), len(STAGES) - 1
     out = dict(raw)
     dmg = _array(raw.get("ka_damage"), (S, None, None), finite=False) if S else None
-    if dmg is not None and (dmg.shape[1] > design.get("n_draws", N_DRAWS) or dmg.shape[2] < len(STAGES) - 1):
+    if dmg is not None and (dmg.shape[1] > n_max or dmg.shape[2] < n_st):
         dmg = None
     if dmg is None and raw.get("ka_damage") is not None:
         problems.append("neighbors['ka_damage']: not [seeds of the budget arm, at most the planned draws, stages]")
-    unc = _array(raw.get("uncovered_share"), (S,), finite=False) if S else None
-    if unc is None and raw.get("uncovered_share") is not None:
-        problems.append("neighbors['uncovered_share']: not one value per seed of the budget arm")
-    out.update(ka_damage=dmg, uncovered_share=unc)
+    head = _array(raw.get("ka_damage_head"), (S, None, None, None), finite=False) if S else None
+    if head is not None and (head.shape[1] > n_max or head.shape[2] < n_st or head.shape[3] < 1):
+        head = None
+    if head is None and raw.get("ka_damage_head") is not None:
+        problems.append("neighbors['ka_damage_head']: not [seeds of the budget arm, at most the planned draws, stages, "
+                        "query heads]")
+    cov = _bool_array(raw.get("covered"), (S, None, None)) if S else None
+    if cov is None and raw.get("covered") is not None:
+        problems.append("neighbors['covered']: not [seeds of the budget arm, draws, query heads] of yes/no")
+    dense = _array(raw.get("ka_dense_head"), (S, None, None), finite=False) if S else None
+    if dense is not None and dense.shape[1] < n_st:
+        dense = None
+    if dense is None and raw.get("ka_dense_head") is not None:
+        problems.append("neighbors['ka_dense_head']: not [seeds of the budget arm, stages, query heads]")
+    if head is not None and cov is not None and dense is not None \
+            and not (cov.shape == head.shape[:2] + head.shape[3:] and dense.shape[2] == head.shape[3]):
+        problems.append(f"neighbors: ka_damage_head {head.shape}, covered {cov.shape} and ka_dense_head {dense.shape} "
+                        "do not agree in draws and query heads")
+        head = cov = dense = None
+    shares = {}
+    for key in ("uncovered_share", "uncovered_damage_share"):
+        shares[key] = _array(raw.get(key), (S,), finite=False) if S else None
+        if shares[key] is None and raw.get(key) is not None:
+            problems.append(f"neighbors['{key}']: not one value per seed of the budget arm")
+    out.update(ka_damage=dmg, ka_damage_head=head, covered=cov, ka_dense_head=dense, **shares)
     return out
 
 
 def _prepare_subspace(raw, design: dict, problems: list[str]) -> dict | None:
     """Per-document sums of F: ``xy``, ``xx``, ``yy`` with exactly n_docs_subspace finite values
-    each, else None (F not computable for that pair); neighbour lists with exactly n_nb_f such
-    sums, else None (whether the block lies above the neighbours is unknown)."""
+    each, else None (F not computable for that pair).  Neighbour lists with exactly n_nb_f
+    entries, else None (whether the block lies above the neighbours is unknown); an entry is
+    ``{"nb": sums, "block": sums}`` (the neighbour draw and the block over the heads covered in
+    it), anything else (None, or sums in the earlier form without the block's part over the same
+    heads) is an unknown entry, None."""
     if raw is None:
         return None
     n, k = design.get("n_docs_subspace", N_DOCS_SUBSPACE), design.get("n_nb_f", N_NEIGHBOR_F)
@@ -730,12 +849,20 @@ def _prepare_subspace(raw, design: dict, problems: list[str]) -> dict | None:
     if not isinstance(neighbors, dict):
         problems.append("subspace[neighbors]: not a dict of seed pairs")
         neighbors = {}
+    def draw(v, what: str) -> dict | None:
+        if not (isinstance(v, dict) and set(v) == {"nb", "block"}):
+            problems.append(f"{what}: not {{'nb': sums, 'block': sums}} over the heads covered in the draw (unknown)")
+            return None
+        parts = {part: sums(v[part], f"{what}[{part}]") for part in ("nb", "block")}
+        return None if any(x is None for x in parts.values()) else parts
+
     for p, values in neighbors.items():
         key = _pair_key(p, "subspace[neighbors]")
-        got = [sums(v, f"subspace[neighbors][{key}]") for v in values] if isinstance(values, (list, tuple)) else None
-        if got is None or len(got) != k or any(v is None for v in got):
+        got = None
+        if isinstance(values, (list, tuple)) and len(values) == k:
+            got = [draw(v, f"subspace[neighbors][{key}][{i}]") for i, v in enumerate(values)]
+        else:
             problems.append(f"subspace[neighbors][{key}]: not {k} neighbour values of F")
-            got = None
         if key in out["neighbors"]:
             raise ValueError(f"subspace[neighbors]: the seed pair {key} appears twice")
         out["neighbors"][key] = got
@@ -812,13 +939,20 @@ def _prepare_chain(raw, arms: dict, seeds: list[int], design: dict, problems: li
         if out["scale"] is None:
             note("scale", "not finite numbers for KN_mean_ablation and KA_uniform")
 
-    def per_arm(key: str, fields: tuple[str, ...] | None, shape) -> dict:
+    def per_arm(key: str, fields: tuple[str, ...] | None, shape, plus_inf: tuple[str, ...] = ()) -> dict:
+        """Per arm the ``fields`` (or one array) of ``ch[key]``, [S, *shape] finite; a field in
+        ``plus_inf`` may also hold +inf (NaN and -inf stay unknown)."""
         v = ch.get(key)
         if v is None:
             return {}
         if not isinstance(v, dict):
             note(key, "not a dict of arms")
             return {}
+
+        def field(x, f: str) -> np.ndarray | None:
+            a = _array(x.get(f), (S, *shape), finite=f not in plus_inf)
+            return None if a is None or np.isnan(a).any() or (a == -np.inf).any() else a
+
         got: dict = {}
         for arm, x in v.items():
             S = n_seeds(arm)
@@ -826,18 +960,23 @@ def _prepare_chain(raw, arms: dict, seeds: list[int], design: dict, problems: li
                 a = _array(x, (S, *shape))
                 ok = a is not None
             else:
-                a = {f: _array(x.get(f), (S, *shape)) for f in fields} if isinstance(x, dict) else None
+                a = {f: field(x, f) for f in fields} if isinstance(x, dict) else None
                 ok = a is not None and all(y is not None for y in a.values())
             if ok:
                 got[arm] = a
             else:
-                note(f"{key}][{arm}", f"not {S} seeds of finite values")
+                note(f"{key}][{arm}", f"not {S} seeds of finite values" + (
+                    f" ({', '.join(plus_inf)}: finite or +inf)" if plus_inf else ""))
         return got
 
     out["noise_arm"] = per_arm("noise_arm", MEASURES, ())
     out["credit_arith"] = per_arm("credit_arith", None, ())
     out["cap"] = per_arm("cap", ("dense_credit", "frac_over"), (len(SIDES),))
-    out["budget"] = per_arm("budget", ("active_ratio_stream", "head_ratio_max", "active_ratio_eval"), (len(SIDES),))
+    # a ratio whose reference is 0 while the arm fires is +inf (x / 0 = inf for x > 0, the convention
+    # of train, pilot and collect): a head that fires over a budget of 0, or a side on which the
+    # source arm has no active neuron (on the held-out stream or on the evaluation documents) while
+    # the budget arm has; the parity does not hold (section 6), it is not unknown
+    out["budget"] = per_arm("budget", BUDGET_FIELDS, (len(SIDES),), plus_inf=BUDGET_FIELDS)
     if "calibration" in ch:
         cal = ch["calibration"]
         if isinstance(cal, dict):
@@ -881,11 +1020,11 @@ def _into_bundle_order(out: dict, seeds: list[int]) -> None:
             arm["objective"] = arm["objective"][idx]
         for blk in out["blocks"].get(name, {}).values():
             blk["n_dense"], blk["dc_num"] = blk["n_dense"][idx], blk["dc_num"][idx]
-            if blk["dc_den"].ndim == 2:
+            if blk["dc_den"].ndim >= 2:
                 blk["dc_den"] = blk["dc_den"][idx]
             blk["kl_stage"] = {m: x[idx] for m, x in blk["kl_stage"].items()}
         if name == d["budget"] and nb is not None:
-            for key in ("ka_damage", "uncovered_share"):
+            for key in NEIGHBOR_ARRAYS:
                 if nb[key] is not None:
                     nb[key] = nb[key][idx]
         for key in ("noise_arm", "cap", "budget"):
@@ -910,13 +1049,15 @@ def prepare(bundle: dict) -> dict:
     lists what was set aside and the unknown values of a decomposition that is read (see
     :func:`decomposition_unknown`).  An arm whose list of seeds holds an entry that is not an
     integer, or a seed twice, did not run.  With a plan (``design["planned"]``, see the module
-    docstring) the arms are read against it (:func:`_arms_of_the_plan`), and every cut in it that
-    section 12 does not allow is listed (:func:`cuts_not_allowed`).  Last, the per-seed values of
-    every arm are put into the order of the bundle's seeds (:func:`_into_bundle_order`); the
+    docstring) the arms are read against it (:func:`_arms_of_the_plan`), and every cut that section
+    12 does not allow is listed (:func:`cuts_not_allowed`: in the plan of the whole configuration,
+    ``design["full_plan"]``, where the bundle is that of a seed subset).  Last, the per-seed values
+    of every arm are put into the order of the bundle's seeds (:func:`_into_bundle_order`); the
     messages above name the seeds of an arm as its results listed them.  Calling it again on its own
     result returns that result.  Raises only for a bundle that is malformed as a whole: a section
     of the wrong type, a design without cap or budget arm, the bundle's seeds or keys of ranks and
-    seeds that are not integers or name one twice, a malformed plan (:func:`_prepare_planned`)."""
+    seeds that are not integers or name one twice, a malformed plan (:func:`_prepare_planned`,
+    :func:`_prepare_full_plan`)."""
     if not isinstance(bundle, dict):
         raise ValueError("the bundle must be a dict")
     if isinstance(bundle.get(PREPARED), dict):
@@ -930,6 +1071,8 @@ def prepare(bundle: dict) -> dict:
         raise ValueError("bundle['seeds'] names no seed")
     if design.get("planned") is not None:
         design["planned"] = _prepare_planned(design["planned"], seeds)
+    if design.get("full_plan") is not None:
+        design["full_plan"] = _prepare_full_plan(design["full_plan"], design.get("planned"), seeds)
     problems: list[str] = []
     raw_arms = bundle.get("arms") or {}
     n_docs = _doc_count(raw_arms, design)
@@ -985,7 +1128,11 @@ def cap_ok(bundle: dict, name: str) -> bool | None:
 
 def parity_ok(bundle: dict, name: str | None) -> bool | None:
     """Budget parity of one budget arm against the arm its budget comes from; None if the
-    numbers are missing or not one finite value per seed and side (unknown, not violated)."""
+    numbers are missing or not one known value per seed and side (unknown, not violated).  A
+    ratio of +inf (x / 0 for x > 0) breaks the parity: a head that fires over a budget of 0, or
+    a side on which the source arm has no active neuron while the budget arm has; a head with
+    budget 0 and rate 0 (a side where neither arm fires) has the ratio 0 and is at parity
+    (0 <= 1.10 x 0)."""
     b = (bundle.get("chain") or {}).get("budget", {}).get(name) if name else None
     if b is None:
         return None
@@ -1144,10 +1291,12 @@ def add_tests(fam: Family, rd: Reading, bundle: dict, W: np.ndarray) -> None:
     pair = _same_seeds(bundle, rd.cap, rd.budget)
     blk = _block(bundle, rd)
     if "dauerfeuer" in rd.conditions and blk is not None:
+        # DC per side over the links with positive mass on that side: dc_den [S, 2, D] per seed
+        # and side, or one denominator for both sides ([D] or [S, D])
         num, den = _dc_num(blk), np.asarray(blk["dc_den"], dtype=np.float64)
-        den = np.broadcast_to(den, (num.shape[0], num.shape[-1]))
         for i, side in enumerate(SIDES):
-            _add_ratio(fam, f"{tag}DC_{side}", num[:, i], den, W, DC_MIN)
+            den_side = den[:, i] if den.ndim == 3 else np.broadcast_to(den, (num.shape[0], num.shape[-1]))
+            _add_ratio(fam, f"{tag}DC_{side}", num[:, i], den_side, W, DC_MIN)
     # path and control arms count for their rank only where they are usable (ran with this
     # reading's KL, cap holds, trained out); the tests of one that ran but counts as not run
     # cannot be computed (section 4, "p-Wert")
@@ -1384,15 +1533,27 @@ def component_counts(blk: dict, m_d: list[str]) -> list[int | None]:
 def neighbor_specificity(bundle: dict, blk: dict, c_seed: list[int | None]) -> dict:
     """Section 6, "Nachbarn": is being replaceable specific to the dense neurons?
 
-    A draw counts if removing its sets raises the attention KL by more than 0.1 % of KA(A2) and
-    its residual damage at c(seed) is known (both values finite).  Specific: over all seeds
-    fewer than 5 %, and in no seed more than 10 %, of the counting draws have, at the stage
-    c(seed), a residual damage at most as large as the dense blocks' of that seed.  Only the
-    seeds with a dense block take part.  Not testable when, over these seeds, fewer than half of
-    the PLANNED draws (n_draws per seed) count or none counts in one of them, when c(seed) is
-    undefined in one of them, when the residual of the blocks themselves is unknown, or when in
-    one of them blocks with more than half of its dense credit have no comparison set (or that
-    share is unknown).  ``specific`` is None when this cannot be tested."""
+    Every comparison of a draw ``j`` is made over its covered query heads ``V_j`` (a head is
+    covered when every dense block it reads has a set in the draw), with ``Hq`` query heads,
+    ``D^nb_h`` = ``ka_damage_head`` (KA of head h with the draw's sets removed, at a stage,
+    minus intact) and ``D_h`` = ``ka_dense_head`` (the same for the dense blocks):
+
+        removal_j  = sum_{h in V_j} D^nb_h(none) / Hq,   residual_j = sum_{h in V_j} D^nb_h(c) / Hq
+        rho_j      = residual_j / removal_j,             rho_D,j = sum_{V_j} D_h(c) / sum_{V_j} D_h(none)
+
+    with ``c`` = c(seed).  A draw counts if removal_j > 0.1 % of KA(A2) (``NOISE_REL`` times the
+    intact KA of the budget arm's block, mean over seeds and documents), removal_j and
+    residual_j are finite, and the dense blocks' residual in the same heads is known: D_h(c) and
+    D_h(none) finite on V_j and their sum of D_h(none) positive.  A counting draw is "at most as
+    large" iff rho_j <= rho_D,j.  Specific: over all seeds fewer than 5 %, and in no seed more
+    than 10 %, of the counting draws are at most as large.  Only the seeds with a dense block
+    take part.  Not testable when, over these seeds, fewer than half of the PLANNED draws
+    (n_draws per seed) count or none counts in one of them, when c(seed) is undefined in one of
+    them, when a per-head array is missing or not in the planned form (prepare set it aside),
+    or when in one of them blocks without comparison set carry more than half of its dense
+    credit (``uncovered_share``) or more than half of its damage S_KA(nichts)
+    (``uncovered_damage_share``), or either share is unknown.  ``specific`` is None when this
+    cannot be tested."""
     nb = bundle.get("neighbors")
     out = {"specific": None, "testable": False, "reason": None}
     if nb is None:
@@ -1402,45 +1563,53 @@ def neighbor_specificity(bundle: dict, blk: dict, c_seed: list[int | None]) -> d
         return {**out, "reason": "no seed has a dense block"}
     if any(c_seed[s] is None for s in with_block):
         return {**out, "reason": "c(σ) is not defined in a seed with a dense block"}
-    dmg = nb.get("ka_damage")                       # [S, n <= n_draws, n_stage - 1] or None
-    if dmg is None:
-        return {**out, "reason": "the neighbour draws are not in the planned form"}
+    head, covered, dense = (nb.get(k) for k in ("ka_damage_head", "covered", "ka_dense_head"))
+    missing = [k for k, v in (("ka_damage_head", head), ("covered", covered), ("ka_dense_head", dense)) if v is None]
+    if missing:
+        return {**out, "reason": "the neighbour draws per query head are missing or not in the planned form "
+                                 f"({', '.join(missing)})"}
     planned = bundle["design"].get("n_draws", N_DRAWS)
+    Hq = head.shape[3]
     ka = np.asarray(blk["kl_stage"]["KA"], dtype=np.float64)
     floor = NOISE_REL * ka[:, 0].mean()
     n_le = n_count = 0
     per_seed = []
     for s in with_block:
-        c = c_seed[s]
-        stage = STAGES.index(STAGE_OF_RANK[c])
-        own_none, own = _damage(blk, "KA", "none")[s].mean(), _damage(blk, "KA", STAGE_OF_RANK[c])[s].mean()
-        if not (np.isfinite(own_none) and np.isfinite(own)):
-            return {**out, "reason": "the residual damage of the dense blocks is unknown in a seed"}
-        if not own_none > 0:
-            return {**out, "reason": "removing the dense blocks does not raise the attention KL in some seed"}
-        removal, residual = dmg[s, :, 0], dmg[s, :, stage - 1]
-        counts = np.isfinite(removal) & np.isfinite(residual) & (removal > floor)
+        k = STAGES.index(STAGE_OF_RANK[c_seed[s]]) - 1                 # index into STAGES[1:]
+        v = covered[s]                                                   # [n, Hq]
+        removal = np.where(v, head[s, :, 0, :], 0.0).sum(axis=-1) / Hq
+        residual = np.where(v, head[s, :, k, :], 0.0).sum(axis=-1) / Hq
+        d_none, d_c = dense[s, 0][None, :], dense[s, k][None, :]       # [1, Hq]
+        dense_known = (np.isfinite(d_none) | ~v).all(axis=-1) & (np.isfinite(d_c) | ~v).all(axis=-1)
+        den_d = np.where(v, d_none, 0.0).sum(axis=-1)
+        num_d = np.where(v, d_c, 0.0).sum(axis=-1)
+        counts = np.isfinite(removal) & np.isfinite(residual) & (removal > floor) & dense_known & (den_d > 0)
         with np.errstate(divide="ignore", invalid="ignore"):
-            rho = residual / removal
-        le = counts & (rho <= own / own_none)
+            rho, rho_d = residual / removal, num_d / den_d
+        le = counts & (rho <= rho_d)
         per_seed.append({"seed_index": s, "counting": int(counts.sum()), "at_most_block": int(le.sum()),
                          "share": float(le.sum() / counts.sum()) if counts.any() else float("nan"),
-                         "rho_block": float(own / own_none)})
+                         "rho_dense_mean": float(rho_d[counts].mean()) if counts.any() else float("nan")})
         n_le, n_count = n_le + int(le.sum()), n_count + int(counts.sum())
     n_planned = planned * len(with_block)
-    out.update(per_seed=per_seed, n_draws=int(n_planned), n_draws_stored=int(dmg.shape[1] * len(with_block)),
+    out.update(per_seed=per_seed, n_draws=int(n_planned), n_draws_stored=int(head.shape[1] * len(with_block)),
                n_counting=n_count)
-    uncovered = nb.get("uncovered_share")
+    uncovered, damage_share = nb.get("uncovered_share"), nb.get("uncovered_damage_share")
     if uncovered is None or not np.isfinite(uncovered[with_block]).all():
-        # "Fehlt diese Angabe, ist die Spezifität nicht prüfbar." (one value per seed with a block)
+        # "Fehlt eine dieser Angaben für einen Seed mit Block, ist die Spezifität nicht prüfbar."
         return {**out, "reason": "the share of the dense credit without comparison set is missing"}
     out["uncovered_share"] = uncovered.tolist()
+    if damage_share is None or not np.isfinite(damage_share[with_block]).all():
+        return {**out, "reason": "the share of the damage without comparison set is missing"}
+    out["uncovered_damage_share"] = damage_share.tolist()
     if n_count < 0.5 * n_planned:
         return {**out, "reason": "fewer than half of the planned draws count"}
     if any(p["counting"] == 0 for p in per_seed):       # "... oder in einem dieser Seeds keine"
         return {**out, "reason": "no draw counts in some seed"}
     if np.any(uncovered[with_block] > 0.5):
         return {**out, "reason": "blocks with more than half of the dense credit have no comparison set"}
+    if np.any(damage_share[with_block] > 0.5):
+        return {**out, "reason": "blocks without comparison set carry more than half of the damage S_KA(nichts)"}
     pooled = n_le / n_count
     worst = max(p["share"] for p in per_seed)
     return {**out, "testable": True, "pooled_share": float(pooled), "worst_seed_share": float(worst),
@@ -1480,7 +1649,14 @@ def subspace_state(bundle: dict, r_star: int | None, seeds_with_block: list[int]
 
     For the block, "every seed pair" means the pairs in which both seeds have a dense block, in
     both rows (met and refuted), and the block needs a dense block in at least two seeds.  For
-    the path every pair counts."""
+    the path every pair counts.
+
+    "F des Blocks liegt in jedem Seed-Paar über allen Werten der Nachbarn desselben Paars,
+    jeweils über dieselben Heads gerechnet": each of the n_nb_f neighbour draws of a pair holds
+    F of the neighbours and F of the block over the heads covered in that draw in both seeds;
+    the block lies above the neighbours in the pair iff every draw has both values finite and
+    F(block) > F(neighbours).  A draw without a value (unknown, or one F not defined there) or
+    a pair without the planned draws leaves "above" not shown."""
     sub = bundle.get("subspace")
     out: dict = {"state": UNCLEAR, "block": {}, "path": {}, "neighbors": {}, "block_full": {}, "path_full": {}}
     if not sub:
@@ -1505,9 +1681,11 @@ def subspace_state(bundle: dict, r_star: int | None, seeds_with_block: list[int]
         if p in sub.get("block_full", {}):
             out["block_full"][p] = f_value(sub["block_full"][p])
         if p in sub.get("neighbors", {}):
-            # None: not the planned n_nb_f values, so "über allen Werten der Nachbarn" is unknown
+            # None: not the planned n_nb_f values, so "über allen Werten der Nachbarn" is unknown;
+            # an entry None: that draw is unknown
             values = sub["neighbors"][p]
-            out["neighbors"][p] = None if values is None else [f_value(s)["value"] for s in values]
+            out["neighbors"][p] = None if values is None else [
+                None if v is None else {part: f_value(v[part])["value"] for part in ("nb", "block")} for v in values]
         if r_star is not None and p in sub.get("path", {}).get(r_star, {}):
             out["path"][p] = f(sub["path"][r_star][p])
         if r_star is not None and p in sub.get("path_full", {}).get(r_star, {}):
@@ -1519,9 +1697,12 @@ def subspace_state(bundle: dict, r_star: int | None, seeds_with_block: list[int]
     block_ok = len(seeds_with_block) >= 2            # precondition of the block
     block_same = block_ok and all_pairs("block", lambda v: v["lo"] >= F_SAME, block_pairs)
     path_same = r_star is not None and all_pairs("path", lambda v: v["lo"] >= F_SAME, pairs)
+    def above(draws: list | None) -> bool:
+        return bool(draws) and all(d is not None and np.isfinite(d["block"]) and np.isfinite(d["nb"])
+                                   and d["block"] > d["nb"] for d in draws)
+
     above_neighbors = block_ok and bool(block_pairs) and all(
-        p in out["block"] and out["neighbors"].get(p) and np.all(out["block"][p]["value"] > np.asarray(out["neighbors"][p]))
-        for p in block_pairs)
+        p in out["block"] and above(out["neighbors"].get(p)) for p in block_pairs)
     block_other = (block_arm_trained_out is True and block_ok
                    and all_pairs("block", lambda v: v["hi"] <= F_OTHER, block_pairs)
                    and all_pairs("block_full", lambda v: v["value"] >= F_SAME, pairs))
@@ -1648,6 +1829,9 @@ def chain_states(bundle: dict) -> tuple[dict[str, str], dict]:
         credit_arith      {arm: [S]} largest |sum of pairs - centred logit| / sum |C| over strong links
         cap               {arm: {"dense_credit": [S, 2], "frac_over": [S, 2]}}
         budget            {arm: {"active_ratio_stream": [S, 2], "head_ratio_max": [S, 2], "active_ratio_eval": [S, 2]}}
+                          each may be +inf (x / 0 for x > 0): a head fires over a budget of 0, or
+                          the source arm has no active neuron on a side where the budget arm has;
+                          the parity then does not hold (NaN and -inf are unknown)
         calibration       {"passed": bool, "outside_factor3": bool}
 
     ``S`` is the number of seeds the arm ran with.  The adapter passes if both of its numbers are
@@ -1987,8 +2171,9 @@ def plan_record(bundle: dict) -> dict:
     :data:`CUTS_INFERRED`), ``main_grid`` (:func:`main_grid`: False for the design of another
     experiment, which section 12 does not concern and which cuts nothing), ``one_seed_pair``
     (cut 1, :func:`one_seed_pair`), ``ranks_cut`` (cut 2, :func:`cut_ranks`), ``not_allowed``
-    (:func:`cuts_not_allowed`; None without a plan and for a design that is not the main grid's:
-    nothing was checked against section 12) and ``without_results``: the planned arms, in the
+    (:func:`cuts_not_allowed`, for a seed subset in the plan of the whole configuration; None
+    without a plan and for a design that is not the main grid's: nothing was checked against
+    section 12) and ``without_results``: the planned arms, in the
     plan's order, that did not run because the prepared bundle has no results of them for exactly
     their planned seeds (no entry, an entry that :func:`_prepare_arm` rejects, or results for
     other seeds); None without a plan (there is nothing to compare with)."""
@@ -2002,6 +2187,22 @@ def plan_record(bundle: dict) -> dict:
         "not_allowed": None if planned is None or not grid else cuts_not_allowed(d, list(bundle["seeds"])),
         "without_results": None if planned is None else [a for a in planned if _arm(bundle, a) is None],
     }
+
+
+CUT_NOT_ALLOWED = "Kürzung außerhalb von Abschnitt 12: "
+
+
+def cut_not_allowed(decision: dict, items: list[str]) -> dict:
+    """Section 12: "Steht eine solche Kürzung trotzdem in der Konfiguration, ist das Urteil nicht
+    entscheidbar."  ``decision`` (of ``verdict.decide``) with the verdict "nicht entscheidbar",
+    first reason :data:`CUT_NOT_ALLOWED` followed by ``items`` (the cuts that section 12 does not
+    allow, :func:`cuts_not_allowed`), then the reasons of ``decision`` if it was undecided already;
+    the verdict rests on no refuted condition."""
+    reasons = [CUT_NOT_ALLOWED + "; ".join(items)]
+    if decision["verdict"] == verdict.UNDECIDED:
+        reasons += list(decision["reasons"])
+    return {**decision, "verdict": verdict.UNDECIDED, "verdict_label": verdict.VERDICT_LABELS[verdict.UNDECIDED],
+            "reasons": reasons, "rests_on": []}
 
 
 def analyse(bundle: dict, *, reps: int = 100_000, reps_median: int = 10_000, boot_seed: int = 0) -> dict:
@@ -2072,6 +2273,9 @@ def analyse(bundle: dict, *, reps: int = 100_000, reps_median: int = 10_000, boo
                                                  if label not in v["readings_not_counted"]}}
                for k, v in variants.items()}
     decision = verdict.decide(chain, conditions, counted, notes=notes)
+    plan = plan_record(bundle)
+    if plan["not_allowed"]:
+        decision = cut_not_allowed(decision, plan["not_allowed"])
     return {
         "verdict": decision["verdict"], "verdict_label": decision["verdict_label"], "reasons": decision["reasons"],
         "rests_on": decision["rests_on"], "contradictions": decision["contradictions"], "notes": notes,
@@ -2086,6 +2290,6 @@ def analyse(bundle: dict, *, reps: int = 100_000, reps_median: int = 10_000, boo
         "literal_readings": literal_readings(bundle, main, sub),
         "bootstrap": {"reps": int(reps), "reps_median": int(min(reps_median, reps)), "seed": int(boot_seed),
                       "n_docs": None if n_docs is None else int(n_docs)},
-        "plan": plan_record(bundle),
+        "plan": plan,
         "input_problems": list(bundle[PREPARED]["problems"]),
     }

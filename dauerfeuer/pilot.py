@@ -32,7 +32,9 @@ Numbers per trained arm come from its ``meta.json`` (held-out stream, folded wei
 budget arms ``active_ratio_stream`` per side = (mean firing rate x neurons of the budget arm) /
 (the same of the chosen cap arm), i.e. the ratio of active neurons per token, and
 ``head_ratio_max`` per side = max over heads of (mean rate of the head's neurons) / (its budget
-target), x / 0 = inf for x > 0 and 0 / 0 = 0 (rule 2, ``gates.parity_holds``).  Rule 6 measures
+target), x / 0 = inf for x > 0 and 0 / 0 = 0 (rule 2, ``gates.parity_holds``: a budget arm holds
+when it keeps parity, ``active_ratio_stream`` at most 1.02 and ``head_ratio_max`` at most 1.10 on
+both sides, and uses its budget, ``active_ratio_stream`` at least 0.95 on both sides).  Rule 6 measures
 the chosen cap arm and the chosen linear control on the evaluation documents
 (``evaluate.evaluate_arm``; ``KA`` = ``fidelity["0"]["kl_attn"]``, ``KN`` =
 ``fidelity["0"]["kl_next"]``, the means over the offset-0 window).
@@ -45,6 +47,14 @@ not trained and get ``objective`` NaN and ``not_trained``.  By rule 4 such a set
 delivered, so no choice is final: the pilot stops with ``RuntimeError`` and the table of every
 arm so far (:func:`format_table`) in the message, and writes no file.
 
+Rule 5 also asks that the rounds of the pilot have the same ICA basis (all arms of a seed share
+it, docs/praeregistrierung.md, section 2).  Every round fits or reads the basis of the pilot's
+seed in its own run directory (``train.load_or_fit_basis``); ``basis_sha256`` (:func:`basis_sha256`,
+a hash of the basis tensors, not of the file, which also records the round's identity) is
+recorded per round, and when the rounds' hashes differ, or a round has no basis file, the gate
+gets the blocker "Die Runden des Piloten haben nicht dieselbe ICA-Basis (Seed s): ..." naming
+the rounds, so that training needs the blockers accepted.
+
 Roles the design does not have are left out, and the gate (``gates.pilot_gate``) gets a
 neutral stand-in for them: no budget arm (or no chosen cap setting to take a budget from) ->
 a budget choice that is final and holds; no path arm with capacity control -> their objectives
@@ -53,7 +63,8 @@ equal to the cap arm's; no linear control (or no chosen cap setting) -> rule 6 i
 4 alone; its blocker, when no setting holds, is "Bei keiner Einstellung hält der Deckel."
 
 The result is ``<run>/pilot_choice.json`` (``RunPaths.pilot_choice_json``), written only when the
-gate has nothing pending; training reads it (``train.resolve_settings``).  Its ``budget`` is
+gate has nothing pending; training reads it (``train.resolve_settings``).  ``basis_sha256`` maps
+every round to the hash of its basis (None for a round without one).  Its ``budget`` is
 null in three cases, told apart by ``roles`` and ``gate``: the design has no budget arm
 (``roles.budget`` null), no cap setting held (no stage 2; ``cap`` null too, blocker "Bei keiner
 Einstellung hält der Deckel."), or no budget setting held (blocker "Bei keiner Einstellung hält
@@ -72,6 +83,7 @@ to move away; ``force`` does that.  The choice records ``pilot_inputs_sha256``
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
 import time
@@ -82,7 +94,7 @@ from . import gates
 from .config import ArmSpec, DesignCfg, ExperimentCfg
 from .paths import RunPaths
 from .session import Session, derive_session, open_session
-from .utils import as_float, log, read_json, sha256_text, write_json
+from .utils import as_float, log, read_json, sha256_text, torch_load, write_json
 
 SIDES = ("q", "k")
 STAND_IN_CHOICE = {"chosen": {}, "extend": [], "missing": [], "final": True}  # a role the pilot does not have
@@ -235,6 +247,42 @@ def _ratio(x: float, ref: float) -> float:
     if ref == 0:
         return math.inf if x > 0 else 0.0
     return x / ref
+
+
+BASIS_TENSORS = ("M_k", "D_k", "M_q", "D_q")  # the tensors of init_ica.Basis
+
+
+def basis_sha256(path: Path) -> str | None:
+    """SHA-256 of the ICA basis stored in ``path`` by ``train.load_or_fit_basis``: over the
+    tensors :data:`BASIS_TENSORS` in this order, each as the line ``"<name> <dtype> <shape>"``
+    followed by its bytes (C order, on the CPU); None if the file does not exist.  Not the hash
+    of the file: the file also records the identity of the round that fitted the basis
+    (experiment and config hash), which differs from round to round."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    state = torch_load(path)
+    h = hashlib.sha256()
+    for name in BASIS_TENSORS:
+        t = state[name].detach().cpu().contiguous()
+        h.update(f"{name} {t.dtype} {tuple(t.shape)}\n".encode())
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()
+
+
+def basis_blocker(seed: int, shas: dict[str, str | None]) -> str | None:
+    """The blocker of rule 5 when the rounds ``shas`` (round -> :func:`basis_sha256` of its basis
+    of seed ``seed``, None without a basis file) do not all have the same basis; None when they
+    do.  The line names the rounds of each basis (in the order of ``shas``) and those without
+    one."""
+    groups: dict[str | None, list[str]] = {}
+    for name, sha in shas.items():
+        groups.setdefault(sha, []).append(name)
+    if None not in groups and len(groups) <= 1:
+        return None
+    parts = [f"{', '.join(names)}: " + ("keine Basis (basis.pt fehlt)" if sha is None else f"Basis {sha[:12]}")
+             for sha, names in groups.items()]
+    return f"Die Runden des Piloten haben nicht dieselbe ICA-Basis (Seed {seed}): {'; '.join(parts)}."
 
 
 def _kl(rsess: Session, seed: int, arm: str, force: bool) -> dict:
@@ -497,6 +545,11 @@ def pilot_on_session(sess: Session, force: bool = False) -> dict:
     gate = gates.pilot_gate(cap_choice, budget_choice or STAND_IN_CHOICE, path_objective, capacity_objective,
                             kl["cap"] if rule6 else STAND_IN_KL, kl["linear"] if rule6 else STAND_IN_KL,
                             kl["linear_full"])
+    # rule 5: the rounds of the pilot have the same ICA basis
+    bases = {name: basis_sha256(p.sessions[name].paths.basis(p.seed)) for name in p.rounds}
+    different = basis_blocker(p.seed, bases)
+    if different is not None:
+        gate = {**gate, "blockers": [*gate["blockers"], different], "clear": False}
     doc = {**sess.stamp(), "pilot_inputs_sha256": pilot_inputs_sha256(cfg), "seed": p.seed, "steps": p.steps,
            "complete": not gate["pending"],
            "cap": _choice_entry(cap_choice, bool(extend_cap)),
@@ -510,7 +563,7 @@ def pilot_on_session(sess: Session, force: bool = False) -> dict:
            "choices": {"cap": _summary(cap_choice, bool(extend_cap)),
                        "budget": _summary(budget_choice, extended_budget),
                        "linear": _summary(lin_choice, bool(extend_lin))},
-           "arms": p.entries, "eval": kl, "gate": gate, "rounds": p.rounds}
+           "arms": p.entries, "eval": kl, "gate": gate, "rounds": p.rounds, "basis_sha256": bases}
     table = format_table(doc)
     log("\n" + table)
     if gate["pending"]:
@@ -531,10 +584,28 @@ def _fmt(x: Any) -> str:
     return f"{value:.4g}"
 
 
+def _decimal(x: float) -> str:
+    """``x`` with a decimal comma, e.g. 1.15 -> "1,15"."""
+    return f"{x:g}".replace(".", ",")
+
+
+def holds_legend() -> str:
+    """The line of :func:`format_table` that says what "hält" means (German), from the constants
+    of rules 1 and 2 (``gates``, ``train.CAP_TOLERANCE``)."""
+    from .train import CAP_TOLERANCE
+
+    return (f"hält: Deckel = kein dichtes Neuron und höchstens {_decimal(gates.CAP_FRAC_OVER * 100)} % der Neuronen "
+            f"über dem {_decimal(CAP_TOLERANCE)}-Fachen des Deckels (Regel 1); Budget = je Seite "
+            f"{_decimal(gates.ACTIVE_RATIO_STREAM_MIN * 100)} % bis {_decimal(gates.ACTIVE_RATIO_STREAM * 100)} % der "
+            f"aktiven Neuronen pro Token des gewählten Deckel-Arms und je Head höchstens "
+            f"{_decimal(gates.HEAD_RATIO * 100)} % des Budgets (Regel 2); beides auf dem zurückgehaltenen Strom")
+
+
 def format_table(doc: dict) -> str:
     """The pilot's result as a text table (German labels): one row per trained arm with
     family, setting, objective and whether it holds; the chosen settings marked "<- gewählt",
-    settings outside the grid "(außerhalb des Rasters)"; then the gate."""
+    settings outside the grid "(außerhalb des Rasters)"; the KL of rule 6 where measured; the
+    meaning of "hält" (:func:`holds_legend`); then the gate."""
     chosen = {(c["experiment"], c["arm"]) for c in (doc.get("cap"), doc.get("budget"), doc.get("linear")) if c}
     outside = []
     for family, summary in (doc.get("choices") or {}).items():
@@ -561,6 +632,7 @@ def format_table(doc: dict) -> str:
         if ev.get(key):
             lines.append(f"KL auf den Auswertungsdokumenten, {label}: KA {_fmt(ev[key]['KA'])}, "
                          f"KN {_fmt(ev[key]['KN'])}")
+    lines.append(holds_legend())
     gate = doc["gate"]
     if gate["clear"]:
         lines.append("Gate: frei")

@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 from scipy import stats as sps
 
+import test_endpoints_rule_variants_gates as T
 from dauerfeuer import endpoints
 from dauerfeuer.stats import FAIL, NA, PASS, UNCLEAR, bootstrap_weights
 from dauerfeuer.verdict import JA, NEIN, UNDECIDED
@@ -254,14 +255,15 @@ def make_bundle(seeds=SEEDS3, n_docs: int = 200, *, gap=0.30, recovery=None, doc
     }
     bundle = {
         "seeds": list(seeds),
-        "design": {"cap": "A1", "budget": "A2", "budget_dense_start": "A2dense", "linear": "LIN",
-                   "alt_cap": "A1c5", "alt_budget": "A2c5", "path": dict(PATH), "capacity": dict(CONTROL)},
+        "design": {"kind": "main_grid", "cap": "A1", "budget": "A2", "budget_dense_start": "A2dense",
+                   "linear": "LIN", "alt_cap": "A1c5", "alt_budget": "A2c5", "path": dict(PATH),
+                   "capacity": dict(CONTROL)},
         "arms": arms, "blocks": blocks, "neighbors": neighbors, "subspace": subspace, "links": links,
         "chain": chain,
     }
     for mutation in (mutate if isinstance(mutate, (tuple, list)) else (mutate,)):
         mutation(bundle)
-    return bundle
+    return T.add_head_keys(bundle)
 
 
 # =========================================================================== mutations
@@ -347,6 +349,14 @@ def set_neighbor(pair: str, draw: int, value: dict):
 def neighbor_equals_block(pair: str, draw: int):
     def apply(bundle: dict) -> None:
         bundle["subspace"]["neighbors"][pair][draw] = copy.deepcopy(bundle["subspace"]["block"][pair])
+    return apply
+
+
+def neighbor_over_its_heads(pair: str, draw: int, f_nb: float, f_block: float):
+    """The neighbour value of ``draw`` in ``pair`` of a draw that covers half of the query heads:
+    F of the neighbours ``f_nb`` and F of the block ``f_block``, both over the covered heads."""
+    def apply(bundle: dict) -> None:
+        bundle["subspace"]["neighbors"][pair][draw] = {"nb": sums(f_nb, (71, draw)), "block": sums(f_block, (72, draw))}
     return apply
 
 
@@ -464,6 +474,12 @@ SCENARIOS = {
     "sub_block_full_low_path_other": lambda: make_bundle(f_block=0.05, f_block_full={"0-2": 0.4}, f_path={0: 0.05}),
     "sub_neighbor_above_block": lambda: make_bundle(mutate=set_neighbor("0-1", 3, sums(0.99, (61,)))),
     "sub_neighbor_equals_block": lambda: make_bundle(mutate=neighbor_equals_block("1-2", 7)),
+    # a draw covering half of the heads: F of the block over all heads (0.95) is above the
+    # neighbours' 0.6, over the covered heads (0.5) it is not; and the reverse (0.97 against 0.95
+    # over all heads, against 0.99 over the covered heads)
+    "sub_neighbor_above_block_over_its_heads": lambda: make_bundle(mutate=neighbor_over_its_heads("0-1", 3, 0.6, 0.5)),
+    "sub_neighbor_below_block_over_its_heads": lambda: make_bundle(
+        mutate=neighbor_over_its_heads("0-1", 3, 0.97, 0.99)),
     "sub_block_same_wide_interval": lambda: make_bundle(mutate=set_block("0-1", heavy_sums(0.5, 1.0))),
     "sub_block_other_wide_interval": lambda: make_bundle(f_block=0.05, mutate=set_block("0-1", heavy_sums(0.5, 0.0))),
     "sub_block_other_in_two_pairs": lambda: make_bundle(f_block={"0-1": 0.05, "0-2": 0.05}),
@@ -1442,6 +1458,48 @@ def test_subspace_not_met_when_a_neighbor_value_is_at_or_above_the_block(name):
     res = result(name)
     assert res["conditions"]["same_subspace"] in OPEN
     assert res["verdict"] == UNDECIDED
+
+
+@pytest.mark.parametrize("name, above, verdict", [
+    ("sub_neighbor_above_block_over_its_heads", False, UNDECIDED),
+    ("sub_neighbor_below_block_over_its_heads", True, JA),
+])
+def test_the_block_is_compared_with_a_neighbour_draw_over_the_heads_it_covers(name, above, verdict):
+    # 5, Unterraum, erfüllt: "F des Blocks liegt in jedem Seed-Paar über allen Werten der Nachbarn desselben
+    # Paars, jeweils über dieselben Heads gerechnet" (wave 2b).  Draw 3 of the pair 0-1 covers half of the
+    # query heads.  Planted: F of the block over all heads 0.95; over the covered heads the block has 0.5 and
+    # the neighbours 0.6 (the block over all heads is above them, over the same heads it is not), or the block
+    # 0.99 and the neighbours 0.97 (the block over all heads is not above them, over the same heads it is).
+    b = bundle_of(name)
+    entry = b["subspace"]["neighbors"]["0-1"][3]
+    f_all, f_nb, f_same = (f_of(x) for x in (b["subspace"]["block"]["0-1"], entry["nb"], entry["block"]))
+    assert f_all == pytest.approx(0.95, abs=0.01)
+    assert (f_all > f_nb) is not above and (f_same > f_nb) is above
+    res = result(name)
+    got = res["subspace"]["neighbors"]["0-1"][3]
+    assert got["nb"] == pytest.approx(f_nb, rel=1e-12) and got["block"] == pytest.approx(f_same, rel=1e-12)
+    assert res["subspace"]["block_above_neighbors"] is above
+    assert (res["conditions"]["same_subspace"] == PASS) if above else (res["conditions"]["same_subspace"] in OPEN)
+    assert res["verdict"] == verdict
+
+
+def test_a_neighbour_value_in_the_layer_form_is_unknown():
+    # wave 2b: a neighbour value of F is {"nb": sums, "block": sums} over the heads covered in the draw.  A
+    # value in the layer form of before (the neighbours' sums alone, compared with the block over all
+    # heads) is not accepted: that draw is unknown, so "über allen Werten der Nachbarn" is not shown and a
+    # "Ja" cannot rest on it.  The same sums in the new form are the "Ja" of the scenario.
+    b = copy.deepcopy(bundle_of("yes"))
+    b["subspace"]["neighbors"]["0-1"][3] = b["subspace"]["neighbors"]["0-1"][3]["nb"]
+    assert set(b["subspace"]["neighbors"]["0-1"][3]) == {"xy", "xx", "yy"}
+    res = endpoints.analyse(b, reps=REPS, reps_median=REPS_MEDIAN)
+    assert res["subspace"]["neighbors"]["0-1"][3] is None
+    assert all(v is not None for i, v in enumerate(res["subspace"]["neighbors"]["0-1"]) if i != 3)
+    assert ("subspace[neighbors][0-1][3]: not {'nb': sums, 'block': sums} over the heads covered in the draw "
+            "(unknown)") in res["input_problems"]
+    assert res["subspace"]["block_above_neighbors"] is False
+    assert res["conditions"]["same_subspace"] in OPEN and res["verdict"] == UNDECIDED
+    yes = result("yes")
+    assert yes["subspace"]["block_above_neighbors"] is True and yes["verdict"] == JA
 
 
 def test_subspace_not_met_on_the_point_estimate_alone():

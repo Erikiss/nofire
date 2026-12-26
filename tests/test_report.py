@@ -111,7 +111,8 @@ def test_every_test_key_has_its_meaning(yes_world):
     for key in keys:
         assert report.meaning(key) != key.split(":", 1)[1], key
     assert report.meaning("main:R_KA_r0") == "E3: zurückgeholter Anteil der Lücke, Pfad vom Rang 0 (statischer Bias), KA (Attention)"
-    assert report.meaning("cap5:DC_k") == "E1: Kreditanteil der dichten Neuronen an allen starken Links, Key-Seite"
+    assert report.meaning("cap5:DC_k") == ("E1: Kreditanteil der dichten Neuronen an den starken Links mit positiver "
+                                           "Masse, Key-Seite")
     assert report.meaning("E5:n80_r8").startswith("E5: relative Änderung von n80")
 
 
@@ -167,9 +168,13 @@ def _english_wordings() -> list[str]:
 
 def test_the_wording_of_the_rule_code_is_shown_in_german():
     english = _english_wordings()
-    assert len(english) >= 12 and "A2dense does not hold budget parity" in english
+    assert len(english) >= 11 and "A2dense does not hold budget parity" in english
     for text in english:
         assert "Wortlaut des Regelcodes" not in report.rule_text(text), text
+    # the one reason of the neighbours that names what is missing (an f-string, not among the above)
+    assert report.rule_text("the neighbour draws per query head are missing or not in the planned form "
+                            "(covered, ka_dense_head)") == \
+        "die Nachbarziehungen je Query-Head fehlen oder haben nicht die geplante Form (covered, ka_dense_head)"
     assert report.rule_text("no subspace comparison") == "kein Vergleich der Funktion über Seeds"
     assert report.rule_text("fewer than half of the planned draws count") == \
         "weniger als die Hälfte der geplanten Ziehungen zählt"
@@ -302,6 +307,30 @@ def test_the_seed_criterion_of_the_report_is_the_planted_one(yes_world):
         assert c["met"] is True, c
 
 
+def test_the_share_of_the_neighbour_draws_is_named_by_what_it_counts(yes_world):
+    """Section 6, "Nachbarn": a draw counts when its residual damage ρ_KA (what is left of the
+    neighbours' damage after their replacement) is at most that of the dense blocks in the same
+    heads, ρ_D: then the neighbours are at least as replaceable as the dense neurons.  The report
+    names the share so, not "höchstens so gut wie die dichten Blöcke" (the opposite reading).
+    In the planted "Ja" no draw does (the shares are 0), and every planted draw counts."""
+    text = section(yes_world.text, 6)
+    nb = yes_world.summary["analysis"]["main"]["few_components"]["neighbors"]
+    assert (nb["pooled_share"], nb["worst_seed_share"], nb["specific"]) == (0.0, 0.0, True)
+    assert ("Anteil mit Restschaden ρ_KA höchstens so groß wie der der dichten Blöcke in denselben Heads (Nachbarn "
+            "mindestens so gut ersetzbar): gepoolt 0, schlechtester Seed 0;") in text
+    assert "höchstens so gut" not in yes_world.text
+    rows = table_of(text, "Seed", "gezählte Ziehungen", "mit Restschaden ρ_KA höchstens so groß wie der der dichten "
+                    "Blöcke", "Anteil", "ρ_D der dichten Blöcke (Mittel über die gezählten Ziehungen)")
+    assert [r[:4] for r in rows] == [[str(s), str(T.N_DRAWS), "0", "0"] for s in (0, 1, 2)]
+
+
+def test_naming_every_seed_of_the_config_is_the_full_report(yes_world):
+    # section 13 reports a subset apart; every seed of the config, in any order, is no subset
+    w = yes_world
+    assert report.run_report(w.cfg, w.root, seeds=[2, 0, 1]) == {**w.out, "skipped": True}
+    assert sorted(p.name for p in w.rdir.iterdir()) == ["bericht.md", "summary.json"]
+
+
 def test_the_german_report_shows_the_numbers_of_the_analysis(yes_world):
     w, text = yes_world, yes_world.text
     res = w.summary["analysis"]
@@ -352,15 +381,20 @@ def test_the_german_report_shows_the_numbers_of_the_analysis(yes_world):
                           report.fmt(parity["head_ratio_max"][2, 1])]
     assert "#### Startpunkt des Budget-Arms (A2dense) (`start`)" in text
     # neighbours: the rule's per-seed counts (every planted draw counts, none is as good as the
-    # block) and the decomposition's planted share without comparison set
+    # dense blocks in the same heads), with rho_D of the dense blocks, and the decomposition's planted
+    # shares of credit and damage without comparison set, its blocks without one and its credit ratio
     nb = res["main"]["few_components"]["neighbors"]
     assert nb["specific"] is True and nb["n_counting"] == 3 * T.N_DRAWS
     counts = table_of(section(text, 6), "Seed", "gezählte Ziehungen")
     for p in nb["per_seed"]:
         assert row(counts, str(p["seed_index"])) == [str(p["seed_index"]), str(T.N_DRAWS), "0", "0",
-                                                       report.fmt(p["rho_block"])]
-    shares = table_of(section(text, 6), "Seed", "`n_draws`", "`target_ratio`", "`uncovered_share`")
-    assert [row(shares, str(seed))[3] for seed in (0, 1, 2)] == ["0", "0,01", "0,02"]
+                                                       report.fmt(p["rho_dense_mean"])]
+    shares = table_of(section(text, 6), "Seed", "`n_draws`", "`target_ratio`", "`uncovered_share`",
+                      "`uncovered_damage_share`", "`uncovered_blocks`")
+    assert [row(shares, str(seed))[3:6] for seed in (0, 1, 2)] == [
+        ["0", "0", "q: []; k: []"], ["0,01", "0,03", "q: []; k: []"], ["0,02", "0,05", "q: []; k: [1]"]]
+    assert [row(shares, str(seed))[8] for seed in (0, 1, 2)] == ["0,9", "0,91", "0,92"]       # credit_ratio_mean
+    assert "am Schaden S_KA(nichts) [0; 0,03; 0,05]" in section(text, 6)
     gap = w.summary["tables"]["training_gap"]
     assert gap is not None and f"bei 75 % der Schritte {report.fmt(gap['gap_75'])}" in text
     # literal readings, arms, exploratory, calibration of the main grid, nothing missing
@@ -596,14 +630,284 @@ def test_the_head_says_when_commits_are_mixed(tmp_path):
     n = prov["n_files"]
     assert prov == {"commits": [TC.GIT, "fedcba98+dirty"], "n_commits": 2, "dirty": True, "unknown": 1,
                     "first_utc": "2026-11-30T23:59:59Z", "last_utc": "2026-12-03T08:00:00Z", "n_files": n}
-    # every run writes meta and evaluation, the budget arms their decompositions, and baselines, comparison
+    # every run writes meta and evaluation, the budget arms their decompositions, and baselines,
+    # comparison and the self-check of the adapter (a stamped file of the data check)
     runs = sum(len(cfg.arm_seeds(a.name)) for a in cfg.arms)
-    assert n == 2 * runs + sum(len(cfg.arm_seeds(a)) for a in TC.BUDGET_ARMS) + 2
+    assert n == 2 * runs + sum(len(cfg.arm_seeds(a)) for a in TC.BUDGET_ARMS) + 3
     head = section("\n" + (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8"), 1)
     assert (f"- Code: **Ergebnisse aus 2 verschiedenen Commits gemischt**: `{TC.GIT}`, `fedcba98+dirty` (mindestens "
             "eine Datei aus einem Arbeitsbaum mit nicht festgeschriebenen Änderungen)") in head
     assert f"- Code: für 1 von {n} Ergebnisdatei(en) ist der Commit unbekannt" in head
     assert f"- Ergebnisdateien: {n}, geschrieben 2026-11-30T23:59:59Z bis 2026-12-03T08:00:00Z (UTC)" in head
+
+
+# =========================================================================== the kind of experiment
+@pytest.mark.parametrize("kind, heading, sentence, plan", [
+    ("main_grid", "## 2. Urteil", None,
+     "Kürzungen aus der Konfiguration gelesen: ja; 5 %-Paar mit einem Seed: ja; gekürzte Ränge: []; nicht erlaubte "
+     "Kürzungen: []; geplant, aber ohne Ergebnis: []."),
+    ("exploratory", "## 2. Urteil (Explorativ (Abschnitt 9): kein Urteil im Sinn der Präregistrierung)",
+     "Dieses Experiment ist explorativ (Abschnitt 9; design.kind exploratory): die Regel wird angewandt, ihr Ergebnis "
+     "ist kein Urteil im Sinn der Präregistrierung.",
+     "Kürzungen: Abschnitt 12 gilt nicht (kein Hauptraster); geplant, aber ohne Ergebnis: []."),
+    ("smoke", "## 2. Urteil (Funktionstest der Regel, kein Befund)",
+     "Dieses Experiment ist der Funktionstest (design.kind smoke): ein Urteil hier prüft nur, dass die Regel läuft, "
+     "und ist kein Befund.",
+     "Kürzungen: Abschnitt 12 gilt nicht (kein Hauptraster); geplant, aber ohne Ergebnis: []."),
+    ("calibration", "## 2. Urteil (Funktionstest der Regel, kein Befund)",
+     "Dieses Experiment ist die Kalibrierung (design.kind calibration), nicht das Hauptraster: ein Urteil hier prüft "
+     "nur, dass die Regel läuft, und ist kein Befund.",
+     "Kürzungen: Abschnitt 12 gilt nicht (kein Hauptraster); geplant, aber ohne Ergebnis: []."),
+])
+def test_the_verdict_is_headed_by_the_kind_of_experiment(tmp_path, kind, heading, sentence, plan):
+    """Only the main grid (design.kind main_grid) has a verdict in the sense of the
+    preregistration: an exploratory experiment (section 9) and the smoke test say so under the
+    heading of section 2, and section 12 (the cuts of the main grid) does not apply to them; the
+    calibration keeps the heading of a test of the rule.  The plan line names the one-seed pair of
+    cut 1 ("5 %-Paar mit einem Seed")."""
+    cfg = TC.syn_cfg(kind=kind, arm_seeds={"A1c5": [0], "A2c5": [0]},
+                     reference=dict(gates.TABLE7) if kind == "calibration" else None)
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 200, 100
+    TC.Synthetic(tmp_path, cfg, TC.planted_truth()).write()
+    out = report.run_report(cfg, tmp_path)
+    s = read(Path(out["report_dir"]) / "summary.json")
+    assert s["analysis"]["plan"]["main_grid"] is (kind == "main_grid")
+    assert s["analysis"]["plan"]["one_seed_pair"] is True
+    text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    sections_in_order(text)
+    verdict_section = section(text, 2)
+    assert verdict_section.splitlines()[1] == heading
+    if sentence is None:
+        assert "Funktionstest" not in verdict_section and "Explorativ" not in verdict_section
+    else:
+        assert verdict_section.splitlines()[3] == sentence
+    assert plan in verdict_section.splitlines()
+
+
+def test_refuted_conditions_that_do_not_carry_the_verdict_are_named():
+    """Rule 7(c) of the report: "nicht entscheidbar" because a variant did not run (section 7,
+    rule 2) or because a cut outside section 12 stands in the configuration (section 12): the
+    conditions refuted in the main analysis are named, with the sentence that they do not carry
+    the verdict and why.  A "Nein" names no such sentence."""
+    cfg = TC.syn_cfg()
+    nein = T.run("nein")
+    assert nein["verdict"] == "nein"
+    refuted = [verdict.LABELS[c] for c, st in nein["conditions"].items() if st == "fail"]
+    assert refuted
+    assert not any(line.startswith("Widerlegt in der Hauptanalyse") for line in report._verdict(cfg, nein))
+    not_run = T.run("nein_cap5_not_run")
+    assert not_run["verdict"] == "nicht_entscheidbar"
+    assert [verdict.LABELS[c] for c, st in not_run["conditions"].items() if st == "fail"] == refuted
+    variant = ("eine Variante aus Abschnitt 6 ist nicht gelaufen, und dann ist das Urteil nicht entscheidbar (Abschnitt 7, "
+               "Regel 2), auch wenn eine Bedingung widerlegt ist")
+    cut = ("eine Kürzung, die Abschnitt 12 nicht erlaubt, steht in der Konfiguration, und dann ist das Urteil nicht "
+           "entscheidbar (Abschnitt 12)")
+    head = f"Widerlegt in der Hauptanalyse: {'; '.join(refuted)}. Diese Widerlegung trägt das Urteil nicht: "
+    assert head + variant + "." in report._verdict(cfg, not_run)
+    item = "K8 (capacity[8]) is not in the plan; section 12 never cuts it"
+    both = endpoints.cut_not_allowed(not_run, [item])
+    assert both["reasons"][0] == endpoints.CUT_NOT_ALLOWED + item
+    lines = report._verdict(cfg, {**not_run, **both})
+    assert head + cut + "; " + variant + "." in lines
+    assert f"- {endpoints.CUT_NOT_ALLOWED}{item}" in lines
+
+
+def _plan_of_the_arms_with_results(b: dict) -> None:
+    """Mutation: ``design["planned"]`` names the arms that have results, each for its seeds (an arm without
+    results is absent from the plan)."""
+    b["design"]["planned"] = {a: list(entry["seeds"]) for a, entry in b["arms"].items()}
+
+
+@pytest.mark.parametrize("intact", [True, False], ids=["chain_intact", "chain_not_intact"])
+def test_refuted_conditions_are_not_named_with_a_measuring_chain_that_is_not_intact(intact):
+    """Rule 7(c) of the report names the conditions refuted in the main analysis when a variant
+    that did not run or a cut outside section 12 leaves the verdict open.  Rule 1 of section 7
+    comes first: with a check of the measuring chain not passed, nothing is established, and no
+    condition is named as refuted (the reasons say "Messkette: ...").  The planted "Nein" without
+    rank 8 in the plan (a cut section 12 does not allow): with the chain intact, the line names the
+    refuted conditions and the cut; with the data check failed it is absent."""
+    res = T.analyse(T.make_nein(drop_ranks=(8,), mutate=T.mutations(_plan_of_the_arms_with_results,
+                                                                     T.setitem("chain", "data_ok", intact))))
+    items = ["A4r8 (path[8]) is not in the plan; section 12 never cuts it",
+             "K8 (capacity[8]) is not in the plan; section 12 never cuts it"]
+    assert res["verdict"] == "nicht_entscheidbar" and res["plan"]["not_allowed"] == items
+    assert res["reasons"][0] == endpoints.CUT_NOT_ALLOWED + "; ".join(items)
+    assert (res["chain"]["data"] == "pass") is intact
+    assert ("Messkette: " + verdict.LABELS["data"] + " [" + verdict.STATE_LABELS["fail"] + "]" in res["reasons"]) \
+        is not intact, res["reasons"]
+    refuted = [verdict.LABELS[c] for c, st in res["conditions"].items() if st == "fail"]
+    assert refuted == [verdict.LABELS[c] for c, st in T.run("nein")["conditions"].items() if st == "fail"] != []
+    lines = report._verdict(TC.syn_cfg(), res)
+    named = [line for line in lines if line.startswith("Widerlegt in der Hauptanalyse")]
+    if intact:
+        # without rank 8 the variant "Fenster" did not run either (it reads every rank that was not cut)
+        assert res["reasons"][1:] == ["Variante nicht gelaufen: verschobene Fenster"], res["reasons"]
+        assert named == [f"Widerlegt in der Hauptanalyse: {'; '.join(refuted)}. Diese Widerlegung trägt das Urteil "
+                         "nicht: eine Kürzung, die Abschnitt 12 nicht erlaubt, steht in der Konfiguration, und dann ist "
+                         "das Urteil nicht entscheidbar (Abschnitt 12); eine Variante aus Abschnitt 6 ist nicht "
+                         "gelaufen, und dann ist das Urteil nicht entscheidbar (Abschnitt 7, Regel 2), auch wenn eine "
+                         "Bedingung widerlegt ist."]
+    else:
+        assert named == [] and report._refuted_without_weight(res) == []
+
+
+# one design for each message of endpoints.cuts_not_allowed (the syn design: path[0] = A3, seeds 0, 1, 2) and the
+# German wording of the message (report.rule_text)
+CUT_MESSAGES = {
+    "role_never_cut": (lambda d: (d.update(linear=None), d["planned"].pop("LIN")),
+                       "linear hat keinen Arm in der Konfiguration; Abschnitt 12 kürzt diese Rolle nie"),
+    "rank_never_cut": (lambda d: (d["path"].pop(1), d["planned"].pop("A4r1")),
+                       "path[1] hat keinen Arm in der Konfiguration; Abschnitt 12 kürzt diese Rolle nie"),
+    "arm_never_cut": (lambda d: d["planned"].pop("K8"),
+                      "K8 (capacity[8]) steht nicht im Plan; Abschnitt 12 kürzt diesen Arm nie"),
+    "seeds_never_cut": (lambda d: d["planned"].update(K8=[0, 1]),
+                        "K8 (capacity[8]) ist für die Seeds [0, 1] geplant, nicht für jeden Seed [0, 1, 2]; "
+                        "Abschnitt 12 kürzt diesen Arm nie"),
+    "role_one_seed": (lambda d: (d.update(alt_cap=None), d["planned"].pop("A1c5")),
+                      "alt_cap hat keinen Arm in der Konfiguration; Abschnitt 12 kürzt diese Rolle nur auf einen Seed"),
+    "arm_one_seed": (lambda d: d["planned"].pop("A1c5"),
+                     "A1c5 (alt_cap) steht nicht im Plan; Abschnitt 12 kürzt diesen Arm nur auf einen Seed"),
+    "pair_two_seeds": (lambda d: d["planned"].update(A1c5=[0], A2c5=[1]),
+                       "A1c5 und A2c5 sind für die Seeds [0] und [1] geplant; Abschnitt 12 plant beide für jeden Seed "
+                       "oder kürzt beide auf denselben einen Seed"),
+    "ranks_in_part": (lambda d: (d["path"].pop(2), d["planned"].pop("A4r2")),
+                      "die Ränge 2 und 4 sind zum Teil gekürzt: ['path[2] (kein Arm)'] nicht im Plan, ['A4r4', 'K2', "
+                      "'K4'] im Plan; Abschnitt 12 kürzt die vier Arme nur zusammen, die Ränge der Arme außerhalb des "
+                      "Plans sind also nicht gelaufen"),
+    "rank_arm_some_seeds": (lambda d: d["planned"].update(K2=[0, 1]),
+                            "K2 ist für die Seeds [0, 1] geplant, nicht für jeden Seed [0, 1, 2]; Abschnitt 12 kürzt "
+                            "keinen Seed dieses Arms"),
+    "cut_2_before_cut_1": (lambda d: [d["planned"].pop(a) for a in ("A4r2", "A4r4", "K2", "K4")],
+                           "die Ränge 2 und 4 sind gekürzt, A1c5 und A2c5 aber nicht auf einen Seed; Abschnitt 12 "
+                           "kürzt in dieser Reihenfolge (zuerst das 5 %-Paar auf einen Seed)"),
+}
+
+
+@pytest.mark.parametrize("name", list(CUT_MESSAGES))
+def test_the_cuts_that_section_12_does_not_allow_are_shown_in_german(name):
+    change, german = CUT_MESSAGES[name]
+    design = collect.design_of(TC.syn_cfg())
+    change(design)
+    items = endpoints.cuts_not_allowed(design, [0, 1, 2])
+    assert [report.rule_text(x) for x in items] == [german], items
+    assert report.cut_items(items) == [f"„{german}“"]
+
+
+def test_a_cut_that_section_12_does_not_allow_is_named_in_german_in_section_2():
+    """The reason "Kürzung außerhalb von Abschnitt 12: ..." and the plan line of section 2 show the
+    cuts in German, each in quotes (an item holds a "; " itself); an item that the report does not
+    know is quoted once, with the note that it is the rule code's wording."""
+    b = T.make_bundle(drop_ranks=(8,), mutate=_plan_of_the_arms_with_results)
+    res = T.analyse(b)
+    assert res["plan"]["not_allowed"] == ["A4r8 (path[8]) is not in the plan; section 12 never cuts it",
+                                          "K8 (capacity[8]) is not in the plan; section 12 never cuts it"]
+    lines = report._verdict(TC.syn_cfg(), res)
+    german = ("„A4r8 (path[8]) steht nicht im Plan; Abschnitt 12 kürzt diesen Arm nie“; „K8 (capacity[8]) steht nicht "
+              "im Plan; Abschnitt 12 kürzt diesen Arm nie“")
+    assert lines[lines.index("Gründe:") + 2] == f"- {endpoints.CUT_NOT_ALLOWED}{german}"
+    plan = [line for line in lines if line.startswith("Kürzungen aus der Konfiguration gelesen: ja;")]
+    assert len(plan) == 1 and f"; nicht erlaubte Kürzungen: [{german}]; " in plan[0], plan
+    assert not any("section 12" in line or "Wortlaut des Regelcodes" in line for line in lines), lines
+    unknown = {**res, "plan": {**res["plan"], "not_allowed": ["something new"]},
+               "reasons": [endpoints.CUT_NOT_ALLOWED + "something new", *res["reasons"][1:]]}
+    lines = report._verdict(TC.syn_cfg(), unknown)
+    assert f"- {endpoints.CUT_NOT_ALLOWED}„something new“ (Wortlaut des Regelcodes)" in lines
+
+
+# =========================================================================== wave 2b tables
+def test_pair_check_links_without_mass_and_the_problems_of_collect_are_shown(tmp_path):
+    """The planted pair check (9 links, 6 classified; the chance value given the query side,
+    mean 0.35 of the classified links' 0.1 .. 0.6, first, the value under independence 0.05 next
+    to it; 1 link without pair, 2 self-links, no silent key; links per head [4, 5]), the planted
+    links without positive mass per run and side (``no_mass``), and collect's problems about the
+    code and the strong links in section 11."""
+    cfg = TC.syn_cfg()
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 200, 100
+    syn = TC.Synthetic(tmp_path, cfg, TC.planted_truth()).write()
+    TC.record(syn, syn.paths.eval_json(2, "K1"), code_sha256={**TC.CODE, "dauerfeuer.evaluate": "3" * 64})
+    TC.record(syn, syn.paths.eval_json(1, "A3"), links_sha256="d" * 64)
+    out = report.run_report(cfg, tmp_path)
+    text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    pairs = table_of(section(text, 6), "Arm", "Seed", "untersuchte Links", "klassifiziert",
+                     "Zufallswert gegeben die Query-Seite", "Zufallswert bei Unabhängigkeit")
+    assert len(pairs) == 6
+    for arm in ("A1", "A2"):
+        for seed in (0, 1, 2):
+            assert row(pairs, f"`{arm}`", str(seed))[2:10] == [
+                "9", "6", report.fmt(np.mean([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])), "0,05", "0,5",
+                "ohne Paar 1; Selbst-Link 2; Key stumm 0", "[4; 5]", "[3; 3]"]
+    credit = table_of(section(text, 8), "Arm", "Seed", "Parameter")
+    for arm in ("A1", "A2", "K1"):
+        for seed in (0, 1, 2):
+            want = TC.no_mass(seed, cfg.data.eval_docs).sum(axis=1)
+            assert row(credit, f"`{arm}`", str(seed))[8:10] == [str(int(want[0])), str(int(want[1]))], (arm, seed)
+    assert row(credit, "`A3`", "1")[6:8] == ["unbekannt", "unbekannt"]          # links not those of the baselines
+    missing = section(text, 11)
+    assert ("- A3, Seed 1: die Auswertung wurde auf anderen starken Links gerechnet als baselines.json (links_sha256); "
+            "dichter Kredit, Nenner von DC und Link-Datensätze dieses Laufs werden nicht verwendet.") in missing
+    assert "- Die Ergebnisdateien wurden mit verschiedenem Code berechnet (code_sha256): dauerfeuer.evaluate: " in missing
+    assert "333333333333 in runs/syn/seed2/eval/K1.json. Die Werte werden trotzdem verwendet." in missing
+
+
+# =========================================================================== a subset of the seeds
+def test_a_subset_of_the_seeds_is_reported_apart(tmp_path):
+    """Section 13: the seeds that ran first may be evaluated before the others.  Five seeds are
+    planned and the planted "Ja" world has results for 0, 1 and 2: the full report cannot decide
+    (every arm misses two of its planned seeds); the report on the subset 0, 1, 2 is the planted
+    verdict, written apart (report/seeds_0_1_2), recording its seeds and naming the subset in its
+    head; the full report is left as it is."""
+    cfg = TC.syn_cfg(n_docs=200, seeds=(0, 1, 2, 3, 4))
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 4000, 500
+    TC.Synthetic(tmp_path, cfg, TC.planted_truth(n_docs=200)).write()
+    full = report.run_report(cfg, tmp_path)
+    assert full["verdict"] == "nicht_entscheidbar" and full["report_dir"] == str(RunPaths.make(tmp_path, "syn").report_dir)
+    s_full = read(Path(full["report_dir"]) / "summary.json")
+    assert s_full["seeds"] == [0, 1, 2, 3, 4]
+    # an arm without results for all of its planned seeds did not run (section 4)
+    assert s_full["analysis"]["chain"]["completeness"] == "fail"
+    assert s_full["analysis"]["chain_details"]["completeness"]["missing"] == ["A1 did not run", "A2 did not run"]
+    before = {p.name: p.read_bytes() for p in Path(full["report_dir"]).iterdir() if p.is_file()}
+    sub = report.run_report(cfg, tmp_path, seeds=[2, 0, 1])
+    rdir = Path(sub["report_dir"])
+    assert rdir == RunPaths.make(tmp_path, "syn").report_dir / "seeds_0_1_2"
+    assert (sub["verdict"], sub["n_problems"], sub["skipped"]) == ("ja", 0, False)
+    s = read(rdir / "summary.json")
+    assert s["seeds"] == [0, 1, 2] and s["analysis"]["verdict"] == "ja"
+    assert s["config_sha256"] == collect.config_sha256(cfg)               # the stamps of the full config
+    assert s["analysis"] == collect.jsonable(endpoints.analyse(
+        collect.collect(cfg, tmp_path, seeds=[0, 1, 2])["bundle"], reps=4000, reps_median=500,
+        boot_seed=cfg.eval.bootstrap_seed))
+    text = (rdir / "bericht.md").read_text(encoding="utf-8")
+    sections_in_order(text)
+    assert text.startswith("# Bericht: syn (Seeds 0, 1, 2)\n")
+    assert ("- Seeds: **nur 0, 1, 2 von 0, 1, 2, 3, 4** (Teilmenge nach Abschnitt 13: die zuerst gelaufenen Seeds "
+            "werden vorab ausgewertet, `dauerfeuer report --seeds 0,1,2`; jeder Arm gilt als für seine geplanten Seeds "
+            "unter diesen geplant; ob eine Kürzung nach Abschnitt 12 erlaubt ist, wird am Plan der ganzen Konfiguration "
+            "geprüft; der vollständige Bericht steht in `report/`)") in section("\n" + text, 1)
+    assert "**Urteil: Ja**" in text
+    assert {p.name: p.read_bytes() for p in Path(full["report_dir"]).iterdir() if p.is_file()} == before
+    assert report.run_report(cfg, tmp_path, seeds=[0, 1, 2]) == {**sub, "skipped": True}
+
+
+def test_the_5_percent_pair_on_a_seed_outside_the_subset_is_a_cut_that_section_12_allows(tmp_path):
+    """Section 12 allows cut 1, "A1c5 und A2c5 auf einen Seed", and a cut stands in the configuration
+    (section 13: "eine Kürzung gilt für alle fünf Seeds").  Five seeds are planned, the 5 % pair on
+    seed 3 only, and the planted "Ja" world has results for the seeds 0, 1 and 2.  The report on that
+    subset judges section 12 by the plan of the whole configuration: no cut outside section 12.  In
+    the subset the pair is not planned, so the variant "Deckel 5 %" did not run, and that is the one
+    reason why the verdict is open."""
+    cfg = TC.syn_cfg(n_docs=200, seeds=(0, 1, 2, 3, 4), arm_seeds={"A1c5": [3], "A2c5": [3]})
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 4000, 500
+    assert endpoints.cuts_not_allowed(collect.design_of(cfg), [0, 1, 2, 3, 4]) == []
+    TC.Synthetic(tmp_path, cfg, TC.planted_truth(n_docs=200)).write()
+    sub = report.run_report(cfg, tmp_path, seeds=[0, 1, 2])
+    res = read(Path(sub["report_dir"]) / "summary.json")["analysis"]
+    assert (res["plan"]["main_grid"], res["plan"]["not_allowed"], res["plan"]["one_seed_pair"]) == (True, [], False)
+    assert [v for v, e in res["variants"].items() if not e["ran"]] == ["cap5"]
+    assert res["verdict"] == "nicht_entscheidbar" and res["reasons"] == ["Variante nicht gelaufen: Deckel 5 %"]
+    assert not any(p.startswith("plan:") for p in res["input_problems"]), res["input_problems"]
+    text = (Path(sub["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    assert endpoints.CUT_NOT_ALLOWED.strip() not in text and "; nicht erlaubte Kürzungen: []; " in text
 
 
 # =========================================================================== descriptive only
@@ -623,7 +927,8 @@ def test_a_design_without_budget_arm_is_described(tmp_path):
     assert any(p.startswith("Das Design nennt keinen Deckel- und Budget-Arm") for p in s["problems"])
     text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
     sections_in_order(text)
-    assert "## 2. Urteil (Funktionstest der Regel, kein Befund)" in text
+    assert cfg.design.kind == "exploratory"
+    assert "## 2. Urteil (Explorativ (Abschnitt 9): kein Urteil im Sinn der Präregistrierung)" in text
     for number in (2, 3, 4, 5, 7):
         assert "nicht gelaufen: " in section(text, number), number
     # the arm table holds the planted KL of A1: mean and sample SD over the seeds of the per-seed means
@@ -773,21 +1078,22 @@ def test_the_report_path_does_not_import_torch(yes_world, tmp_path):
 @pytest.mark.parametrize("arch", ["neox", "qwen"])
 def test_the_files_of_the_real_stages_load(tmp_path, arch, tiny_neox, tiny_qwen, fixed_code_hash):
     """Train a few steps, evaluate, decompose, paircheck and compare on the tiny model, then
-    report: every file of the real stages loads (no input problem of the rule), and the bundle
-    holds what those files say, read here without the loader."""
+    report: every file of the real stages loads (no input problem of the rule, no key the loader
+    reads is missing), and the bundle holds what those files say, read here without the loader:
+    the dense credit over the links with positive mass equals the evaluation's own number, the
+    neighbour arrays per query head and the F values of the neighbours over their covered heads
+    are those of the decomposition and comparison files."""
     from conftest import make_session, tiny_cfg
 
     from dauerfeuer import decompose, evaluate, paircheck, subspace, train
-    from dauerfeuer.session import provenance
-    from dauerfeuer.utils import write_json
+    from dauerfeuer.session import run_self_check
 
     cfg = tiny_cfg(name="e2e", seeds=(0, 1))
     cfg.design = DesignCfg(cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3", path={2: "A4r2"},
                            capacity={2: "K2"}, linear="LIN")
     cfg.validate()
     sess = make_session(tmp_path, arch=arch, cfg=cfg, model=tiny_neox if arch == "neox" else tiny_qwen)
-    ids = sess.pool.eval_windows(0, n_docs=min(2, sess.pool.n_docs))   # the self-check of open_session
-    write_json(sess.paths.selfcheck_json, {**sess.adapter.self_check(sess.model, ids), "provenance": provenance()})
+    run_self_check(sess)                             # the self-check of open_session, with the session's stamp
     train.run_training(sess)
     evaluate.run_evaluation(sess)
     decompose.run_decomposition(sess)
@@ -802,8 +1108,18 @@ def test_the_files_of_the_real_stages_load(tmp_path, arch, tiny_neox, tiny_qwen,
     # alone; four logged steps leave the windows of the training gap empty
     assert s["tables"]["data_check"]["ok"] is False
     assert s["tables"]["data_check"]["reasons"] and all("Pool" in r for r in s["tables"]["data_check"]["reasons"])
+    # besides those, only a share of the damage without comparison set that the decomposition records
+    # as null, with its reason (on a tiny model the dense removal may damage no head): no key the
+    # loader reads is missing, no stamp, hash or mass disagrees
+    null_damage = {}
+    for seed in cfg.seeds:
+        dj = read(sess.paths.decompose_json(seed, "A2"))
+        if dj["neighbors"]["uncovered_damage_share"] is None:
+            null_damage[seed] = (f"A2, Seed {seed}: die Zerlegung hält keinen Anteil des Schadens ohne Vergleichsmenge "
+                                 f"fest (uncovered_damage_share ist null): {dj['skipped']['neighbors/damage']}.")
     assert all(p.startswith(("Datenprüfung:", "Lücke im Trainingsziel: Seed 0 hat im Fenster 70% bis 75%"))
-               for p in s["problems"]), s["problems"]
+               or p in null_damage.values() for p in s["problems"]), s["problems"]
+    assert all(p in s["problems"] for p in null_damage.values())
     assert res["chain"]["data"] == "fail" and res["chain"]["calibration"] == "na"
     for key in ("adapter", "known_answer_identity", "credit_arithmetic", "completeness"):
         assert res["chain"][key] == "pass", key
@@ -838,17 +1154,77 @@ def test_the_files_of_the_real_stages_load(tmp_path, arch, tiny_neox, tiny_qwen,
     assert set(b["subspace"]["block"]) == pairs and set(b["subspace"]["path"]) == {0, 2}
     assert all(len(v) == b["design"]["n_nb_f"] for v in b["subspace"]["neighbors"].values())
     assert all(e["used"] for e in col["tables"]["subspace"])
-    # the dense credit of the capped arms: credit on neurons with offset-0 rate >= eval.dense_primary
-    # over all strong links, from the evaluation NPZ
+    # F of a neighbour draw and of the block over the query heads the draw covers, from f_sums_head
+    # of the comparison NPZ (xx and yy exchanged where a record holds the pair the other way round)
+    recs = read(sess.paths.compare_json)["f_comparisons"]
+    with np.load(sess.paths.compare_npz) as z:
+        f_head = z["f_sums_head"].astype(np.float64)
+
+    def head_sums(i: int, heads: list[int]) -> dict:
+        xy, xx, yy = (f_head[i, j][:, heads].sum(axis=-1) for j in range(3))
+        return {"xy": xy, "xx": yy, "yy": xx} if recs[i]["seed_a"] > recs[i]["seed_b"] else {"xy": xy, "xx": xx, "yy": yy}
+    i_block = next(i for i, r in enumerate(recs) if r["kind"] == "block")
+    n_entries = 0
+    for k, entry in enumerate(b["subspace"]["neighbors"]["0-1"]):
+        i = next(i for i, r in enumerate(recs) if r["kind"] == "neighbors" and r["draw"] == k)
+        heads = recs[i]["covered_heads"]
+        assert set(entry) == {"nb", "block"} and heads == sorted(set(heads)), (k, entry, heads)
+        for part, rec in (("nb", i), ("block", i_block)):
+            for key, value in head_sums(rec, heads).items():
+                np.testing.assert_allclose(entry[part][key], value, rtol=1e-12, err_msg=f"draw {k} {part} {key}")
+        n_entries += 1
+    assert n_entries == b["design"]["n_nb_f"]
+    # the neighbour arrays per query head: the dense blocks' damage per head (primary block, scope
+    # both, stage minus intact, mean over the documents), the covered heads and the share of the
+    # damage without comparison set of the decomposition
+    nb = b["neighbors"]
+    Hq = sess.adapter.geometry.n_q_heads
+    for i, seed in enumerate(b["arms"]["A2"]["seeds"]):
+        dj = read(sess.paths.decompose_json(seed, "A2"))
+        with np.load(sess.paths.decompose_npz(seed, "A2")) as z:
+            stages, scopes = [str(x) for x in z["stage_names"]], [str(x) for x in z["scope_names"]]
+            ka = z["kl_attn_doc_head"][0, scopes.index("both")].astype(np.float64)        # [stage, D, Hq]
+            covered = z["nb_covered_head"]
+        intact = ka[stages.index("intact")]
+        want = np.stack([(ka[stages.index(st)] - intact).mean(axis=0) for st in endpoints.STAGES[1:]])
+        np.testing.assert_allclose(nb["ka_dense_head"][i], want, rtol=1e-12, atol=1e-15)
+        assert nb["ka_dense_head"].shape[2] == Hq and nb["ka_damage_head"].shape[3] == Hq
+        assert np.array_equal(nb["covered"][i], covered) and nb["covered"].dtype == np.bool_
+        share = dj["neighbors"]["uncovered_damage_share"]
+        if share is None:
+            assert seed in null_damage and math.isnan(nb["uncovered_damage_share"][i])
+        else:
+            assert nb["uncovered_damage_share"][i] == share
+    # the dense credit of every ReLU run: credit on neurons with offset-0 rate >= eval.dense_primary
+    # over the strong links with positive mass on the side (the credit summed over all neurons; section
+    # 3, "Credit"), from the evaluation NPZ, equal to the evaluation's own dense_credit; the links
+    # without positive mass are the rest of the strong links
     tau = cfg.eval.dense_primary
     assert sorted(b["chain"]["cap"]) == ["A1", "A3", "A4r2", "K2"]
-    for arm, entry in b["chain"]["cap"].items():
-        for i, seed in enumerate(b["arms"][arm]["seeds"]):
+    n_relu = 0
+    for arm, table in col["tables"]["arms"].items():
+        if cfg.arm(arm).activation != "relu":
+            continue
+        for seed, row_ in table["per_seed"].items():
+            ev = read(sess.paths.eval_json(seed, arm))
             with np.load(sess.paths.eval_npz(seed, arm)) as z:
                 total = int(z["n_links_doc_head"].astype(np.int64).sum())
-                want = [float((z[f"credit_{s}_doc"].astype(np.float64)
-                               * (z[f"rate_{s}"][0].astype(np.float64) >= tau)).sum()) / total for s in collect.SIDES]
-            np.testing.assert_allclose(entry["dense_credit"][i], want, rtol=1e-12)
+                credit = {s: z[f"credit_{s}_doc"].astype(np.float64) for s in collect.SIDES}
+                dense = {s: z[f"rate_{s}"][0].astype(np.float64) >= tau for s in collect.SIDES}
+            for s in collect.SIDES:
+                got = row_["credit_side"][s]
+                want = float((credit[s] * dense[s]).sum()) / float(credit[s].sum())
+                assert got["dense_credit_positive_mass"] == pytest.approx(want, rel=1e-12), (arm, seed, s)
+                assert got["dense_credit_positive_mass"] == pytest.approx(
+                    ev["credit"][s]["dense_credit"][str(float(tau))], rel=1e-6, abs=1e-9), (arm, seed, s)
+                assert got["n_links_no_mass"] == total - round(float(credit[s].sum())), (arm, seed, s)
+                assert ev["credit"][s]["dense_credit_denominator"] == pytest.approx(float(credit[s].sum()), rel=1e-6)
+            if arm in b["chain"]["cap"]:
+                i = b["arms"][arm]["seeds"].index(seed)
+                assert list(b["chain"]["cap"][arm]["dense_credit"][i]) == [
+                    row_["credit_side"][s]["dense_credit_positive_mass"] for s in collect.SIDES]
+            n_relu += 1
+    assert n_relu == 2 * (len(cfg.arms) - 1)               # every arm but LIN, both seeds
     # the parity of the budget arms against their source: active neurons per token on the held-out
     # stream from meta.json, which the stream rates of the evaluation NPZ (another stage, the same
     # stream) confirm; the largest head rate over its budget; the summed offset-0 rates

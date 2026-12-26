@@ -32,6 +32,7 @@ import zlib
 import numpy as np
 import pytest
 
+import test_endpoints_rule_variants_gates as T
 from dauerfeuer import endpoints
 from dauerfeuer.stats import FAIL, NA, PASS, UNCLEAR
 from dauerfeuer.verdict import JA, NEIN
@@ -226,14 +227,15 @@ def build(spec: dict, mutate=None) -> dict:
     }
     bundle = {
         "seeds": list(seeds),
-        "design": {"cap": "A1", "budget": "A2", "budget_dense_start": "A2dense", "linear": "LIN",
-                   "alt_cap": "A1c5", "alt_budget": "A2c5", "path": dict(PATH), "capacity": dict(CAPACITY)},
+        "design": {"kind": "main_grid", "cap": "A1", "budget": "A2", "budget_dense_start": "A2dense",
+                   "linear": "LIN", "alt_cap": "A1c5", "alt_budget": "A2c5", "path": dict(PATH),
+                   "capacity": dict(CAPACITY)},
         "arms": arms, "blocks": blocks, "neighbors": neighbors, "subspace": subspace, "links": links,
         "chain": chain, "training_gap": {"gap_75": 0.10, "gap_end": 0.09},
     }
     if mutate is not None:
         mutate(bundle)
-    return bundle
+    return T.add_head_keys(bundle)
 
 
 # --------------------------------------------------------------------------- planting helpers
@@ -363,6 +365,27 @@ def _e1_no_dense_anywhere(spec):
 def _e1_small_credit_small_damage(spec):
     spec["block"]["dc"][:] = (0.01, 0.01)
     plant_damage(spec, 0.03)
+
+
+@scenario("e1_dc_every_link_with_mass")       # DC 4.5 % on both sides; every strong link has positive mass
+def _e1_dc_every_link_with_mass(spec):
+    spec["block"]["dc"][:] = (0.045, 0.045)
+    plant_damage(spec, 0.03)
+
+
+def fifth_of_links_without_mass(bundle):
+    """In every seed and on both sides 20 % of the strong links of every document have no positive
+    mass: ``dc_den`` (links with positive mass) is [S, 2, D] = 0.8 times the links of the plant."""
+    for definitions in bundle["blocks"].values():
+        for block in definitions.values():
+            S = block["dc_num"].shape[0]
+            block["dc_den"] = np.broadcast_to(0.8 * np.asarray(block["dc_den"]), (S, 2, block["dc_num"].shape[-1])).copy()
+
+
+@scenario("e1_dc_fifth_of_links_without_mass")   # the same credit; 20 % of the links have no positive mass
+def _e1_dc_fifth_of_links_without_mass(spec):
+    _e1_dc_every_link_with_mass(spec)
+    return fifth_of_links_without_mass
 
 
 @scenario("e1_small_credit_not_established")
@@ -869,6 +892,75 @@ def _nb_half_of_dense_credit_without_comparison(spec):
     spec["neighbors"]["uncovered_share"][:] = 0.50
 
 
+C_INDEX = STAGES.index("r2") - 1                 # c = 2 of the baseline: its column in the stages none .. r8
+
+
+def heads_of_draws(bundle, dense_share) -> None:
+    """Per-head arrays for two query heads of which every draw covers head 1 only: the draws
+    remove nothing in head 0, and in head 1 twice the layer damage of the plant (so that the
+    mean over the heads is the layer value ``ka_damage``); the dense blocks' damage of head h at
+    stage k (none .. r8) is the layer damage of the block at that stage times
+    ``dense_share[k, h]`` (each row averages to 1, so the mean over the heads is the layer
+    damage).  Head 0 is covered in no draw, so its dense blocks have no comparison set (matched
+    in fewer than half of the draws), and ``uncovered_damage_share`` is what they carry of the
+    damage S_KA(nichts): max(S_0, 0) / (max(S_0, 0) + max(S_1, 0)) with S_h the dense blocks'
+    damage of head h at the stage nichts.  The other layer arrays stay those of the plant."""
+    nb = bundle["neighbors"]
+    dmg = np.asarray(nb["ka_damage"], dtype=np.float64)                     # [S, n, 6]
+    head = np.zeros((*dmg.shape, 2))
+    head[..., 1] = 2.0 * dmg
+    covered = np.zeros((*dmg.shape[:2], 2), dtype=bool)
+    covered[..., 1] = True
+    ka = np.asarray(bundle["blocks"]["A2"]["primary"]["kl_stage"]["KA"], dtype=np.float64)
+    layer = (ka[:, 1:] - ka[:, :1]).mean(axis=2)                              # [S, 6]
+    share = np.asarray(dense_share, dtype=np.float64)
+    assert share.shape == (6, 2) and np.allclose(share.mean(axis=1), 1.0, rtol=0, atol=1e-15)
+    dense = layer[:, :, None] * share[None]                                   # [S, 6, 2]
+    s_none = np.maximum(dense[:, 0], 0.0)                                     # [S, 2]
+    nb.update(ka_damage_head=head, covered=covered, ka_dense_head=dense,
+              uncovered_damage_share=s_none[:, 0] / s_none.sum(axis=1))
+
+
+# The two directions in which the comparison over the covered heads (section 6, "Nachbarn", wave 2b) and the
+# comparison over the layer (the rule before wave 2b) disagree.  Every draw covers head 1 only; the neighbours keep
+# the same share of their removal damage at c = 2 in head 1 as in the layer; the dense blocks keep 5 % in the layer,
+# and head 0, covered in no draw, carries 40 % of their removal damage (testable: at most half).
+NB_RESIDUAL_HEAD_1 = {"nb_partially_covered": 0.07, "nb_partially_covered_reverse": 0.03}    # rho_j of every draw
+DENSE_SHARE_HEAD_1 = {"nb_partially_covered": (1.2, 1.9), "nb_partially_covered_reverse": (1.2, 0.4)}
+
+
+def partially_covered(name: str):
+    """The plant of ``name``: every draw keeps ``NB_RESIDUAL_HEAD_1[name]`` of its removal damage at
+    c = 2; ``DENSE_SHARE_HEAD_1[name]`` = (n_1, c_1) is the dense blocks' damage in head 1 at the
+    stage nichts and at c = 2 in units of the layer's (head 0 has 2 - n_1 and 2 - c_1, so that the
+    mean over the two heads is the layer value), so that in head 1 they keep c_1 / n_1 x 5 % and
+    head 0 carries (2 - n_1) / 2 of their damage S_KA(nichts)."""
+    n_1, c_1 = DENSE_SHARE_HEAD_1[name]
+
+    def plant(spec):
+        spec["neighbors"]["rho"][:, :, RESIDUAL_INDEX[2]] = NB_RESIDUAL_HEAD_1[name]
+        share = np.ones((6, 2))
+        share[0], share[C_INDEX] = (2.0 - n_1, n_1), (2.0 - c_1, c_1)
+        return lambda bundle: heads_of_draws(bundle, share)
+    return plant
+
+
+for _name in NB_RESIDUAL_HEAD_1:
+    scenario(_name)(partially_covered(_name))
+
+
+def sink_head(share: float):
+    """Head 0 is a sink: its dense block has no credit, so no draw has a set for it (head 0 is
+    covered in no draw) while the credit share without comparison set stays 0; at every stage it
+    carries ``share`` of the dense blocks' damage, so that in head 1 the blocks keep the
+    layer's residual.  ``uncovered_damage_share`` = ``share`` (:func:`heads_of_draws`)."""
+    return lambda bundle: heads_of_draws(bundle, np.tile([2 * share, 2 * (1 - share)], (6, 1)))
+
+
+for _pct in (60, 50, 40):
+    scenario(f"nb_sink_head_{_pct}")(lambda spec, share=_pct / 100: sink_head(share))
+
+
 # --------------------------------------------------------------------------- running a scenario
 @functools.lru_cache(maxsize=None)
 def bundle(name: str) -> dict:
@@ -1073,6 +1165,27 @@ def test_e1_refuted_by_small_credit_and_small_damage():
     assert (f.dc_seed(0) < 0.05).all() and (f.dc_seed(1) < 0.05).all()
     assert all((f.damage_ratio_seed(m) < 0.10).all() for m in MEASURES)
     assert state("e1_small_credit_small_damage", E1) == FAIL
+
+
+def test_e1_credit_share_is_over_the_links_with_positive_mass():
+    # Section 3, "Credit": "Ein Link ohne positive Masse auf einer Seite zählt für deren Mittel nicht",
+    # so DC of a side is the dense credit over the strong links with positive mass on that side
+    # (dc_den [S, 2, D], wave 2b).  Planted: the dense neurons carry 4.5 % of the credit of all strong
+    # links on both sides, removing the block costs 3 % of KL(A2).  With every link carrying mass, DC =
+    # 4.5 % on both sides: E1 refuted ("Für beide Seiten ist DC < 0,05 belegt, und für beide Maße ...").
+    # With 20 % of the links of every document and seed without positive mass, DC = 4.5 % / 0.8 = 5.625 %:
+    # route (a), "für eine Seite ist DC > 0,05 belegt", and E1 is met.
+    every, fifth = result("e1_dc_every_link_with_mass"), result("e1_dc_fifth_of_links_without_mass")
+    blk = bundle("e1_dc_fifth_of_links_without_mass")["blocks"]["A2"]["primary"]
+    assert blk["dc_den"].shape == (3, 2, 200)
+    for i, side in enumerate(("q", "k")):
+        old, new = (r["tests"]["main"][f"main:DC_{side}"]["value"] for r in (every, fifth))
+        assert old == pytest.approx(0.045, rel=1e-9)
+        assert new == pytest.approx(blk["dc_num"][:, i].sum() / blk["dc_den"][:, i].sum(), rel=1e-12)
+        assert new / old == pytest.approx(1 / 0.8, rel=1e-12) and old < endpoints.DC_MIN < new
+    assert every["conditions"][E1] == FAIL and every["main"][E1]["by_credit"] == []
+    assert fifth["conditions"][E1] == PASS and fifth["main"][E1]["by_credit"] == ["q", "k"]
+    assert fifth["main"][E1]["by_damage"] == every["main"][E1]["by_damage"] == []
 
 
 def test_e1_not_refuted_when_the_small_credit_share_is_not_established():
@@ -1891,6 +2004,76 @@ def test_e4_not_fulfilled_when_the_specificity_cannot_be_tested(name):
     assert state(name, E4) in OPEN
 
 
+@pytest.mark.parametrize("name, specific", [("nb_partially_covered", False), ("nb_partially_covered_reverse", True)],
+                         ids=["at_most_over_the_covered_head", "above_over_the_covered_head"])
+def test_e4_compares_a_partially_covered_draw_over_its_covered_heads(name, specific):
+    # Section 6, "Nachbarn" (wave 2b): every comparison of a draw is made over the query heads it
+    # covers, V_j: rho_j = sum_V D^nb_h(c) / sum_V D^nb_h(nichts) against the dense blocks' rho_D,j =
+    # sum_V D_h(c) / sum_V D_h(nichts) in the same heads.  Planted (partially_covered): every draw covers
+    # head 1 only and keeps 7 % (reverse: 3 %) of its removal damage at c = 2, in head 1 and in the layer;
+    # the dense blocks keep 5 % in the layer, but 1.9 / 1.2 x 5 % = 7.9 % (reverse: 0.4 / 1.2 x 5 % = 1.7 %)
+    # in head 1.  Over the covered head every counting draw is at most as large as the dense blocks: not
+    # specific, E4 not met, no "Ja" (reverse: every draw is larger: specific, E4 met, "Ja" as in the
+    # baseline).  The comparison over the layer, the rule before wave 2b, gives the other answer: 7 %
+    # against 5 %, no draw at most as large (reverse: 3 % against 5 %, every draw).  Head 0, covered in no
+    # draw, carries 40 % of the dense blocks' damage S_KA(nichts), so the specificity is testable.
+    b, base = bundle(name), bundle("baseline")
+    np.testing.assert_array_equal(b["neighbors"]["uncovered_share"], base["neighbors"]["uncovered_share"])
+    np.testing.assert_array_equal(b["neighbors"]["ka_damage"][:, :, 0], base["neighbors"]["ka_damage"][:, :, 0])
+    np.testing.assert_array_equal(b["blocks"]["A2"]["primary"]["kl_stage"]["KA"],
+                                  base["blocks"]["A2"]["primary"]["kl_stage"]["KA"])
+    np.testing.assert_allclose(b["neighbors"]["uncovered_damage_share"], 0.4, rtol=1e-12)
+    f = Facts(name)
+    layer_dense = f.damage("KA", "r2") / f.damage("KA")                                    # [S]
+    layer_nb = b["neighbors"]["ka_damage"][:, :, C_INDEX] / b["neighbors"]["ka_damage"][:, :, 0]   # [S, n]
+    np.testing.assert_allclose(layer_dense, 0.05, rtol=1e-9)
+    np.testing.assert_allclose(layer_nb, NB_RESIDUAL_HEAD_1[name], rtol=1e-12)
+    # the layer comparison: every draw at most as large (reverse), or none
+    assert bool((layer_nb <= layer_dense[:, None]).all()) is specific
+    assert bool((layer_nb > layer_dense[:, None]).all()) is not specific
+    n_1, c_1 = DENSE_SHARE_HEAD_1[name]
+    assert few(name)["c_per_seed"] == [2, 2, 2]
+    nb = few(name)["neighbors"]
+    assert nb["testable"] is True and nb["specific"] is specific and nb["n_counting"] == 3 * N_DRAWS
+    assert nb["uncovered_damage_share"] == pytest.approx([0.4] * 3, rel=1e-12)
+    hits = 0 if specific else N_DRAWS
+    assert nb["pooled_share"] == nb["worst_seed_share"] == hits / N_DRAWS
+    for p in nb["per_seed"]:
+        assert p["counting"] == N_DRAWS and p["at_most_block"] == hits
+        assert p["rho_dense_mean"] == pytest.approx(c_1 / n_1 * layer_dense[p["seed_index"]], rel=1e-9)
+    if specific:
+        assert state(name, E4) == PASS and result(name)["verdict"] == JA
+    else:
+        assert state(name, E4) in OPEN and result(name)["verdict"] != JA
+    assert few("baseline")["neighbors"]["specific"] is True and result("baseline")["verdict"] == JA
+
+
+@pytest.mark.parametrize("pct, testable", [(60, False), (50, True), (40, True)])
+def test_e4_specificity_needs_most_of_the_damage_in_heads_with_a_comparison_set(pct, testable):
+    # Section 6, "Nachbarn" (wave 2b): not testable when blocks without comparison set carry more than
+    # half of the dense blocks' damage S_KA(nichts) (uncovered_damage_share) -- also when they carry no
+    # credit.  Planted: a sink head 0 whose dense block has no credit, so that no draw has a set for it
+    # (covered in no draw) and the credit share without comparison set is 0, carries pct % of the
+    # damage; in head 1 the dense blocks keep the layer's 5 % at c = 2 and every draw 80 %.
+    name = f"nb_sink_head_{pct}"
+    b = bundle(name)
+    assert not b["neighbors"]["covered"][..., 0].any() and b["neighbors"]["covered"][..., 1].all()
+    assert (b["neighbors"]["uncovered_share"] == 0.0).all()
+    np.testing.assert_allclose(b["neighbors"]["uncovered_damage_share"], pct / 100, rtol=1e-12)
+    nb = few(name)["neighbors"]
+    assert nb["uncovered_damage_share"] == pytest.approx([pct / 100] * 3, rel=1e-12)
+    if testable:            # "mehr als die Hälfte": exactly half is testable
+        f = Facts(name)
+        assert nb["testable"] is True and nb["specific"] is True and nb["pooled_share"] == 0.0
+        assert [p["rho_dense_mean"] for p in nb["per_seed"]] == pytest.approx(
+            list(f.damage("KA", "r2") / f.damage("KA")), rel=1e-9)
+        assert state(name, E4) == PASS
+    else:
+        assert nb["testable"] is False and nb["specific"] is None
+        assert nb["reason"] == "blocks without comparison set carry more than half of the damage S_KA(nichts)"
+        assert state(name, E4) in OPEN
+
+
 def test_neighbour_draws_are_counted_against_the_noise_threshold():
     # "Eine Ziehung zählt, wenn ihr Entfernen die Attention-KL um mehr als 0,1 % von KA(A2) erhöht."
     # Planted: 15 draws per seed raise KA by 5 % of KA(A2), 25 by 0.02 %.
@@ -1899,3 +2082,158 @@ def test_neighbour_draws_are_counted_against_the_noise_threshold():
     assert ((b["neighbors"]["ka_damage"][:, :, 0] > 1e-3 * ka_a2).sum(axis=1) == 15).all()
     nb = few("nb_too_few_draws_count")["neighbors"]
     assert nb["n_counting"] == 45 and nb["n_draws"] == 120
+
+
+# --------------------------------------------------------------------------- E4, neighbours: arithmetic per head
+# Known answers for each term of the comparison over the covered heads V_j (section 6, "Nachbarn", wave 2b), on the
+# baseline's block (c = 2 in every seed) with per-head arrays for four query heads, the same in every seed and draw.
+def per_head(covered, nb_none, nb_c, dense_none, dense_c):
+    """Mutation: per-head neighbour arrays for Hq = len(covered) query heads, in units of the noise threshold of the
+    draws, 0.1 % of KA(A2) (the budget arm's KA, mean over seeds and documents): every draw covers the heads where
+    ``covered`` is True and raises the KA of head h by ``nb_none[h]`` at the stage nichts and by ``nb_c[h]`` at
+    c = 2 (r2); the dense blocks raise it by ``dense_none[h]`` and ``dense_c[h]``.  The other stages repeat the stage
+    nichts (the comparison reads none of them).  The layer arrays stay the plant's."""
+    def mutate(bundle):
+        nb = bundle["neighbors"]
+        S, n = np.shape(nb["ka_damage"])[:2]
+        unit = 1e-3 * bundle["arms"]["A2"]["kl"]["primary"]["KA"].mean()
+        Hq = len(covered)
+        head, dense = (np.repeat(np.asarray([none], dtype=np.float64), len(STAGES) - 1, axis=0)
+                       for none in (nb_none, dense_none))
+        head[C_INDEX], dense[C_INDEX] = nb_c, dense_c
+        nb.update(ka_damage_head=np.broadcast_to(unit * head, (S, n, len(STAGES) - 1, Hq)).copy(),
+                  covered=np.broadcast_to(np.asarray(covered, dtype=bool), (S, n, Hq)).copy(),
+                  ka_dense_head=np.broadcast_to(unit * dense, (S, len(STAGES) - 1, Hq)).copy())
+    return mutate
+
+
+def specificity(mutate, spec_change=None, c=(2, 2, 2)) -> dict:
+    """``endpoints.neighbor_specificity`` of the baseline (``spec_change`` applied to its spec) with ``mutate``
+    applied to the bundle, at c(σ) = ``c`` per seed (2: the baseline's, see test_e4_fulfilled_in_the_baseline)."""
+    spec = default_spec()
+    if spec_change is not None:
+        spec_change(spec)
+    b = endpoints.prepare(build(spec, mutate))
+    assert not [p for p in b[endpoints.PREPARED]["problems"] if "neighbors" in p], b[endpoints.PREPARED]["problems"]
+    return endpoints.neighbor_specificity(b, b["blocks"]["A2"]["primary"], list(c))
+
+
+@pytest.mark.parametrize("removal, counts", [(1.2, False), (1.4, True)])
+def test_the_noise_threshold_of_a_draw_is_over_all_query_heads(removal, counts):
+    # "Eine Ziehung zählt, wenn ihr Entfernen die Attention-KL um mehr als 0,1 % von KA(A2) erhöht": the attention KL
+    # of the layer is the mean over its Hq query heads, so the removal damage of a draw is sum_{h in V_j}
+    # D^nb_h(nichts) / Hq, not the mean over its covered heads.  Planted: four heads, every draw covers three and
+    # raises the KA of each by `removal` times the threshold (of the fourth by 100 times, which is not the draw's).
+    # So it raises the layer's KA by 3 x 1.2 / 4 = 0.9 times the threshold (no draw counts) or by 3 x 1.4 / 4 = 1.05
+    # times (every draw counts).  The neighbours keep 80 %, the dense blocks 5 %: none is at most as large.
+    nb = specificity(per_head([True, True, True, False], [removal] * 3 + [100.0], [0.8 * removal] * 3 + [80.0],
+                              [1.0] * 4, [0.05] * 4))
+    assert [p["counting"] for p in nb["per_seed"]] == [N_DRAWS if counts else 0] * 3
+    if counts:
+        assert nb["n_counting"] == 3 * N_DRAWS and nb["testable"] is True and nb["specific"] is True
+        assert nb["pooled_share"] == 0.0 and [p["rho_dense_mean"] for p in nb["per_seed"]] == pytest.approx([0.05] * 3)
+    else:
+        assert nb["n_counting"] == 0 and nb["testable"] is False and nb["specific"] is None
+        assert nb["reason"] == "fewer than half of the planned draws count"
+
+
+@pytest.mark.parametrize("dense_none", [[1.0, -1.0, 1.0, 1.0], [1.0, -2.0, 1.0, 2.0]], ids=["zero", "negative"])
+def test_a_draw_whose_heads_hold_no_dense_damage_does_not_count(dense_none):
+    # rho_D,j = sum_V D_h(c) / sum_V D_h(nichts) is the dense blocks' residual in the draw's heads.  Without dense
+    # damage there (its sum over V_j zero or negative) the draw has nothing to be compared with and does not
+    # count, though the dense blocks damage the layer (sum over the four heads 2 > 0).  Every draw covers heads 0
+    # and 1 and raises their KA by 4 times the threshold each (2 times over the layer).
+    assert sum(dense_none) > 0 and sum(dense_none[:2]) <= 0
+    nb = specificity(per_head([True, True, False, False], [4.0, 4.0, 0.0, 0.0], [3.2, 3.2, 0.0, 0.0], dense_none,
+                              [0.05 * x for x in dense_none]))
+    assert nb["n_counting"] == 0 and [p["counting"] for p in nb["per_seed"]] == [0, 0, 0]
+    assert nb["testable"] is False and nb["reason"] == "fewer than half of the planned draws count"
+
+
+@pytest.mark.parametrize("nan_head, stage, counts", [(1, "c", False), (1, "none", False), (3, "c", True),
+                                                     (3, "none", True)],
+                         ids=["covered_c", "covered_none", "not_covered_c", "not_covered_none"])
+def test_a_draw_counts_only_where_the_dense_damage_of_its_heads_is_known(nan_head, stage, counts):
+    # An unknown dense damage (NaN) in a head the draw covers leaves rho_D,j unknown: the draw does not count
+    # (section 4: "Ein unbekannter Wert zählt nie für ein Bestehen oder ein Widerlegen").  One in a head the draw
+    # does not cover is not read.  Every draw covers heads 0 and 1.
+    dense_none, dense_c = [1.0] * 4, [0.05] * 4
+    (dense_c if stage == "c" else dense_none)[nan_head] = np.nan
+    nb = specificity(per_head([True, True, False, False], [4.0, 4.0, 0.0, 0.0], [3.2, 3.2, 0.0, 0.0], dense_none,
+                              dense_c))
+    assert nb["n_counting"] == (3 * N_DRAWS if counts else 0)
+    assert nb["testable"] is counts and nb["specific"] is (True if counts else None)
+
+
+@pytest.mark.parametrize("excess, at_most", [(0.0, True), (2.0 ** -4, False)], ids=["equal", "above"])
+def test_a_draw_with_the_residual_of_the_dense_blocks_is_at_most_as_large(excess, at_most):
+    # "einen Restschaden ρ_KA haben, der höchstens so groß ist wie der der dichten Blöcke": a draw whose residual
+    # equals that of the dense blocks is at most as large.  Planted in powers of two, so that both residuals are
+    # exactly 1/4: every draw raises the KA of its two heads (of four) by 8 times the threshold and keeps 2 (+
+    # excess) at c; the dense blocks raise them by 4 and keep 1.  rho_j = 1/4 (+ excess / 8), rho_D,j = 1/4.  All
+    # draws are at most as large (not specific) or none is (specific).
+    nb = specificity(per_head([True, True, False, False], [8.0, 8.0, 0.0, 0.0],
+                              [2.0 + excess, 2.0 + excess, 0.0, 0.0], [4.0] * 4, [1.0] * 4))
+    assert nb["n_counting"] == 3 * N_DRAWS and nb["testable"] is True
+    assert [p["rho_dense_mean"] for p in nb["per_seed"]] == [0.25] * 3
+    assert [p["at_most_block"] for p in nb["per_seed"]] == [N_DRAWS if at_most else 0] * 3
+    assert nb["pooled_share"] == (1.0 if at_most else 0.0) and nb["specific"] is (not at_most)
+
+
+def _damage_share_unknown_in(seed: int):
+    """Mutation: ``uncovered_damage_share`` 0 in every seed but ``seed``, where it is unknown (NaN)."""
+    def mutate(bundle):
+        share = np.zeros(len(bundle["seeds"]))
+        share[seed] = np.nan
+        bundle["neighbors"]["uncovered_damage_share"] = share
+    return mutate
+
+
+def test_e4_specificity_needs_the_damage_share_without_comparison_set_of_every_seed_with_a_block():
+    # "Fehlt eine dieser Angaben für einen Seed mit Block, ist die Spezifität nicht prüfbar": the share of the damage
+    # without comparison set unknown in seed 1 makes the specificity not testable.  In a seed without block it is
+    # not read (the decomposition records it as unknown there by design): seed 2 without dense neuron, the share
+    # unknown in seed 2, and the draws of the seeds 0 and 1 decide.
+    nb = specificity(_damage_share_unknown_in(1))
+    assert nb["testable"] is False and nb["specific"] is None
+    assert nb["reason"] == "the share of the damage without comparison set is missing"
+    without = specificity(_damage_share_unknown_in(2), spec_change=lambda spec: drop_dense(spec, 2), c=(2, 2, None))
+    assert without["testable"] is True and without["specific"] is True
+    assert without["n_counting"] == without["n_draws"] == 2 * N_DRAWS
+    assert without["uncovered_damage_share"][:2] == [0.0, 0.0] and np.isnan(without["uncovered_damage_share"][2])
+
+
+def fifth_of_key_links_without_mass(bundle):
+    """In every seed every strong link has positive mass on the query side, and 20 % of the strong links of every
+    document have none on the key side: ``dc_den`` [S, 2, D] holds the links of the plant on the query side and 0.8
+    times them on the key side."""
+    for definitions in bundle["blocks"].values():
+        for block in definitions.values():
+            S, D = block["dc_num"].shape[0], block["dc_num"].shape[-1]
+            links = np.broadcast_to(np.asarray(block["dc_den"], dtype=np.float64), (S, D))
+            block["dc_den"] = np.stack([links, 0.8 * links], axis=1)
+
+
+@scenario("e1_dc_fifth_of_key_links_without_mass")   # the credit of e1_dc_every_link_with_mass; 20 % of the key links
+def _e1_dc_fifth_of_key_links_without_mass(spec):    # without positive mass
+    _e1_dc_every_link_with_mass(spec)
+    return fifth_of_key_links_without_mass
+
+
+def test_e1_credit_share_of_each_side_is_over_the_links_with_positive_mass_on_that_side():
+    # Section 3, "Credit": "Ein Link ohne positive Masse auf einer Seite zählt für deren Mittel nicht", so the
+    # denominator of DC_Q counts the links with positive mass on the query side and that of DC_K those on the key
+    # side.  Planted: the dense neurons carry 4.5 % of the credit of all strong links on both sides, removing the
+    # block costs 3 % of KL(A2); every link has mass on the query side, 80 % of them on the key side.  DC_Q = 4.5 %
+    # (below 5 %), DC_K = 4.5 % / 0.8 = 5.625 % (above): E1 is met by the key side alone (route (a)).
+    name = "e1_dc_fifth_of_key_links_without_mass"
+    res, blk = result(name), bundle(name)["blocks"]["A2"]["primary"]
+    links = bundle("e1_dc_every_link_with_mass")["blocks"]["A2"]["primary"]["dc_den"]
+    assert blk["dc_den"].shape == (3, 2, 200)
+    np.testing.assert_array_equal(blk["dc_den"][:, 0], np.broadcast_to(links, (3, 200)))
+    np.testing.assert_array_equal(blk["dc_den"][:, 1], 0.8 * np.broadcast_to(links, (3, 200)))
+    q, k = (res["tests"]["main"][f"main:DC_{side}"]["value"] for side in ("q", "k"))
+    assert q == pytest.approx(0.045, rel=1e-9) and k == pytest.approx(0.045 / 0.8, rel=1e-9)
+    assert q < endpoints.DC_MIN < k
+    assert res["main"][E1]["by_credit"] == ["k"] and res["main"][E1]["by_damage"] == []
+    assert res["conditions"][E1] == PASS

@@ -133,11 +133,22 @@ needed), and
                                credit / c_D, mean over the draws with a set; NaN: never a set);
                                n_zero_credit_mean[side] [H] (neurons without credit per set,
                                mean over the draws with a set); block_credit[side] [H] pooled
-                               layer credit of the block (:func:`pooled_block_credit`; 0: no
-                               block); uncovered_share (:func:`uncovered_share`); fully_matched
+                               layer credit of the block over the side's strong links with
+                               positive mass (:func:`pooled_block_credit`; 0: no block; sums
+                               to the side's dense credit); uncovered_share
+                               (:func:`uncovered_share`); uncovered_blocks {"q": [query heads],
+                               "k": [key heads]} the blocks without a comparison set, ascending
+                               (:func:`uncovered_blocks`); dense_damage_head [Hq] S_h, the
+                               damage of the dense removal per query head
+                               (:func:`dense_damage_head`; not finite where a KL it comes from
+                               is not finite); uncovered_damage_share (its share in the query
+                               heads that read an uncovered block,
+                               :func:`uncovered_damage_share`; null where NaN: no dense block,
+                               no draw, an S_h that is not finite or no positive S_h -- the
+                               last two named under skipped "neighbors/damage"); fully_matched
                                [n_draws] (every dense block has its set), n_draws_fully_matched;
                                n_draws_head [Hq] draws in which the head is valid
-                               (:func:`_head_validity`);
+                               (:func:`_head_coverage`);
                                layer[stage]: kl_attn_draws [n_draws] and kl_next_draws
                                [n_draws_logits], means over documents (and heads) per FULLY
                                MATCHED draw, NaN for every other draw (in a draw that is not
@@ -159,7 +170,10 @@ needed), and
                                "credit/k"); what of the neighbour control could not be computed
                                ("neighbors", "neighbors_logits"), blocks that never found a set
                                ("neighbors/q", "neighbors/k", with the reason per block), no
-                               fully matched draw ("neighbors/layer", "neighbors/layer_next");
+                               fully matched draw ("neighbors/layer", "neighbors/layer_next"),
+                               uncovered_damage_share null although there are dense blocks and
+                               draws ("neighbors/damage": the heads whose S_h is not finite, or
+                               no head with a positive S_h);
                                the logit blocks ("blocks_logit", "blocks_logit/r2_dist",
                                "blocks_logit/heads")
     timing_s, timing_parts_s
@@ -184,9 +198,13 @@ float32 unless stated, NaN = not computed or not measurable:
         look stages up by name.  RAW: a block without set in a draw keeps its place, a head
         none of whose blocks was replaced holds the intact arm's value (zero damage), a draw
         in which no block found a set (every draw, if the primary definition has no dense
-        neuron) is not run and holds the intact values -- select with nb_valid_head /
-        nb_fully_matched
-    nb_valid_head [n_draws, Hq] bool, nb_fully_matched [n_draws] bool
+        neuron) is not run and holds the intact values -- select with nb_covered_head /
+        nb_valid_head / nb_fully_matched
+    nb_covered_head [n_draws, Hq] bool: every dense block the query head reads (its query block
+        and the key block of its key head) has a set in the draw; a head that reads no dense
+        block is covered (:func:`_head_coverage`)
+    nb_valid_head [n_draws, Hq] bool: covered and reading at least one dense block;
+    nb_fully_matched [n_draws] bool: every dense block of the layer has its set
     nb_mask_{q,k} [n_draws, H, M] bool, nb_credit_ratio_{q,k} [n_draws, H] (achieved credit /
     the block's credit c_D; NaN: no set), nb_target_ratio_{q,k} [H] (target credit / c_D; NaN:
     no block, head or block without credit), nb_size_{q,k} [n_draws, H] int16 (-1: no set),
@@ -205,6 +223,7 @@ float32 unless stated, NaN = not computed or not measurable:
 from __future__ import annotations
 
 import inspect
+import math
 import sys
 import time
 import types
@@ -631,29 +650,101 @@ def draw_neighbor_sets(credit: dict[str, np.ndarray], dense: dict[str, np.ndarra
     return out
 
 
-def pooled_block_credit(credit_doc: np.ndarray, dense: np.ndarray, n_links: int) -> np.ndarray:
+def pooled_block_credit(credit_doc: np.ndarray, dense: np.ndarray) -> np.ndarray:
     """Pooled layer credit of the block of every head of one side, ``[H]`` float64:
-    ``credit_doc[:, h, dense[h]].sum() / n_links`` -- the block's part of the evaluation
-    stage's pooled credit ``credit_doc.sum(0) / n_links`` (``credit_doc`` ``[n_docs, H, M]``
-    summed credit shares, ``n_links`` the strong links of the layer).  0 for a head without
-    block and everywhere if there is no strong link."""
+    ``credit_doc[:, h, dense[h]].sum() / credit_doc.sum()``.
+
+    ``credit_doc`` ``[n_docs, H, M]`` holds per document the summed credit shares of the strong
+    links (the evaluation stage's ``credit_{side}_doc``).  A link with positive mass on this side
+    contributes shares that sum to 1 over the side's neurons, a link without contributes 0, so the
+    denominator ``credit_doc.sum()`` is the number of strong links with positive mass on this side:
+    the denominator of the side's credit (preregistration, section 3: a link without positive mass
+    on a side does not count for that side's mean).  The values of all heads add up to the side's
+    dense credit DC.  0 for a head without block, and everywhere if no link has positive mass on
+    this side."""
     credit_doc = np.asarray(credit_doc, dtype=np.float64)
     if credit_doc.ndim != 3 or credit_doc.shape[1:] != dense.shape:
         raise ValueError(f"credit {credit_doc.shape} does not match the dense mask {dense.shape}")
-    return (credit_doc.sum(0) * dense).sum(1) / max(int(n_links), 1)
+    total = float(credit_doc.sum())
+    if not total > 0:
+        return np.zeros(dense.shape[0])
+    return (credit_doc.sum(0) * dense).sum(1) / total
+
+
+def _below_half(n_matched: np.ndarray, n_draws: int) -> np.ndarray:
+    """``[H]`` bool: found a neighbour set in fewer than half of the ``n_draws`` draws."""
+    return np.asarray(n_matched) < 0.5 * n_draws
+
+
+def uncovered_blocks(has_block: dict[str, np.ndarray], n_matched: dict[str, np.ndarray], n_draws: int
+                     ) -> dict[str, np.ndarray]:
+    """The dense blocks without a comparison set, ``[H]`` bool per side: blocks that found a
+    neighbour set in fewer than half of the ``n_draws`` draws (preregistration, section 6,
+    "Nachbarn"); a block whose target credit is 0 never finds one and is always among them.
+    ``has_block[side]`` ``[H]`` bool, ``n_matched[side]`` ``[H]`` draws in which the block found a
+    set.  Without any draw no block is listed (the shares are NaN then)."""
+    return {s: np.asarray(has_block[s], dtype=bool) & _below_half(n_matched[s], n_draws) for s in SIDES}
 
 
 def uncovered_share(block_credit: dict[str, np.ndarray], n_matched: dict[str, np.ndarray], n_draws: int) -> float:
     """Share of the layer's dense credit (both sides added) that lies in blocks for which fewer
     than half of the ``n_draws`` draws found a neighbour set.  ``block_credit[side]`` ``[H]``
-    (:func:`pooled_block_credit`), ``n_matched[side]`` ``[H]`` draws in which the block found a
-    set.  NaN without any draw or without dense credit."""
+    (:func:`pooled_block_credit`: each side normalised by its own links with positive mass),
+    ``n_matched[side]`` ``[H]`` draws in which the block found a set.  NaN without any draw or
+    without dense credit."""
     total = float(sum(np.asarray(block_credit[s], dtype=np.float64).sum() for s in SIDES))
     if n_draws <= 0 or not total > 0:
         return NAN
-    uncovered = sum(float(np.asarray(block_credit[s], dtype=np.float64)[np.asarray(n_matched[s]) < 0.5 * n_draws].sum())
+    uncovered = sum(float(np.asarray(block_credit[s], dtype=np.float64)[_below_half(n_matched[s], n_draws)].sum())
                     for s in SIDES)
     return uncovered / total
+
+
+def dense_damage_head(kl_attn_doc_head: np.ndarray) -> np.ndarray:
+    """``S_h`` ``[Hq]`` float64: the damage of removing the dense blocks, per query head -- the
+    attention KL against the native model with the primary definition's blocks removed (scope
+    both, stage none) minus that of the intact arm, mean over the documents.
+
+    ``kl_attn_doc_head`` ``[n_def, 3, 1 + n_stage, n_docs, Hq]`` as the NPZ stores it (float32;
+    axes def_names, scope_names, stage_names with "intact" at 0 and "none" at 1): the numbers are
+    computed in float64 from the stored values, so they can be recomputed from the file.  A head
+    that reads no dense block holds the intact arm's values there, so its ``S_h`` is exactly 0.
+    Where a KL that ``S_h`` is computed from is not finite, ``S_h`` is what the float arithmetic
+    gives (inf or NaN), returned as it is: the damage of that head is unknown, and
+    :func:`uncovered_damage_share` is NaN."""
+    kl = np.asarray(kl_attn_doc_head)
+    if kl.ndim != 5 or kl.shape[1] != len(SCOPES) or kl.shape[2] < 2:
+        raise ValueError(f"kl_attn_doc_head has shape {kl.shape}, expected [n_def, 3, 1 + n_stage, n_docs, Hq]")
+    primary = kl[0, SCOPES.index("both")].astype(np.float64)  # [1 + n_stage, n_docs, Hq]
+    with np.errstate(invalid="ignore"):  # inf - inf: NaN, an unknown damage
+        return (primary[1] - primary[0]).mean(0)
+
+
+def uncovered_damage_share(damage_head: np.ndarray, has_block: dict[str, np.ndarray],
+                           uncovered: dict[str, np.ndarray], q_to_k: Sequence[int]) -> float:
+    """Share of the dense removal's damage ``S_KA(nichts)`` in the query heads that read a block
+    without a comparison set (preregistration, section 6): ``sum_{h reads an uncovered block}
+    max(S_h, 0) / sum_h max(S_h, 0)``.  Query head ``h`` reads its own query block and the key
+    block of key head ``q_to_k[h]``.  ``damage_head`` ``[Hq]`` (:func:`dense_damage_head`),
+    ``has_block[side]`` ``[H]`` bool, ``uncovered[side]`` ``[H]`` bool (:func:`uncovered_blocks`).
+    NaN without any dense block, if some ``S_h`` is not finite (the damage of that head is
+    unknown, and with it the denominator) or if no head has a positive damage (the denominator
+    is 0)."""
+    damage = np.asarray(damage_head, dtype=np.float64)
+    q2k = np.asarray(q_to_k, dtype=np.int64)
+    if damage.shape != q2k.shape or uncovered["q"].shape != damage.shape:
+        raise ValueError(f"damage {damage.shape}, query blocks {uncovered['q'].shape} and q_to_k {q2k.shape} "
+                         "must all have one entry per query head")
+    if not (has_block["q"].any() or has_block["k"].any()):
+        return NAN
+    if not np.isfinite(damage).all():
+        return NAN
+    positive = np.maximum(damage, 0.0)
+    total = float(positive.sum())
+    if not total > 0:
+        return NAN
+    reads_uncovered = uncovered["q"] | uncovered["k"][q2k]
+    return float(positive[reads_uncovered].sum()) / total
 
 
 # ---------------------------------------------------------------------------- fit on the stream
@@ -1137,17 +1228,22 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
 
 
 # ---------------------------------------------------------------------------- one arm
-def _head_validity(matched: dict[str, np.ndarray], has_block: dict[str, np.ndarray], q_to_k: Sequence[int]
-                   ) -> np.ndarray:
-    """``[n_draws, Hq]`` bool: the query head has a dense block on at least one side (its own
-    query side or the key head it reads) and, in this draw, a neighbour set on every side on
-    which it has one -- only then is the head's neighbour result the counterpart of its dense
-    block.  ``matched[side]`` ``[n_draws, H]``, ``has_block[side]`` ``[H]``."""
+def _head_coverage(matched: dict[str, np.ndarray], has_block: dict[str, np.ndarray], q_to_k: Sequence[int]
+                   ) -> tuple[np.ndarray, np.ndarray]:
+    """``(covered, valid)``, both ``[n_draws, Hq]`` bool, from ``matched[side]`` ``[n_draws, H]``
+    (the block found a set in the draw) and ``has_block[side]`` ``[H]``.
+
+    ``covered``: every dense block the query head reads -- its own query block and the key block
+    of the key head it reads -- has a neighbour set in the draw; a head that reads no dense block
+    is always covered (preregistration, section 6: "gedeckt").  ``valid``: covered and reading at
+    least one dense block -- only then is the head's neighbour result the counterpart of its
+    dense block."""
     q2k = list(q_to_k)
     covered_q = matched["q"] | ~has_block["q"][None]
     covered_k = (matched["k"] | ~has_block["k"][None])[:, q2k]
+    covered = covered_q & covered_k
     head_has_block = has_block["q"] | has_block["k"][q2k]
-    return covered_q & covered_k & head_has_block[None]
+    return covered, covered & head_has_block[None]
 
 
 def _heads(flags: np.ndarray) -> str:
@@ -1342,8 +1438,7 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
     t1 = time.time()
     dense_p = {s: dense[s][0] for s in SIDES}
     has_block = {s: dense_p[s].any(1) for s in SIDES}
-    n_links = int(stored["n_links_doc_head"].sum())
-    block_credit = {s: pooled_block_credit(stored[f"credit_{s}_doc"], dense_p[s], n_links) for s in SIDES}
+    block_credit = {s: pooled_block_credit(stored[f"credit_{s}_doc"], dense_p[s]) for s in SIDES}
     nb = draw_neighbor_sets(credit, dense_p, {s: rates[s][0] for s in SIDES}, n_draws, ev.neighbor_credit_tol,
                             seed, arm)
     nb_kl_attn = np.full((n_draws, len(nb_stages), n_docs, Hq), NAN)
@@ -1381,7 +1476,11 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
         del nb_sets, nb_out
     matched = {s: np.isfinite(nb[s]["ratio"]) for s in SIDES}  # [n_draws, H]
     n_matched = {s: matched[s].sum(0) for s in SIDES}  # [H]
-    valid_head = _head_validity(matched, has_block, g.q_to_k)  # [n_draws, Hq]
+    covered_head, valid_head = _head_coverage(matched, has_block, g.q_to_k)  # [n_draws, Hq] each
+    uncovered = uncovered_blocks(has_block, n_matched, n_draws)
+    # the per-head damage of the dense removal, from the float32 values the NPZ stores
+    damage_head = dense_damage_head(kl_attn.astype(np.float32))
+    damage_share = uncovered_damage_share(damage_head, has_block, uncovered, g.q_to_k) if n_draws > 0 else NAN
     fully_matched = np.logical_and(*[(matched[s] | ~has_block[s][None]).all(1) for s in SIDES])
     fully_matched &= any_dense[0]
     # a head without its neighbour sets has no neighbour counterpart of the block maps in that draw
@@ -1405,6 +1504,14 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
         elif n_logit_draws > 0 and not fully_matched[:n_logit_draws].any():
             skipped["neighbors/layer_next"] = (f"none of the first {n_logit_draws} draws (those with a next-token KL) "
                                                "is fully matched: neighbors.layer[stage].kl_next_draws are NaN")
+        unknown = ~np.isfinite(damage_head)
+        if unknown.any():
+            skipped["neighbors/damage"] = (f"the damage S_h of the dense removal is not finite in query heads "
+                                           f"{_heads(unknown)} (an attention KL of the intact arm or of stage none, "
+                                           "scope both, is not finite): uncovered_damage_share is null")
+        elif not math.isfinite(damage_share):
+            skipped["neighbors/damage"] = ("no query head has a positive damage S_h of the dense removal: the "
+                                           "denominator of uncovered_damage_share is 0, the share is null")
     timing["neighbors"] = time.time() - t1
 
     # ---- result files
@@ -1438,6 +1545,9 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
         "n_zero_credit_mean": {s: _nanmean(np.where(matched[s], nb[s]["zero_credit"], NAN), axis=0) for s in SIDES},
         "block_credit": block_credit,
         "uncovered_share": uncovered_share(block_credit, n_matched, n_draws),
+        "uncovered_blocks": {s: np.flatnonzero(uncovered[s]).tolist() for s in SIDES},
+        "uncovered_damage_share": damage_share if math.isfinite(damage_share) else None,
+        "dense_damage_head": damage_head,
         "fully_matched": fully_matched, "n_draws_fully_matched": int(fully_matched.sum()),
         "n_draws_head": valid_head.sum(0),
         "layer": {st: {"kl_attn_draws": attn_draws[st], "kl_attn_mean_over_draws": float(_nanmean(attn_draws[st])),
@@ -1480,7 +1590,7 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
         "kl_next_tok_intact": intact["kl_next_tok"].astype(f32),
         "kl_attn_tok_intact": intact["kl_attn_tok"].astype(f32),
         "nb_kl_attn_doc_head": nb_kl_attn.astype(f32), "nb_kl_next_doc": nb_kl_next.astype(f32),
-        "nb_valid_head": valid_head, "nb_fully_matched": fully_matched,
+        "nb_valid_head": valid_head, "nb_covered_head": covered_head, "nb_fully_matched": fully_matched,
         "blk_cov_share": blk["cov_share"], "blk_var_ratio": blk["var_ratio"], "blk_r2_dist": blk["r2_dist"],
         "blk_r2_dist_full": blk_full, "blk_r2_dist_native": blk_native,
         "nb_blk_cov_share": nb_blk["cov_share"], "nb_blk_var_ratio": nb_blk["var_ratio"],
@@ -1515,6 +1625,7 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
     expect = {"kl_next_doc": (n_def, len(SCOPES), 1 + n_stage, n_docs),
               "kl_attn_doc_head": (n_def, len(SCOPES), 1 + n_stage, n_docs, Hq),
               "computed": (n_def, len(SCOPES), 1 + n_stage),
+              "nb_valid_head": (n_draws, Hq), "nb_covered_head": (n_draws, Hq), "nb_fully_matched": (n_draws,),
               "nb_kl_attn_doc_head": (n_draws, len(nb_stages), n_docs, Hq),
               "nb_kl_next_doc": (n_logit_draws, len(nb_stages), n_docs)}
     for key, shape in expect.items():
@@ -1578,17 +1689,21 @@ def run_decomposition(sess: Session, seeds=None, arms=None, force: bool = False)
 
     ``seeds`` defaults to all seeds of the config, ``arms`` (arm names) to every arm with
     ``budget_from`` set (the arms in which dense neurons may arise).  A pair the config does not
-    plan (``cfg.planned(seed, arm)`` is False: the arm's ``seeds`` leave the seed out) is left
-    out silently: it is neither decomposed nor missing.  Returns ``{"decomposed": [...], "skipped":
-    [...], "missing_eval": [...], "missing_weights": [...]}`` with ``[seed, arm]`` entries:
+    plan (``cfg.planned(seed, arm)`` is False: the arm's ``seeds`` leave the seed out) is neither
+    decomposed nor missing.  Returns ``{"decomposed": [...], "skipped": [...], "missing_eval":
+    [...], "missing_weights": [...], "not_planned": [...]}`` with ``[seed, arm]`` entries:
     ``decomposed`` are the pairs computed now, ``skipped`` the pairs whose stored result was
     reused (``force`` not set), ``missing_weights`` / ``missing_eval`` the planned pairs without
-    a weights file / without the evaluation file of existing weights.  A seed or arm the config
-    does not have raises ``ValueError``.  Pairs are taken seed by seed, arm by arm in the given
-    order; a stored result computed from other inputs than are there now raises the
-    ``RuntimeError`` of :func:`decompose_arm` (rerun with ``force``), which ends the run there:
-    the pairs before it are done, the ones after it are not touched."""
+    a weights file / without the evaluation file of existing weights, ``not_planned`` the pairs
+    left out because the config does not plan them -- listed when ``seeds`` or ``arms`` is given
+    (the pairs of the request: the given seeds or all, times the given arms or the default
+    ones), empty when both take their defaults.  A seed or arm the config does not have raises
+    ``ValueError``.  Pairs are taken seed by seed, arm by arm in the given order; a stored result
+    computed from other inputs than are there now raises the ``RuntimeError`` of
+    :func:`decompose_arm` (rerun with ``force``), which ends the run there: the pairs before it
+    are done, the ones after it are not touched."""
     cfg, paths = sess.cfg, sess.paths
+    explicit = seeds is not None or arms is not None
     seeds = list(cfg.seeds) if seeds is None else list(seeds)
     known = [a.name for a in cfg.arms]
     arms = [a.name for a in cfg.arms if a.budget_from is not None] if arms is None else list(arms)
@@ -1598,10 +1713,13 @@ def run_decomposition(sess: Session, seeds=None, arms=None, force: bool = False)
     unknown_seeds = [s for s in seeds if s not in cfg.seeds]
     if unknown_seeds:
         raise ValueError(f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
-    summary: dict[str, list] = {"decomposed": [], "skipped": [], "missing_eval": [], "missing_weights": []}
+    summary: dict[str, list] = {"decomposed": [], "skipped": [], "missing_eval": [], "missing_weights": [],
+                                "not_planned": []}
     for seed in seeds:
         for arm in arms:
             if not cfg.planned(seed, arm):
+                if explicit:
+                    summary["not_planned"].append([seed, arm])
                 continue
             if not paths.weights(seed, arm).exists():
                 summary["missing_weights"].append([seed, arm])

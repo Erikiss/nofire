@@ -2,9 +2,10 @@
 and the settings it hands to training (``train.resolve_settings``, the gate, the CLI checks).
 
 Two kinds of tests.  With a MOCKED training (``train.run_training`` replaced by a function that
-writes the ``meta.json`` files a world of known objectives and rates dictates, ``pilot._kl``
-replaced by known KL values) on the real 3 x 3 grid of ``gates``: the round sequence, the
-extensions of rule 4, the stand-ins of absent roles, rule 6 and the file.  With REAL training on
+writes the ``meta.json`` files a world of known objectives and rates dictates and the ICA basis
+of each round, ``pilot._kl`` replaced by known KL values) on the real 3 x 3 grid of ``gates``:
+the round sequence, the extensions of rule 4, the stand-ins of absent roles, rule 6, the basis
+of rule 5 and the file.  With REAL training on
 the tiny models and a 2 x 2 grid (``gates`` constants monkeypatched, no extension): the budget
 arms are measured against the chosen cap arm's weights, resumption, idempotence, and the
 settings training takes from the choice, also through the command line."""
@@ -12,20 +13,25 @@ settings training takes from the choice, also through the command line."""
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import math
 import re
+import shutil
+from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import yaml
 
+import test_collect as TC
 from conftest import make_session, tiny_arms, tiny_cfg
-from dauerfeuer import cli, evaluate, gates, pilot, train
-from dauerfeuer.config import ArmSpec, ConfigError, DesignCfg, PilotCfg
+from dauerfeuer import cli, endpoints, evaluate, gates, pilot, report, train
+from dauerfeuer.config import ArmSpec, ConfigError, DesignCfg, PilotCfg, load_config
 from dauerfeuer.neurons import load_folded
 from dauerfeuer.paths import RunPaths
 from dauerfeuer.session import Session, config_sha, config_to_dict, open_session, record_config
-from dauerfeuer.utils import read_json, write_json
+from dauerfeuer.utils import atomic_torch_save, read_json, write_json
 
 SIDES = ("q", "k")
 FULL = DesignCfg(cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3", path={2: "A4r2"}, capacity={2: "K2"},
@@ -34,6 +40,10 @@ NO_CAP = "Bei keiner Einstellung hält der Deckel."
 NO_BUDGET = "Bei keiner Einstellung hält das Budget."
 PATH_ABOVE = "Das Trainingsziel des Pfad-Arms liegt mehr als 5 % über dem des Deckel-Arms."
 LIN_MISSES = "LIN erreicht auch im vollen Lauf nicht 10 % der KL des Deckel-Arms."
+ROOT = Path(__file__).resolve().parents[1]
+LEGEND = ("hält: Deckel = kein dichtes Neuron und höchstens 1 % der Neuronen über dem 1,15-Fachen des Deckels "
+          "(Regel 1); Budget = je Seite 95 % bis 102 % der aktiven Neuronen pro Token des gewählten Deckel-Arms und je "
+          "Head höchstens 110 % des Budgets (Regel 2); beides auf dem zurückgehaltenen Strom")
 
 
 def _cfg(name: str = "exp", design: DesignCfg = FULL, arms=None, seeds=(0,), steps: int = 3):
@@ -65,8 +75,10 @@ def _assert_lr(meta: dict, lr: float) -> None:
 # ---------------------------------------------------------------------------- the mocked world
 class World:
     """What the mocked training writes: objective per family and setting, whether a cap or a
-    budget arm holds, the factors of path arm and capacity control over the cap arm's objective
-    at the same setting, and the KL values of rule 6."""
+    budget arm holds (or the mean rate of a budget arm, against the cap arms' 0.05), the factors
+    of path arm and capacity control over the cap arm's objective at the same setting, the KL
+    values of rule 6, and which basis each round fits (``basis_of``: round name -> variant of
+    :func:`_basis_tensors`, None for a round that writes no basis.pt)."""
 
     def __init__(self, **kw):
         self.cap = kw.get("cap", lambda lr, c: 1.0 + _lg(lr) ** 2 + (_lg(c) - 1.0) ** 2)
@@ -80,6 +92,8 @@ class World:
         self.kl_lin = kw.get("kl_lin", {"KA": 0.001, "KN": 0.0001})
         self.kl_lin_full = kw.get("kl_lin_full", {"KA": 0.001, "KN": 0.0001})
         self.diverges = kw.get("diverges", {})  # arm name -> the step at which its training diverges
+        self.budget_rate = kw.get("budget_rate", lambda lr, c: 0.05 if self.budget_holds(lr, c) else 0.06)
+        self.basis_of = kw.get("basis_of", lambda round_name: 0)
 
     @staticmethod
     def _rates(rate: float, n_dense: int = 0, frac_over: float = 0.0, heads: int = 2) -> dict:
@@ -93,8 +107,7 @@ class World:
             rates = {side: self._rates(math.nan) for side in SIDES}
         elif spec.budget_from is not None:
             objective = self.budget(lr, c)
-            rate = 0.05 if self.budget_holds(lr, c) else 0.06  # the cap arms run at 0.05
-            rates = {side: self._rates(rate) for side in SIDES}
+            rates = {side: self._rates(self.budget_rate(lr, c)) for side in SIDES}  # the cap arms run at 0.05
         else:
             holds = self.cap_holds(lr, c)
             objective = self.cap(lr, c) * {"path": self.path_factor, "kap": self.capacity_factor}.get(
@@ -118,13 +131,35 @@ class World:
         return dict(self.kl_lin_full if rsess.cfg.name.endswith("__pilot_lin") else self.kl_lin)
 
 
+def _basis_tensors(variant: int) -> dict[str, torch.Tensor]:
+    """The tensors of an ICA basis of the tiny geometry (2 heads, d_head 16; float64 as
+    ``init_ica.fit_basis`` makes them), drawn from ``variant``."""
+    gen = torch.Generator().manual_seed(1000 + variant)
+    return {name: torch.randn(2, 16, 16, generator=gen, dtype=torch.float64) for name in ("M_k", "D_k", "M_q", "D_q")}
+
+
+def _basis_sha(variant: int) -> str:
+    """:func:`pilot.basis_sha256` recomputed by hand from its definition: for M_k, D_k, M_q, D_q
+    the line "<name> <dtype> <shape>" and the bytes of the tensor."""
+    h = hashlib.sha256()
+    for name, t in _basis_tensors(variant).items():
+        h.update(f"{name} torch.float64 (2, 16, 16)\n".encode() + t.numpy().tobytes())
+    return h.hexdigest()
+
+
 def _mock(monkeypatch, world: World) -> list[tuple[str, list[str], int | None]]:
     """Replace training and rule-6 measurement by ``world``; returns the log of rounds:
-    (round tag, arms written, train.max_steps of the round)."""
+    (round tag, arms written, train.max_steps of the round).  Like ``train.load_or_fit_basis``,
+    the first training of a round stores its basis (``world.basis_of``) with the round's identity."""
     rounds = []
 
     def fake_training(rsess, seeds=None, phases=(1, 2), force=False, accept_blockers=False):
         assert seeds == [rsess.cfg.pilot.seed if rsess.cfg.pilot else rsess.cfg.seeds[0]] == rsess.cfg.seeds
+        variant, basis = world.basis_of(rsess.cfg.name), rsess.paths.basis(seeds[0])
+        if variant is not None and not basis.exists():
+            basis.parent.mkdir(parents=True, exist_ok=True)
+            atomic_torch_save(basis, {**_basis_tensors(variant), "info": {"seed": seeds[0]},
+                                      "experiment": rsess.cfg.name, "config_sha256": rsess.sha})
         written = []
         for spec in rsess.cfg.arms:
             path = rsess.paths.arm_meta(seeds[0], spec.name)
@@ -225,6 +260,7 @@ def test_interior_choice_two_rounds_and_the_file(tmp_path, monkeypatch):
     assert doc["gate"] == {"blockers": [], "pending": [], "needs_full_lin": False, "clear": True}
     assert doc["complete"] is True and (doc["seed"], doc["steps"]) == (100, 3)
     assert doc["rounds"] == ["exp__pilot_s1", "exp__pilot_s2"]
+    assert doc["basis_sha256"] == {"exp__pilot_s1": _basis_sha(0), "exp__pilot_s2": _basis_sha(0)}
     assert doc["eval"] == {"cap": {"KA": 0.2, "KN": 0.01}, "linear": {"KA": 0.001, "KN": 0.0001}, "linear_full": None}
     assert doc["roles"] == {"cap": "A1", "budget": "A2", "linear": "LIN", "path": "A4r2", "capacity": "K2",
                             "path_rank": 2, "rule6": True}
@@ -252,7 +288,7 @@ def test_interior_choice_two_rounds_and_the_file(tmp_path, monkeypatch):
             if not n.startswith("bud_")} == {"path2": (1.0, 10.0, 2, 0), "kap2": (1.0, 10.0, 0, 3)}
     table = pilot.format_table(doc)
     assert "cap_l1_c10  <- gewählt" in table and "bud_l1_c10  <- gewählt" in table and "lin_l1  <- gewählt" in table
-    assert table.splitlines()[-1] == "Gate: frei"
+    assert table.splitlines()[-2:] == [LEGEND, "Gate: frei"]
 
 
 def test_a_choice_on_the_edge_extends_the_grid_once_in_its_direction(tmp_path, monkeypatch):
@@ -316,7 +352,8 @@ def test_no_cap_setting_holds_gives_a_file_with_the_blocker(tmp_path, monkeypatc
     assert doc["complete"] is True and doc["eval"] == {"cap": None, "linear": None, "linear_full": None}
     assert doc["roles"]["rule6"] is False
     assert sess.paths.pilot_choice_json.exists()
-    assert pilot.format_table(doc).splitlines()[-1] == f"Blocker: {NO_CAP}"
+    assert pilot.format_table(doc).splitlines()[-2:] == [LEGEND, f"Blocker: {NO_CAP}"]
+    assert doc["basis_sha256"] == {"exp__pilot_s1": _basis_sha(0)}  # one round, nothing to compare
 
 
 def test_blockers_of_rule_5(tmp_path, monkeypatch):
@@ -325,6 +362,105 @@ def test_blockers_of_rule_5(tmp_path, monkeypatch):
     doc = pilot.pilot_on_session(_bare_session(tmp_path, _cfg()))
     assert doc["budget"] is None and doc["cap"]["arm"] == "cap_l1_c10"
     assert doc["gate"] == {"blockers": [NO_BUDGET, PATH_ABOVE], "pending": [], "needs_full_lin": False, "clear": False}
+
+
+def test_the_basis_hash_is_over_the_tensors_not_the_file(tmp_path):
+    """``pilot.basis_sha256``: SHA-256 over M_k, D_k, M_q, D_q, each as "<name> <dtype> <shape>" and
+    its bytes (recomputed by hand: :func:`_basis_sha`).  Two files with the same tensors and the
+    identities of two rounds (experiment, config hash) have the same hash; one changed element,
+    another dtype or another shape change it; no file: None."""
+    assert pilot.BASIS_TENSORS == ("M_k", "D_k", "M_q", "D_q")  # what train.load_or_fit_basis stores
+    a, b = tmp_path / "a.pt", tmp_path / "b.pt"
+    atomic_torch_save(a, {**_basis_tensors(0), "info": {"seed": 100}, "experiment": "x__pilot_s1", "config_sha256": "1"})
+    atomic_torch_save(b, {**_basis_tensors(0), "info": {"seed": 100}, "experiment": "x__pilot_s2", "config_sha256": "2"})
+    assert a.read_bytes() != b.read_bytes()
+    assert pilot.basis_sha256(a) == pilot.basis_sha256(b) == _basis_sha(0) != _basis_sha(1)
+    changed = _basis_tensors(0)
+    changed["D_q"][1, 2, 3] = torch.nextafter(changed["D_q"][1, 2, 3], torch.tensor(math.inf, dtype=torch.float64))
+    for variant in (changed, {k: v.float() for k, v in _basis_tensors(0).items()},
+                    {**_basis_tensors(0), "M_k": _basis_tensors(0)["M_k"].reshape(2, 256)}):
+        atomic_torch_save(b, {**variant, "info": {"seed": 100}})
+        assert pilot.basis_sha256(b) != _basis_sha(0)
+    assert pilot.basis_sha256(tmp_path / "missing.pt") is None
+    assert pilot.basis_blocker(100, {"r1": "a" * 64, "r2": "a" * 64}) is None
+    assert pilot.basis_blocker(100, {"r1": "a" * 64, "r2": None}) == (
+        "Die Runden des Piloten haben nicht dieselbe ICA-Basis (Seed 100): r1: Basis aaaaaaaaaaaa; r2: keine Basis "
+        "(basis.pt fehlt).")
+
+
+@pytest.mark.parametrize("variant, line", [
+    (lambda name: 1 if name.endswith("__pilot_s2") else 0,
+     f"Die Runden des Piloten haben nicht dieselbe ICA-Basis (Seed 100): exp__pilot_s1: Basis {_basis_sha(0)[:12]}; "
+     f"exp__pilot_s2: Basis {_basis_sha(1)[:12]}."),
+    (lambda name: None if name.endswith("__pilot_s2") else 0,
+     f"Die Runden des Piloten haben nicht dieselbe ICA-Basis (Seed 100): exp__pilot_s1: Basis {_basis_sha(0)[:12]}; "
+     "exp__pilot_s2: keine Basis (basis.pt fehlt)."),
+])
+def test_rounds_with_another_basis_need_a_decision(tmp_path, monkeypatch, variant, line):
+    """Rule 5 (docs/praeregistrierung.md, section "Pilot und Kalibrierung"): the main grid does not
+    start without a decision when the rounds of the pilot do not have the same ICA basis (all arms
+    of a seed share it).  A round whose basis differs (planted) or that has none: the choice is
+    written with ``basis_sha256`` per round and the blocker naming the rounds, the gate is not
+    clear, and training needs --accept-pilot-blockers."""
+    _mock(monkeypatch, World(basis_of=variant))
+    sess = _bare_session(tmp_path, _cfg())
+    doc = pilot.pilot_on_session(sess)
+    assert doc["basis_sha256"]["exp__pilot_s1"] == _basis_sha(0)
+    assert doc["basis_sha256"]["exp__pilot_s2"] == (None if variant("exp__pilot_s2") is None else _basis_sha(1))
+    assert doc["cap"]["arm"] == "cap_l1_c10" and doc["budget"]["arm"] == "bud_l1_c10"  # the choices stand
+    assert doc["gate"] == {"blockers": [line], "pending": [], "needs_full_lin": False, "clear": False}
+    assert read_json(sess.paths.pilot_choice_json) == doc
+    assert pilot.format_table(doc).splitlines()[-1] == f"Blocker: {line}"
+    args = cli.build_parser().parse_args(["train", "--config", "c.yaml", "--out", str(tmp_path)])
+    with pytest.raises(SystemExit, match=r"has blockers \['Die Runden des Piloten haben nicht dieselbe ICA-Basis"):
+        cli.check_pilot_choice(sess.cfg, args)
+    cli.check_pilot_choice(sess.cfg, cli.build_parser().parse_args(
+        ["train", "--config", "c.yaml", "--out", str(tmp_path), "--accept-pilot-blockers"]))
+    _, settings = train.resolve_settings(sess, sess.cfg.arms)
+    with pytest.raises(RuntimeError, match=r"gate is not clear .*ICA-Basis.*--accept-pilot-blockers"):
+        train._accepted_blockers(settings, False)
+    assert train._accepted_blockers(settings, True) == [line]
+
+
+def test_rule_2_holds_only_for_a_budget_arm_that_uses_its_budget():
+    """Rule 2 as preregistered: parity (at most 102 % of the cap arm's active neurons per token on
+    each side, at most 110 % of the budget per head) and the budget used (at least 95 % on each
+    side, the bound of E2: ``endpoints.BUDGET_USED``).  Bounds inclusive; an unknown value never
+    holds."""
+    assert gates.ACTIVE_RATIO_STREAM_MIN == endpoints.BUDGET_USED == 0.95
+    assert (gates.ACTIVE_RATIO_STREAM, gates.HEAD_RATIO) == (1.02, 1.10)
+    holds = lambda stream, head=(1.0, 1.0): gates.parity_holds(  # noqa: E731
+        {"active_ratio_stream": stream, "head_ratio_max": list(head)})
+    assert holds([0.95, 1.02]) and holds([1.0, 1.0], (1.10, 0.0)) and holds(0.97)
+    assert not holds([0.9499, 1.0]) and not holds([1.0, 0.94]) and not holds([0.0, 0.0])
+    assert not holds([1.0, 1.0201]) and not holds([1.0, 1.0], (1.1001, 1.0))
+    for unknown in (None, [], [1.0, math.nan], "1.0"):
+        assert not holds(unknown)
+
+
+def test_a_budget_setting_that_uses_less_than_95_percent_does_not_hold(tmp_path, monkeypatch):
+    """The best budget setting by objective, (1, 10), uses 94 % of the cap arm's active neurons per
+    token: it does not hold, and the choice is the best setting that keeps parity and uses at least
+    95 % (every other uses 95.2 %): (3, 10), objective 2 + lg(3)^2 = 2.228 against 2 + lg(0.3)^2 =
+    2.273 at (0.3, 10); it lies on the edge of the base grid, so the row lr 10 runs (objective 3 at
+    best) and the choice stays, inside the extended grid.  When every setting uses less than 95 %,
+    no budget setting holds: the blocker of rule 5."""
+    rate = lambda lr, c: 0.047 if (lr, c) == (1.0, 10.0) else 0.0476  # noqa: E731  (cap arms: 0.05)
+    rounds = _mock(monkeypatch, World(budget_rate=rate))
+    doc = pilot.pilot_on_session(_bare_session(tmp_path, _cfg()))
+    by_arm = {e["arm"]: e for e in doc["arms"]}
+    assert by_arm["bud_l1_c10"]["active_ratio_stream"] == pytest.approx([0.94, 0.94], rel=1e-12)
+    assert by_arm["bud_l1_c10"]["holds"] is False
+    assert by_arm["bud_l1_c100"]["active_ratio_stream"] == pytest.approx([0.952, 0.952], rel=1e-12)
+    assert all(e["holds"] is True for e in doc["arms"] if e["family"] == "budget" and e["arm"] != "bud_l1_c10")
+    assert [tag for tag, _, _ in rounds] == ["s1", "s2", "s2x"]
+    assert doc["budget"] == {"lr_factor": 3.0, "coef": 10.0, "experiment": "exp__pilot_s2", "arm": "bud_l3_c10",
+                             "at_edge": False, "extended": True}
+    assert doc["gate"]["clear"] is True
+    _mock(monkeypatch, World(budget_rate=lambda lr, c: 0.0474))  # 94.8 % everywhere
+    doc = pilot.pilot_on_session(_bare_session(tmp_path / "b", _cfg()))
+    assert doc["budget"] is None and doc["gate"]["blockers"] == [NO_BUDGET]
+    assert all(e["holds"] is False for e in doc["arms"] if e["family"] == "budget")
 
 
 @pytest.mark.parametrize("full_reaches", [True, False])
@@ -690,45 +826,134 @@ def test_training_follows_the_gate_and_refuses_a_changed_choice(tmp_path, tiny_n
     assert read_json(sess.paths.arm_meta(0, "LIN"))["settings"]["source"] == "pilot_choice"
 
 
-def test_the_main_grid_waits_for_a_passed_calibration(tmp_path, tiny_neox):
+def _calibration_pilot(held: bool = True, missing=()) -> dict:
+    """The choice of the calibration's own pilot (cap family on the 3 x 3 base grid, seed 100), the
+    keys the report reads, as the pilot writes them: every setting holds and (1, 10) has the
+    smallest objective, inside the grid; ``held`` False: a dense neuron in every arm, so the cap
+    holds at no setting (no choice, the blocker of rule 5); ``missing``: settings without a result
+    (the choice is not final, rule 4)."""
+    arms = [{"family": "cap", "lr_factor": lr, "coef": c, "n_dense": [0, 0] if held else [1, 0], "frac_over": [0.0, 0.0],
+             "objective": 0.5 if (lr, c) == (1.0, 10.0) else 0.6 + 0.01 * lr + 0.001 * c}
+            for lr in gates.GRID_LR for c in gates.GRID_COEF if (lr, c) not in missing]
+    return {"seed": 100, "steps": 10, "complete": not missing, "cap": {"lr_factor": 1.0, "coef": 10.0} if held else None,
+            "arms": arms, "gate": {"blockers": [] if held else [NO_CAP], "pending": [], "clear": held}}
+
+
+def _calibration_file(root: Path, state: str, name: str = "calib") -> Path:
+    """``report/calibration.json`` of the calibration experiment ``name`` under ``root``, written
+    by the real writer (``report.run_report``) from the result files of the synthetic calibration
+    of tests/test_collect.py (Arm 1, seed 0; planted KN 0.0060, KA 0.198 near Table 7's 0.0062 and
+    0.200, n80 322, cancellation 1.6, scale KN 0.12 and KA 2.0), in ``state``: "passed";
+    "outside" (KN x 5 = 0.030: within a factor 10 of 0.0062, outside a factor 3, the caveat);
+    "failed" (KN x 12 = 0.072, outside a factor 10); "failed_pilot" (the cap held at no setting of
+    the calibration's pilot); "pending" (one setting of that pilot without a result); "other"
+    (the file of the calibration experiment ``other``, copied to the place of ``name``).  Each
+    state is written in a directory of its own and the file copied to ``root``."""
+    truth = TC.planted_truth()
+    factor = {"outside": 5.0, "failed": 12.0}.get(state)
+    if factor is not None:
+        primary = truth["arms"]["A1"]["kl"]["primary"]
+        primary["KN"] = np.asarray(primary["KN"], dtype=np.float64) * factor
+    experiment, where = ("other" if state == "other" else name), root / f"world_{state}"
+    cal = TC.syn_cfg(experiment, seeds=(0,), only_cap=True, reference=dict(gates.TABLE7),
+                     pilot=PilotCfg(seed=100, steps=10))
+    syn = TC.Synthetic(where, cal, truth)
+    syn.write_run("A1", 0)
+    syn.write_baselines()
+    syn.write_selfcheck()
+    write_json(RunPaths.make(where, experiment).pilot_choice_json, _calibration_pilot(
+        held=state != "failed_pilot", missing=((3.0, 100.0),) if state == "pending" else ()))
+    written = Path(report.run_report(cal, where)["report_dir"]) / "calibration.json"
+    target = RunPaths.make(root, name).report_dir / "calibration.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(written, target)
+    return target
+
+
+def test_the_main_grid_waits_for_a_passed_calibration(tmp_path, tiny_neox, monkeypatch):
     """docs/praeregistrierung.md, section "Pilot und Kalibrierung": pilot and calibration run before
-    the main grid, and after a failed calibration the main grid does not start without a
-    decision.  A config with ``design.calibration`` trains only when that experiment's
-    ``report/calibration.json`` says ``passed``: a missing file, another experiment's, a pending
-    and a failed result are refused by training and by the CLI before any work, unless the
-    decision is given (``--accept-calibration``), which every ``meta.json`` records."""
+    the main grid; while the calibration's pilot is not final the calibration is pending; after a
+    failed calibration the main grid does not start without a decision; a value outside a factor 3
+    is a caveat, not a stop.  A config with ``design.calibration`` (every main grid) trains only
+    when that experiment's ``report/calibration.json`` (written here by the real writer) says
+    passed: a missing file, another experiment's, a pending and a failed result are refused before
+    any work by training, by ``cli.check_calibration`` and by the commands train, run-seeds and
+    run-all, unless the decision is given (``--accept-calibration``), which every ``meta.json``
+    records; a passed calibration, also outside a factor 3, goes.  The calibration experiment
+    itself (``design.reference``) and a config without ``design.calibration`` are not checked."""
     arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="A1"),
             ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None)]
-    cfg = _cfg(arms=arms, design=DesignCfg(cap="A1", budget="A2", linear="LIN", calibration="cal"))
+    cfg = _cfg(arms=arms, design=DesignCfg(kind="main_grid", cap="A1", budget="A2", linear="LIN", calibration="calib"))
     sess = make_session(tmp_path, cfg=cfg, model=tiny_neox)
     _choice(sess)
-    cal_path = RunPaths.make(tmp_path, "cal").report_dir / "calibration.json"
+    cfg_path = tmp_path / "main.yaml"
+    cfg_path.write_text(yaml.safe_dump(config_to_dict(cfg)), encoding="utf-8")
+    argv = ["--config", str(cfg_path), "--out", str(tmp_path)]
     parser = cli.build_parser()
-    args = parser.parse_args(["run-seeds", "--config", "main.yaml", "--out", str(tmp_path)])
-    failed = "Die Kalibrierung (cal) ist verfehlt (nicht erfüllt: KN)."
-    for doc, line in ((None, "Die Kalibrierung (cal) fehlt"),
-                      ({"experiment": "other", "passed": True}, "gehört zum Experiment 'other', nicht zu cal"),
-                      ({"experiment": "cal", "passed": None, "pending": ["Lauf A1 fehlt"]},
-                       "Die Kalibrierung (cal) steht aus: Lauf A1 fehlt."),
-                      ({"experiment": "cal", "passed": False, "checks": {"KN": False, "KA": True}}, failed)):
-        if doc is not None:
-            write_json(cal_path, doc)
-        assert line in train.calibration_blockers(cfg, tmp_path)[0]
+    work = []
+    monkeypatch.setattr(cli, "_session", lambda c, a, **kw: work.append("session"))
+    monkeypatch.setattr(cli, "stage_prepare_data", lambda c, a: work.append("prepare-data") or {})
+    monkeypatch.setattr(cli, "run_stage", lambda stage, s, c, a: work.append(stage) or {})
+    monkeypatch.setattr(cli, "stage_report", lambda c, a: work.append("report") or {})
+    cal_path = RunPaths.make(tmp_path, "calib").report_dir / "calibration.json"
+    refused = {
+        "missing": f"Die Kalibrierung (calib) fehlt: {cal_path} gibt es nicht (Kalibrierung laufen lassen, dann "
+                   "`dauerfeuer report` für calib).",
+        "other": f"Die Kalibrierung fehlt: {cal_path} gehört zum Experiment 'other', nicht zu calib.",
+        "pending": "Die Kalibrierung (calib) steht aus: Pilot der Kalibrierung unvollständig: 1 Einstellung(en) ohne "
+                   "Ergebnis.",
+        "failed_pilot": "Die Kalibrierung (calib) ist verfehlt (nicht erfüllt: pilot_cap_held).",
+        "failed": "Die Kalibrierung (calib) ist verfehlt (nicht erfüllt: KN).",
+    }
+    for state, line in refused.items():
+        if state != "missing":
+            _calibration_file(tmp_path, state)
+        assert train.calibration_blockers(cfg, tmp_path) == [line]
         with pytest.raises(RuntimeError, match=r"calibration has not passed.*--accept-calibration"):
             train.run_training(sess)
         with pytest.raises(SystemExit, match=r"has not passed.*--accept-calibration"):
-            cli.check_calibration(cfg, args)
-    assert not sess.paths.seed_dir(0).exists()  # refused before any work
-    cli.check_calibration(cfg, parser.parse_args(["run-seeds", "--config", "main.yaml", "--out", str(tmp_path),
-                                                  "--accept-calibration"]))
+            cli.check_calibration(cfg, parser.parse_args(["train", *argv]))
+        for command in ("train", "run-seeds", "run-all"):
+            with pytest.raises(SystemExit, match=re.escape(f"exp: the calibration (calib) has not passed: {[line]}")):
+                cli.main([command, *argv])
+        assert work == [] and not sess.paths.seed_dir(0).exists(), state  # refused before any work
+    # the decision: training starts and every meta.json records the line it was taken on
+    cli.check_calibration(cfg, parser.parse_args(["train", *argv, "--accept-calibration"]))
+    cli.main(["train", *argv, "--accept-calibration"])
+    assert work == ["session", "train"]
     train.run_training(sess, accept_calibration=True)
     for name in ("A1", "A2", "LIN"):
-        assert read_json(sess.paths.arm_meta(0, name))["settings"]["blockers_accepted"] == [failed]
-    write_json(cal_path, {"experiment": "cal", "passed": True})
-    assert train.calibration_blockers(cfg, tmp_path) == []
-    cli.check_calibration(cfg, args)
-    # an experiment without design.calibration (e.g. the calibration itself) is not concerned
-    assert train.calibration_blockers(dataclasses.replace(cfg, design=DesignCfg(cap="A1")), tmp_path / "x") == []
+        assert read_json(sess.paths.arm_meta(0, name))["settings"]["blockers_accepted"] == [refused["failed"]]
+    # passed, and passed with a value outside a factor 3: goes without a decision
+    for state in ("passed", "outside"):
+        cal = read_json(_calibration_file(tmp_path, state))
+        assert (cal["passed"], cal["outside_factor3"], cal["outside_factor3_values"]) == (
+            True, state == "outside", ["KN"] if state == "outside" else [])
+        assert train.calibration_blockers(cfg, tmp_path) == []
+        cli.check_calibration(cfg, parser.parse_args(["train", *argv]))
+        del work[:]
+        for command in ("train", "run-seeds", "run-all"):
+            cli.main([command, *argv])
+        assert work == ["session", "train", "session", "train", "evaluate", "decompose", "paircheck",
+                        "prepare-data", "session", "train", "evaluate", "decompose", "paircheck", "compare", "report"]
+        assert train.run_training(sess)["skipped"] == ["seed0/phase1", "seed0/phase2"]  # not refused: nothing left
+    # not checked: the calibration experiment itself (design.reference) and a config without
+    # design.calibration, also with no calibration file anywhere
+    empty = tmp_path / "empty"
+    shipped = {name: load_config(ROOT / "configs" / f"{name}.yaml")
+               for name in ("pythia410m_core", "qwen3_calibration", "qwen3_arm2", "pythia410m_checkpoints",
+                            "smoke_pythia70m")}
+    assert train.calibration_blockers(shipped["pythia410m_core"], empty) == [
+        f"Die Kalibrierung (qwen3_calibration) fehlt: {RunPaths.make(empty, 'qwen3_calibration').report_dir / 'calibration.json'} "
+        "gibt es nicht (Kalibrierung laufen lassen, dann `dauerfeuer report` für qwen3_calibration)."]
+    for name in ("qwen3_calibration", "qwen3_arm2", "pythia410m_checkpoints", "smoke_pythia70m"):
+        assert train.calibration_blockers(shipped[name], empty) == [], name
+    calibration = TC.syn_cfg("calib", seeds=(0,), only_cap=True, reference=dict(gates.TABLE7))
+    assert calibration.design.reference and calibration.design.calibration is None
+    assert train.calibration_blockers(calibration, empty) == []
+    other = dataclasses.replace(cfg, name="free", design=DesignCfg(cap="A1", budget="A2", linear="LIN"))
+    assert train.calibration_blockers(other, empty) == []
+    cli.check_calibration(other, parser.parse_args(["train", "--config", "c", "--out", str(empty)]))
     for command in ("train", "run-seeds", "run-all"):
         assert parser.parse_args([command, "--config", "c", "--out", "o", "--accept-calibration"]).accept_calibration
     with pytest.raises(SystemExit):
@@ -788,6 +1013,13 @@ def test_pilot_on_the_tiny_model_resumes_and_measures_budgets_on_the_chosen_cap_
     assert full == ([(i, lin_name) for i in range(4)] if doc["gate"]["needs_full_lin"] else [])
     assert doc["rounds"][:2] == ["exp__pilot_s1", "exp__pilot_s2"]
     assert doc["rounds"][2:] == (["exp__pilot_lin"] if doc["gate"]["needs_full_lin"] else [])
+    # rule 5: every round fitted its own basis.pt (seed 100, the same calibration inputs) and they
+    # are the same basis, so the gate has no basis line
+    shas = {name: pilot.basis_sha256(RunPaths.make(tmp_path, name).basis(100)) for name in doc["rounds"]}
+    assert doc["basis_sha256"] == shas and None not in shas.values() and len(set(shas.values())) == 1
+    files = {RunPaths.make(tmp_path, name).basis(100).read_bytes() for name in doc["rounds"]}
+    assert len(files) == len(doc["rounds"])  # the files differ (each records its round's identity)
+    assert not any("ICA-Basis" in line for line in doc["gate"]["blockers"])
     # rules 1 and 3 on the real objectives: the smallest held-out loss (every setting holds here)
     cap_entries = [e for e in doc["arms"] if e["family"] == "cap"]
     best = min(cap_entries, key=lambda e: (e["objective"], e["lr_factor"], -e["coef"]))
@@ -872,7 +1104,8 @@ def test_rule_1_on_real_training_reads_the_rates_of_the_folded_weights(tmp_path,
 def test_cli_pilot_then_run_seeds_trains_with_the_chosen_settings(tmp_path, tiny_neox, small_grid, monkeypatch, capsys):
     arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
             ArmSpec(name="A2", rate_cap=None, budget_from="A1")]
-    cfg = _cfg(arms=arms, design=DesignCfg(cap="A1", budget="A2", linear="LIN"))
+    # a config file names the kind of its design (config.load_config)
+    cfg = _cfg(arms=arms, design=DesignCfg(kind="exploratory", cap="A1", budget="A2", linear="LIN"))
     path = tmp_path / "exp.yaml"
     path.write_text(yaml.safe_dump(config_to_dict(cfg)), encoding="utf-8")
     out = tmp_path / "out"
@@ -911,7 +1144,7 @@ def test_cli_pilot_then_run_seeds_trains_with_the_chosen_settings(tmp_path, tiny
 
 def test_cli_checks_the_choice_before_any_work(tmp_path, monkeypatch):
     cfg_path = tmp_path / "c.yaml"
-    cfg = _cfg(arms=[ArmSpec(name="A1", rate_cap=0.2)], design=DesignCfg(cap="A1"))
+    cfg = _cfg(arms=[ArmSpec(name="A1", rate_cap=0.2)], design=DesignCfg(kind="exploratory", cap="A1"))
     cfg_path.write_text(yaml.safe_dump(config_to_dict(cfg)), encoding="utf-8")
     out = tmp_path / "out"
     work = []
@@ -952,7 +1185,8 @@ def test_a_calibration_whose_pilot_chose_no_cap_setting_is_not_run(tmp_path, tin
     """docs/praeregistrierung.md, section "Pilot und Kalibrierung": "Hält der Deckel im Pilot bei
     keiner Einstellung, ist die Kalibrierung verfehlt" -- no calibration run, also not with the
     blockers accepted; a config without ``design.reference`` trains with them accepted."""
-    cfg = _cfg(arms=[ArmSpec(name="A1", rate_cap=0.2)], design=DesignCfg(cap="A1", reference=dict(gates.TABLE7)))
+    cfg = _cfg(arms=[ArmSpec(name="A1", rate_cap=0.2)],
+               design=DesignCfg(kind="calibration", cap="A1", reference=dict(gates.TABLE7)))
     cfg_path = tmp_path / "c.yaml"
     cfg_path.write_text(yaml.safe_dump(config_to_dict(cfg)), encoding="utf-8")
     sess = make_session(tmp_path / "out", cfg=cfg, model=tiny_neox)

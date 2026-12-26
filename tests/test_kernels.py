@@ -229,7 +229,7 @@ arms:
   - {name: K1, rate_cap: 0.07, extra_neurons: 2}
   - {name: A1c5, rate_cap: 0.05}
   - {name: A2c5, rate_cap: null, budget_from: A1c5}
-design: {cap: A1, bias: A3, path: {1: A4r1}, capacity: {0: K0, 1: K1}, alt_cap: A1c5, alt_budget: A2c5}
+design: {kind: exploratory, cap: A1, bias: A3, path: {1: A4r1}, capacity: {0: K0, 1: K1}, alt_cap: A1c5, alt_budget: A2c5}
 """)
     cfg = load_config(tmp_path / "c.yaml")
     assert cfg.design.capacity == {0: "K0", 1: "K1"} and cfg.design.alt_budget == "A2c5"
@@ -248,3 +248,210 @@ def test_design_reference_and_calibration():
     assert cfg.design.calibration == "other_experiment"
     with pytest.raises(ConfigError):
         DesignCfg(reference={"kl_next": "small"})
+
+
+# ---------------------------------------------------------------------------- adapter self-check (wave 2b)
+def _counting_adapters(monkeypatch, calls: list):
+    """``session.make_adapter`` whose adapters count their ``self_check`` calls in ``calls``."""
+    from dauerfeuer import session as S
+
+    real_make = S.make_adapter
+
+    def make(model, layer):
+        ad = real_make(model, layer)
+        real = ad.self_check
+
+        def counted(m, ids):
+            calls.append(tuple(ids.shape))
+            return real(m, ids)
+
+        ad.self_check = counted
+        return ad
+
+    monkeypatch.setattr(S, "make_adapter", make)
+
+
+def _saved_pool(path, seed: int = 0, fingerprint: str | None = None):
+    """A tiny token pool of ``tiny_cfg``'s sizes, saved (so that its manifest holds the content hashes)."""
+    pool = make_pool(seq_len=32, eval_len=64, n_docs=5, n_val=6, n_train=24, seed=seed)
+    if fingerprint is not None:
+        pool.manifest["fingerprint"] = fingerprint
+    pool.save(path)
+    return pool
+
+
+def test_the_self_check_carries_the_session_stamp_and_is_rerun_for_other_inputs(tmp_path, monkeypatch):
+    """``selfcheck.json`` holds the adapter self-check and the session's stamp (experiment, config hash,
+    pool hashes, pool fingerprint where the pool records one, provenance).  ``open_session`` runs the
+    self-check when the file is missing and again whenever one of experiment, config hash, pool hashes
+    or pool fingerprint differs from the session's (another pool, a recorded cut of the config, a file
+    without the stamp as earlier code wrote it, an unreadable file); otherwise it leaves the file as it
+    is.  Known answer: the number of self-check runs and the stamp in the file."""
+    from conftest import make_tiny_gptneox
+    from dauerfeuer import data as D
+    from dauerfeuer import session as S
+    from dauerfeuer.session import SELFCHECK_STAMP, open_session
+    from dauerfeuer.utils import read_json, write_json
+
+    model = make_tiny_gptneox()
+    current = {"pool": _saved_pool(tmp_path / "pool_a")}
+    monkeypatch.setattr(S, "load_model", lambda name, revision, device: (model, None))
+    monkeypatch.setattr(D, "load_pool", lambda cfg, pool_dir: current["pool"])
+    calls: list = []
+    _counting_adapters(monkeypatch, calls)
+    cfg = tiny_cfg()
+    out = tmp_path / "out"
+
+    def opened():
+        sess = open_session(cfg, out, device="cpu")
+        doc = read_json(sess.paths.selfcheck_json)
+        stamp = sess.stamp()
+        assert {k: doc.get(k) for k in SELFCHECK_STAMP} == {k: stamp.get(k) for k in SELFCHECK_STAMP}
+        assert {"rel_err_attn_out", "rel_err_hook", "kl_native_vs_rehooked", "provenance"} <= set(doc)
+        return sess, sess.paths.selfcheck_json.read_bytes()
+
+    sess, first = opened()
+    assert calls == [(2, 32)]  # the first two evaluation windows (offset 0, data.seq_len tokens)
+    assert read_json(sess.paths.selfcheck_json)["experiment"] == "tiny"
+    assert read_json(sess.paths.selfcheck_json)["pool_sha256"] == current["pool"].manifest["content_sha256"]
+    assert "pool_fingerprint" not in read_json(sess.paths.selfcheck_json)  # the pool records none
+    _, again = opened()
+    assert len(calls) == 1 and again == first  # nothing differs: left as it is
+
+    current["pool"] = _saved_pool(tmp_path / "pool_b", seed=1)  # other tokens
+    _, other_pool = opened()
+    assert len(calls) == 2 and other_pool != first
+    current["pool"] = _saved_pool(tmp_path / "pool_c", seed=1, fingerprint="fp-1")  # a fingerprint recorded
+    sess, _ = opened()
+    assert len(calls) == 3 and read_json(sess.paths.selfcheck_json)["pool_fingerprint"] == "fp-1"
+    current["pool"] = _saved_pool(tmp_path / "pool_d", seed=1, fingerprint="fp-2")
+    opened()
+    assert len(calls) == 4
+
+    cfg.seeds = [0]  # a cut before the first training step: the config hash changes
+    cfg.validate()
+    sess, _ = opened()
+    assert len(calls) == 5 and read_json(sess.paths.config_json)["history"]
+    doc = read_json(sess.paths.selfcheck_json)
+    write_json(sess.paths.selfcheck_json, {k: v for k, v in doc.items() if k not in SELFCHECK_STAMP})  # earlier code
+    opened()
+    assert len(calls) == 6
+    sess.paths.selfcheck_json.write_text("{not json", encoding="utf-8")
+    opened()
+    assert len(calls) == 7
+    # without the model nothing is checked and nothing is written
+    sess.paths.selfcheck_json.unlink()
+    open_session(cfg, out, device="cpu", need_model=False)
+    assert len(calls) == 7 and not sess.paths.selfcheck_json.exists()
+
+
+# ---------------------------------------------------------------------------- cuts of the main grid (wave 2b)
+def _main_grid(kind: str = "main_grid"):
+    """The roles of the main grid in miniature (``configs/pythia410m_core.yaml``: every arm of
+    docs/praeregistrierung.md, section 12, structurally as there; tiny caps), seeds 0 to 2."""
+    from dauerfeuer.config import ArmSpec, DesignCfg
+
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A3", rate_cap=0.2, static_bias=True),
+            *[ArmSpec(name=f"A4r{r}", rate_cap=0.2, static_bias=True, dense_rank=r) for r in (1, 2, 4, 8)],
+            *[ArmSpec(name=f"K{r}", rate_cap=0.2, extra_neurons=n) for r, n in ((0, 1), (1, 2), (2, 3), (4, 5), (8, 9))],
+            ArmSpec(name="A1c5", rate_cap=0.05),
+            ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
+            ArmSpec(name="A2", rate_cap=None, budget_from="A1"),
+            ArmSpec(name="A2c5", rate_cap=None, budget_from="A1c5"),
+            ArmSpec(name="A2dense", rate_cap=None, budget_from="A1", init="ica_identity", budget_ramp_frac=0.5)]
+    cfg = tiny_cfg(name="grid", arms=arms, seeds=(0, 1, 2))
+    cfg.design = DesignCfg(kind=kind, cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
+                           path={1: "A4r1", 2: "A4r2", 4: "A4r4", 8: "A4r8"},
+                           capacity={0: "K0", 1: "K1", 2: "K2", 4: "K4", 8: "K8"}, linear="LIN", alt_cap="A1c5",
+                           alt_budget="A2c5", calibration="cal" if kind == "main_grid" else None)
+    cfg.validate()
+    return cfg
+
+
+def _cut(cfg, seeds_of: dict | None = None, leave_out=()):
+    """``cfg`` with the planned seeds ``seeds_of`` (arm -> seeds) and without the arms ``leave_out``
+    (and their entries in design.path / design.capacity); validated."""
+    import copy
+
+    cfg = copy.deepcopy(cfg)
+    for name, seeds in (seeds_of or {}).items():
+        cfg.arm(name).seeds = list(seeds)
+    cfg.arms = [a for a in cfg.arms if a.name not in leave_out]
+    cfg.design.path = {r: a for r, a in cfg.design.path.items() if a not in leave_out}
+    cfg.design.capacity = {r: a for r, a in cfg.design.capacity.items() if a not in leave_out}
+    cfg.validate()
+    return cfg
+
+
+CUT_1 = {"A1c5": [0], "A2c5": [0]}
+RANKS_2_4 = ("A4r2", "A4r4", "K2", "K4")
+
+
+def test_section_12_cuts_of_the_main_grid_in_order_are_recorded(tmp_path):
+    """docs/praeregistrierung.md, section 12: cut 1 (A1c5 and A2c5 to one seed) and then cut 2 (the
+    ranks 2 and 4: A4r2, A4r4, K2, K4) are recorded by the experiment's own session; config.json
+    keeps both edits in its history."""
+    from dauerfeuer.session import open_session
+    from dauerfeuer.utils import read_json
+
+    full = _main_grid()
+    open_session(full, tmp_path, need_model=False, need_pool=False)
+    one = _cut(full, CUT_1)
+    open_session(one, tmp_path, need_model=False, need_pool=False)
+    two = _cut(one, leave_out=RANKS_2_4)
+    sess = open_session(two, tmp_path, need_model=False, need_pool=False)
+    doc = read_json(sess.paths.config_json)
+    assert doc["config_sha256"] == sess.sha
+    assert [h["replaced_by"]["changes"] for h in doc["history"]] == [
+        ["arm A1c5: seeds None -> [0]", "arm A2c5: seeds None -> [0]"],
+        ["arms left out: A4r2, A4r4, K2, K4"]]
+    # a main grid cut by both cuts is also recorded as the first config of a directory
+    open_session(two, tmp_path / "fresh", need_model=False, need_pool=False)
+
+
+@pytest.mark.parametrize("make, reason", [
+    (lambda full: _cut(full, leave_out=("K0",)), r"capacity\[0\] has no arm in the configuration; section 12 never cuts it"),
+    (lambda full: _cut(full, {"LIN": [0, 1]}), r"LIN \(linear\) is planned for the seeds \[0, 1\], not for every seed "
+                                               r"\[0, 1, 2\]; section 12 never cuts it"),
+    (lambda full: _cut(full, {"A2dense": [0]}), r"A2dense \(budget_dense_start\) is planned for the seeds \[0\]"),
+    (lambda full: _cut(full, CUT_1, leave_out=("A4r2", "K2")), r"the ranks 2 and 4 are cut in part"),
+    (lambda full: _cut(full, leave_out=RANKS_2_4), r"the ranks 2 and 4 are cut, but A1c5 and A2c5 are not cut to one "
+                                                   r"seed; section 12 cuts in this order"),
+    (lambda full: _cut(full, {"A1c5": [0, 1], "A2c5": [0]}), r"A1c5 and A2c5 are planned for the seeds \[0, 1\] and "
+                                                             r"\[0\]; section 12 plans both for every seed or cuts both"),
+    (lambda full: _cut(full, {"A1c5": [0, 1], "A2c5": [0, 1]}), r"A1c5 and A2c5 are planned for the seeds \[0, 1\] and "
+                                                                r"\[0, 1\]"),
+])
+def test_a_cut_that_section_12_does_not_allow_is_refused_before_it_is_recorded(tmp_path, make, reason):
+    """A never-cut arm left out (or planned for fewer seeds), the ranks 2 and 4 cut in part, cut 2
+    without cut 1 and the 5 % pair on different seeds: ``open_session`` of the main grid refuses the
+    cut with the reasons of ``endpoints.cuts_not_allowed`` and section 12 named; config.json stays as
+    it was.  The same plan is also refused as the first config of a directory; a design that is not
+    the main grid's (kind exploratory) records the same cut (section 12 cuts only the main grid)."""
+    from dauerfeuer.session import open_session
+
+    full = _main_grid()
+    sess = open_session(full, tmp_path, need_model=False, need_pool=False)
+    before = sess.paths.config_json.read_bytes()
+    bad = make(full)
+    with pytest.raises(RuntimeError, match=r"docs/praeregistrierung\.md, section 12 allows, so it is not recorded: "
+                                           rf".*{reason}"):
+        open_session(bad, tmp_path, need_model=False, need_pool=False)
+    assert sess.paths.config_json.read_bytes() == before
+    with pytest.raises(RuntimeError, match=rf"the plan of the main grid is not one that .*{reason}"):
+        open_session(bad, tmp_path / "fresh", need_model=False, need_pool=False)
+    assert not (tmp_path / "fresh" / "runs" / "grid" / "config.json").exists()
+    explore = _main_grid("exploratory")
+    open_session(explore, tmp_path / "explore", need_model=False, need_pool=False)
+    cut = _cut(explore, {a.name: a.seeds for a in bad.arms if a.seeds is not None},
+               leave_out=[a.name for a in full.arms if a.name not in {b.name for b in bad.arms}])
+    open_session(cut, tmp_path / "explore", need_model=False, need_pool=False)
+
+
+def test_the_5_percent_pair_on_two_different_single_seeds_is_refused_when_the_config_is_built():
+    """Cut 1 puts A1c5 and A2c5 on the same seed; A2c5 on another seed than A1c5 is refused already by
+    the config (a budget arm's seeds are planned for its source), before any session records it."""
+    from dauerfeuer.config import ConfigError
+
+    with pytest.raises(ConfigError, match=r"arms\[A2c5\]\.seeds: seeds \[1\] are not planned for its budget source A1c5"):
+        _cut(_main_grid(), {"A1c5": [0], "A2c5": [1]})

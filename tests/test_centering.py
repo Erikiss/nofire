@@ -14,12 +14,16 @@ Known answers here: ``set_center`` and the centring in ``build_student`` keep th
 centring is refused with the reason, also when a training run is resumed from it; the format
 marker that the trainer's run identity carries is set; one AdamW step of the hinge moves the
 offset by exactly ``lr * ||mean_batch(x - c)||_1 + lr_vec``; and a short training run on the
-tiny NeoX layer collapses the uncentred query side, not the centred one.
+tiny NeoX layer collapses the uncentred query side, not the centred one.  The switch
+``ArmSpec.center_inputs``: on (the default) builds the student of before, bit for bit; off
+builds it without ``set_center`` (zero centre on both sides) and starts from the same function;
+the YAML key takes a real bool only.
 """
 
 from __future__ import annotations
 
 import copy
+import dataclasses
 
 import pytest
 import torch
@@ -28,7 +32,7 @@ import torch.nn.functional as F
 from conftest import make_session, tiny_cfg
 from dauerfeuer import losses, neurons, train
 from dauerfeuer.adapters import make_adapter
-from dauerfeuer.config import ArmSpec, TrainCfg
+from dauerfeuer.config import ArmSpec, ConfigError, TrainCfg, load_config
 from dauerfeuer.init_ica import build_student, fit_basis
 from dauerfeuer.neurons import QKNeurons, QKSide
 from dauerfeuer.optim import build_optimizer
@@ -278,6 +282,82 @@ def test_build_student_centres_the_unpinned_sides_without_changing_the_initial_f
                 for oc, op in zip(centred(xc[None]), plain(xc[None])):
                     assert _rel(oc.y, op.y) < 1e-5 and _rel(oc.pre, op.pre) < 1e-5, (spec.name, scrambled)
                     assert _flips_only_at_zero(oc.fired, op.fired, op.pre), (spec.name, scrambled)
+
+
+@pytest.mark.parametrize("which", ["neox", "qwen"])
+def test_the_centring_switch_on_is_the_build_of_before_and_off_starts_from_the_same_function(
+        which, tiny_neox, tiny_qwen, monkeypatch):
+    """``center_inputs`` (docs/praeregistrierung.md, sections "Aufbau" and "Was Erik vor dem Start
+    anders entscheiden kann").  On -- the default and an explicit true -- the student is bit for
+    bit the one built before the switch existed: the student built with the switch off and then
+    centred by hand (``set_center(xc.mean(0))`` on both sides, as ``build_student`` did
+    unconditionally; a no-op on a pinned side), state dicts and diagnostics equal.  Off, it is
+    bit for bit the build with ``set_center`` switched off: both centres zero, ``center_norm`` 0
+    on both sides, every other diagnostic as with centring, the fold of the zero centre a no-op
+    (``b = enc_b``).  On and off start from the same function: the initial attention pattern on
+    held-out inputs agrees to 5e-5 (float32 rounding, measured up to 7.5e-6), ``y`` of both
+    sides to 1e-5 relative."""
+    model, ad, xc, basis = _setup(which, tiny_neox, tiny_qwen)
+    c = xc.mean(0)
+    x = _inputs(ad, model, 3, 48, 5)
+    for spec in ARMS:
+        assert spec.center_inputs is True  # the default
+        default, diag_default = _student(spec, ad, basis, xc)
+        on, diag_on = _student(dataclasses.replace(spec, center_inputs=True), ad, basis, xc)
+        off, diag_off = _student(dataclasses.replace(spec, center_inputs=False), ad, basis, xc)
+        by_hand = copy.deepcopy(off)
+        for side in SIDES:
+            by_hand.side(side).set_center(c)
+        with monkeypatch.context() as m:
+            m.setattr(QKSide, "set_center", lambda self, center: None)
+            plain, diag_plain = _student(spec, ad, basis, xc)
+        state = default.state_dict()
+        for other in (on, by_hand):
+            assert other.state_dict().keys() == state.keys()
+            assert all(torch.equal(other.state_dict()[k], v) for k, v in state.items()), spec.name
+        assert diag_on == diag_default
+        assert all(torch.equal(plain.state_dict()[k], v) for k, v in off.state_dict().items()), spec.name
+        assert diag_off == diag_plain
+        for side in SIDES:
+            assert torch.equal(off.side(side).x_center, torch.zeros_like(c)), (spec.name, side)
+            assert diag_off[f"{side}_center_norm"] == 0.0
+            expected = 0.0 if off.side(side).pin else pytest.approx(float(c.norm()), rel=1e-6)
+            assert diag_default[f"{side}_center_norm"] == expected, (spec.name, side)
+        assert {k: v for k, v in diag_off.items() if not k.endswith("center_norm")} == \
+            {k: v for k, v in diag_default.items() if not k.endswith("center_norm")}
+        assert off.training and default.training
+        default.eval()
+        off.eval()
+        folded = off.fold()
+        for side in SIDES:
+            if not off.side(side).pin:
+                assert torch.equal(folded.side(side).b, off.side(side).enc_b), (spec.name, side)
+        with torch.no_grad():
+            (q_on, k_on), (q_off, k_off) = default(x), off(x)
+            p_on = ad.attend(x, q_on.y, k_on.y)["logp"].exp()
+            p_off = ad.attend(x, q_off.y, k_off.y)["logp"].exp()
+        assert float((p_on - p_off).abs().max()) < 5e-5, spec.name
+        assert _rel(q_off.y, q_on.y) < 1e-5 and _rel(k_off.y, k_on.y) < 1e-5, spec.name
+
+
+def test_the_centring_switch_takes_a_real_bool_only(tmp_path):
+    """The YAML key ``center_inputs`` of an arm: ``true`` / ``false`` / left out (true); the
+    string "no", 0 and 1 are refused naming the key.  (PyYAML reads YAML 1.1: an unquoted ``no``
+    is the bool false, so it is accepted as false; quoted, it is the string "no".)"""
+    def load(entry: str):
+        path = tmp_path / "c.yaml"
+        path.write_text("name: c\nmodel: {name: m, layer: 1}\ndata: {dataset: ds}\narms:\n"
+                        f"  - {{name: A1, rate_cap: 0.07{entry}}}\n", encoding="utf-8")
+        return load_config(path).arm("A1").center_inputs
+
+    assert load("") is True and load(", center_inputs: true") is True and load(", center_inputs: false") is False
+    assert load(", center_inputs: no") is False  # YAML 1.1 bool, not a string
+    for entry, shown in ((', center_inputs: "no"', "'no'"), (", center_inputs: 0", "0"), (", center_inputs: 1", "1"),
+                         (', center_inputs: "true"', "'true'")):
+        with pytest.raises(ConfigError, match=rf"arms\[A1\]\.center_inputs must be true or false, got {shown}"):
+            load(entry)
+    with pytest.raises(ConfigError, match=r"arms\[A2\]\.center_inputs must be true or false, got None"):
+        ArmSpec(name="A2", rate_cap=0.07, center_inputs=None)
 
 
 @pytest.mark.parametrize("which", ["neox", "qwen"])

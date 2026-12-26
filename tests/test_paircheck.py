@@ -200,9 +200,9 @@ def test_default_arms_and_run_summary(run):
     roles.design.budget = None
     assert pc.default_arms(roles) == ["A1"]
     assert run.summary == {"checked": [[0, "A1"], [0, "A2"]], "skipped": [],
-                           "missing_weights": [[1, "A1"], [1, "A2"]]}
+                           "missing_weights": [[1, "A1"], [1, "A2"]], "not_planned": []}
     assert pc.run_paircheck(run.sess, seeds=[0], arms=["A2"]) == {"checked": [], "skipped": [[0, "A2"]],
-                                                                 "missing_weights": []}
+                                                                 "missing_weights": [], "not_planned": []}
     with pytest.raises(ValueError, match="unknown arms"):
         pc.run_paircheck(run.sess, arms=["nope"])
 
@@ -236,7 +236,7 @@ def test_records_have_the_documented_keys_and_equal_length(run, arm):
                 "actual_k", "rel_err_k", "w_before", "w_after_q", "w_after_k", "w_repl", "key_token", "query_token",
                 "both_fire_keysub", "a_fire_keysub", "b_fire_keysub", "both_fire_querysub", "a_fire_querysub",
                 "b_fire_querysub", "w_native_keysub", "w_repl_keysub", "w_native_querysub", "w_repl_querysub",
-                "chance", "label")
+                "chance", "chance_given_query", "label")
     per_copy = ("keysub_tokens", "querysub_tokens", "a_fires_keysub", "b_fires_keysub", "a_fires_querysub",
                 "b_fires_querysub", "w_native_keysub_copies", "w_repl_keysub_copies", "w_native_querysub_copies",
                 "w_repl_querysub_copies")
@@ -250,12 +250,17 @@ def test_records_have_the_documented_keys_and_equal_length(run, arm):
     assert res["n_no_pair"] == labels.count("no_pair") and res["n_self_link"] == labels.count("self_link")
     assert res["n_key_silent"] == labels.count("key_silent")
     summary = res["summary"]
-    assert set(summary) == {"n_classified", "frac_shared_context", "mean_chance", "by_class", "by_density",
-                            "known_answer", "attention"}
+    assert set(summary) == {"n_classified", "frac_shared_context", "mean_chance", "mean_chance_given_query",
+                            "n_links_per_head", "n_classified_per_head", "by_class", "by_density", "known_answer",
+                            "attention"}
     assert set(summary["by_class"]) == {"dense_dense", "dense_sparse", "sparse_sparse"}
     assert set(summary["by_density"]) == {"dense_dense", "dense_sparse", "sparse_dense", "sparse_sparse"}
     cells = [*summary["by_class"].values(), *summary["by_density"].values()]
-    assert all(set(cell) == {"n_links", "frac_shared_context", "mean_chance"} for cell in cells)
+    assert all(set(cell) == {"n_links", "frac_shared_context", "mean_chance", "mean_chance_given_query"}
+               for cell in cells)
+    H = sess.adapter.geometry.n_q_heads
+    for key in ("n_links_per_head", "n_classified_per_head"):
+        assert len(summary[key]) == H and all(isinstance(v, int) and v >= 0 for v in summary[key]), key
     assert set(summary["known_answer"]) == {"median_rel_err_q", "median_rel_err_k", "max_rel_err_q", "max_rel_err_k",
                                             "n_checked_q", "n_checked_k", "rtol", "passed"}
     assert summary["known_answer"]["passed"] is True and summary["known_answer"]["rtol"] == 1e-4
@@ -268,7 +273,9 @@ def test_records_have_the_documented_keys_and_equal_length(run, arm):
         assert res["rate_guard_max_abs_diff"] == "NaN" and "no evaluation file" in res["skipped"]["rates"]
         assert set(res["links"]["rate_a"]) == {"NaN"} and set(res["links"]["a_dense"]) == {-1}
         assert set(res["links"]["chance"]) == {"NaN"} and summary["mean_chance"] == "NaN"
-        assert all(cell["n_links"] == -1 and cell["mean_chance"] == "NaN" for cell in cells)
+        assert set(res["links"]["chance_given_query"]) == {"NaN"} and summary["mean_chance_given_query"] == "NaN"
+        assert all(cell["n_links"] == -1 and cell["mean_chance"] == "NaN" and cell["mean_chance_given_query"] == "NaN"
+                   for cell in cells)
 
 
 def test_sampled_links_are_strong_links_of_the_native_model(run):
@@ -488,6 +495,10 @@ def test_labels_and_summaries_follow_from_the_records(run, arm):
     classified = np.isin(label, ["shared_context", "mechanism_candidate"])
     shared = label == "shared_context"
     assert summary["n_classified"] == int(classified.sum())
+    head = np.asarray(links["head"])
+    assert summary["n_links_per_head"] == [int((head == h).sum()) for h in range(g.n_q_heads)]
+    assert summary["n_classified_per_head"] == [int((classified & (head == h)).sum()) for h in range(g.n_q_heads)]
+    assert sum(summary["n_links_per_head"]) == N_LINKS and sum(summary["n_classified_per_head"]) == classified.sum()
     assert (res["n_no_pair"], res["n_self_link"], res["n_key_silent"]) == (
         int((~paired).sum()), int((label == "self_link").sum()), int((label == "key_silent").sum()))
     if classified.any():
@@ -513,6 +524,17 @@ def test_labels_and_summaries_follow_from_the_records(run, arm):
                             if sum(outcome) >= N_COPIES / 2)
         np.testing.assert_allclose(numbers(links["chance"]), chance, rtol=1e-12, equal_nan=True)
         assert as_float(summary["mean_chance"]) == pytest.approx(chance[classified].mean(), rel=1e-12)
+        # given the query side: the copies with the key token replaced in which a fires, counted from the
+        # stored flags; the key neuron fires in each of them with its rate (enumeration of its 2^n_a outcomes)
+        given = np.full(N_LINKS, np.nan)
+        for i in np.flatnonzero(paired):
+            n_a, rb = int(np.sum(links["a_fires_keysub"][i])), as_float(links["rate_b"][i])
+            given[i] = sum(np.prod([rb if hit else 1 - rb for hit in outcome])
+                           for outcome in itertools.product((True, False), repeat=n_a)
+                           if sum(outcome) >= N_COPIES / 2)
+        np.testing.assert_allclose(numbers(links["chance_given_query"]), given, rtol=1e-12, atol=1e-300,
+                                   equal_nan=True)
+        assert as_float(summary["mean_chance_given_query"]) == pytest.approx(given[classified].mean(), rel=1e-12)
         n_dense = a_dense + b_dense
         total = 0
         for name, count in (("dense_dense", 2), ("dense_sparse", 1), ("sparse_sparse", 0)):
@@ -523,8 +545,10 @@ def test_labels_and_summaries_follow_from_the_records(run, arm):
             if cell.any():
                 assert as_float(entry["frac_shared_context"]) == pytest.approx(shared[cell].mean())
                 assert as_float(entry["mean_chance"]) == pytest.approx(chance[cell].mean(), rel=1e-12)
+                assert as_float(entry["mean_chance_given_query"]) == pytest.approx(given[cell].mean(), rel=1e-12)
             else:
                 assert entry["frac_shared_context"] == "NaN" and entry["mean_chance"] == "NaN"
+                assert entry["mean_chance_given_query"] == "NaN"
         assert total == int(classified.sum())  # the class split adds up
         by = summary["by_density"]
         assert summary["by_class"]["dense_sparse"]["n_links"] == by["dense_sparse"]["n_links"] + by["sparse_dense"]["n_links"]
@@ -537,8 +561,11 @@ def test_labels_and_summaries_follow_from_the_records(run, arm):
                 total += entry["n_links"]
                 if cell.any():
                     assert as_float(entry["frac_shared_context"]) == pytest.approx(shared[cell].mean())
+                    assert as_float(entry["mean_chance"]) == pytest.approx(chance[cell].mean(), rel=1e-12)
+                    assert as_float(entry["mean_chance_given_query"]) == pytest.approx(given[cell].mean(),
+                                                                                       rel=1e-12)
                 else:
-                    assert entry["frac_shared_context"] == "NaN"
+                    assert entry["frac_shared_context"] == "NaN" and entry["mean_chance_given_query"] == "NaN"
         assert total == int(classified.sum())
     attention = summary["attention"]
     for key in ("w_before", "w_native", "w_native_keysub", "w_repl_keysub", "w_native_querysub", "w_repl_querysub"):
@@ -714,6 +741,39 @@ def test_chance_value_under_independence():
             pc.chance_both_fire(bad_a, bad_b, R)  # no broadcasting of a single rate
 
 
+def test_chance_value_given_the_query_side():
+    """``P(Binomial(n_a, r_b) >= ceil(R / 2))`` against the sum over all 2^R outcomes of the key
+    neuron in the R copies, of which only the n_a copies where the query neuron fires can count,
+    for every n_a = 0..R and an even and an odd R; 0 below ceil(R / 2) copies, NaN without a rate."""
+    rates = np.array([0.0, 0.05, 0.3, 0.5, 0.9, 1.0])
+    for R in (8, 3, 1):
+        need = math.ceil(R / 2)
+        for n_a in range(R + 1):
+            expected = [sum(np.prod([rb if key_fires else 1 - rb for key_fires in outcome])
+                            for outcome in itertools.product((True, False), repeat=R)
+                            if sum(key_fires for key_fires in outcome[:n_a]) >= need)
+                        for rb in rates]
+            got = pc.chance_given_query(np.full(len(rates), n_a), rates, R)
+            np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-15)
+            if n_a < need:
+                assert (got == 0.0).all(), (R, n_a)
+        # a key neuron that always fires: 1 exactly when the query neuron fires often enough
+        assert pc.chance_given_query(np.arange(R + 1), np.ones(R + 1), R).tolist() == [
+            float(n >= need) for n in range(R + 1)]
+    # mixed counts in one call, a NaN rate, and n_a = R gives the unconditional chance of the key neuron
+    got = pc.chance_given_query(np.array([8, 4, 3, 6]), np.array([0.5, 0.5, 0.5, np.nan]), 8)
+    assert got[0] == pytest.approx(1 - sum(math.comb(8, k) * 0.5 ** 8 for k in range(4)), rel=1e-12)
+    assert got[1] == pytest.approx(0.5 ** 4, rel=1e-12) and got[2] == 0.0 and np.isnan(got[3])
+    assert np.allclose(pc.chance_given_query(np.full(3, 8), np.array([0.2, 0.6, 0.9]), 8),
+                       pc.chance_both_fire(np.ones(3), np.array([0.2, 0.6, 0.9]), 8), rtol=1e-12)
+    assert pc.chance_given_query(np.zeros(0, dtype=np.int64), np.zeros(0), 8).shape == (0,)
+    for n_a, rb, R in ((np.array([1, 2]), np.array([0.5]), 8), (np.array([9]), np.array([0.5]), 8),
+                       (np.array([-1]), np.array([0.5]), 8), (np.array([1.0]), np.array([0.5]), 8),
+                       (np.array([1]), np.array([0.5]), 0)):
+        with pytest.raises(ValueError):
+            pc.chance_given_query(n_a, rb, R)
+
+
 def test_links_are_sampled_over_heads_first_then_within_the_head():
     # head 0 has 500 links, head 1 has 5, head 2 none
     links = np.zeros((505, 4), dtype=np.int64)
@@ -801,8 +861,9 @@ def test_results_are_deterministic_idempotent_and_guarded(tmp_path):
 
 def test_pairs_that_are_not_planned_are_left_out(tmp_path):
     """``cfg.planned(seed, arm)`` (contract 1.1), from the config itself: arms whose ``seeds``
-    leave a seed out are neither checked nor listed for that seed, even where their weights exist
-    and even when asked for by name; a planned pair without weights is listed as missing."""
+    leave a seed out are not checked for that seed, even where their weights exist and even when
+    asked for by name -- then they are named in ``not_planned``; a planned pair without weights
+    is listed as missing."""
     cfg = small_cfg()  # the cap arm and the budget arms that take their budget from it: seed 0 only
     cfg.arms = [dataclasses.replace(a, seeds=[0]) if a.name in ("A1", "A2", "A2dense") else a for a in cfg.arms]
     cfg.validate()
@@ -810,12 +871,18 @@ def test_pairs_that_are_not_planned_are_left_out(tmp_path):
     sess = make_session(tmp_path, "neox", cfg=cfg)
     for seed in (0, 1):
         make_arm_weights(sess, seed, sess.cfg.arm("A1"))
-    assert pc.run_paircheck(sess) == {"checked": [[0, "A1"]], "skipped": [], "missing_weights": [[0, "A2"]]}
+    assert pc.run_paircheck(sess) == {"checked": [[0, "A1"]], "skipped": [], "missing_weights": [[0, "A2"]],
+                                      "not_planned": []}
     assert not sess.paths.paircheck_json(1, "A1").exists()
-    assert pc.run_paircheck(sess, seeds=[1], arms=["A1", "A2"]) == {"checked": [], "skipped": [],
-                                                                    "missing_weights": []}
+    # asked for by name: left out all the same, and named
+    assert pc.run_paircheck(sess, seeds=[1], arms=["A1", "A2"]) == {
+        "checked": [], "skipped": [], "missing_weights": [], "not_planned": [[1, "A1"], [1, "A2"]]}
     assert pc.run_paircheck(sess, arms=["A1", "A3"]) == {"checked": [], "skipped": [[0, "A1"]],
-                                                         "missing_weights": [[0, "A3"], [1, "A3"]]}
+                                                         "missing_weights": [[0, "A3"], [1, "A3"]],
+                                                         "not_planned": [[1, "A1"]]}
+    assert pc.run_paircheck(sess, seeds=[1, 0]) == {"checked": [], "skipped": [[0, "A1"]],
+                                                    "missing_weights": [[0, "A2"]],
+                                                    "not_planned": [[1, "A1"], [1, "A2"]]}
     assert not sess.paths.paircheck_json(1, "A1").exists()
 
 

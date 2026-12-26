@@ -238,7 +238,7 @@ def _direct_links(run, arm):
 def test_run_evaluation_reports_what_it_did(run):
     arms = [a.name for a in run.sess.cfg.arms]
     assert run.summary == {"evaluated": [[0, a] for a in arms], "skipped": [],
-                           "missing_weights": [[1, a] for a in arms]}
+                           "missing_weights": [[1, a] for a in arms], "not_planned": []}
     paths = run.sess.paths
     assert paths.baselines_json.exists() and paths.baselines_npz.exists()
     assert all(paths.eval_json(0, a).exists() and paths.eval_npz(0, a).exists() for a in arms)
@@ -556,6 +556,10 @@ def test_credit_matches_one_link_at_a_time(run, arm):
         assert s["n_links_no_credit"] == sum(1 for k in links if getattr(k, "c" + side).sum() == 0)
         assert p.sum() == pytest.approx(1.0 - s["n_links_no_credit"] / L, abs=1e-5)
         assert direct.sum() == pytest.approx(L - s["n_links_no_credit"], abs=1e-6)
+        # the denominator of the dense credit: the links with positive mass on this side
+        assert s["n_links_positive_mass"] == L - s["n_links_no_credit"]
+        assert s["dense_credit_denominator"] == pytest.approx(direct.sum(), rel=1e-9)
+        assert s["dense_credit_normalisation"] == evaluate.DENSE_CREDIT_NORMALISATION
         p = p / p.sum()
         for t in (0.1, 0.2, 0.5):
             assert s["dense_credit"][str(t)] == pytest.approx(p[rate >= t].sum(), abs=1e-6)
@@ -1180,6 +1184,10 @@ def test_links_without_any_pair_are_counted_not_hidden(tmp_path, tiny_neox):
         np.median(arr["link_abs"][live].astype(np.float64) / np.abs(arr["link_total"][live].astype(np.float64))))
     p = arr["credit_q_doc"].sum(0, dtype=np.float64)
     assert c["q"]["dense_credit"]["0.2"] == pytest.approx(p[arr["rate_q"][0] >= 0.2].sum() / p.sum(), abs=1e-6)
+    # the links of head 2 have no positive mass on either side and do not count for the dense credit
+    for side in ("q", "k"):
+        assert c[side]["n_links_positive_mass"] == L - n_silent
+        assert c[side]["dense_credit_denominator"] == pytest.approx(L - n_silent, rel=1e-9)
     r0 = arr["rate_q"][0].astype(np.float64)  # the median firing rate is that of the neurons that fire at all
     assert c["q"]["median_rate_nonzero"] == pytest.approx(np.median(r0[r0 > 0]))
     assert np.median(r0) < np.median(r0[r0 > 0])
@@ -1404,16 +1412,17 @@ def test_second_run_skips_and_force_recomputes(tmp_path, tiny_neox, monkeypatch,
     assert len(seen) > 20 and set(seen) == {(False, False, "highest", ieee, True, False)}
     monkeypatch.setattr(measure, "native_pass", real)
 
-    assert first == {"evaluated": [[0, "A1"], [0, "LIN"]], "skipped": [], "missing_weights": []}
+    assert first == {"evaluated": [[0, "A1"], [0, "LIN"]], "skipped": [], "missing_weights": [], "not_planned": []}
     one = identity()
     stored = read_json(paths.eval_json(0, "A1"))
-    assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"], [0, "LIN"]], "missing_weights": []}
+    assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"], [0, "LIN"]], "missing_weights": [],
+                                             "not_planned": []}
     assert identity() == one and evaluate.evaluate_arm(sess, 0, "A1") == stored
     assert evaluate.run_baselines(sess) == read_json(paths.baselines_json)
     assert evaluate.run_evaluation(sess, arms=["LIN"], seeds=[0]) == {"evaluated": [], "skipped": [[0, "LIN"]],
-                                                                    "missing_weights": []}
+                                                                    "missing_weights": [], "not_planned": []}
     assert evaluate.run_evaluation(sess, force=True, arms=["LIN"]) == {"evaluated": [[0, "LIN"]], "skipped": [],
-                                                                     "missing_weights": []}
+                                                                     "missing_weights": [], "not_planned": []}
     two = identity()
     # force on one arm: the baselines and that arm are written again, the other arm is left alone
     assert [x[:2] != y[:2] for x, y in zip(one, two)] == [True, True, False, False, True, True]
@@ -1430,20 +1439,25 @@ def test_second_run_skips_and_force_recomputes(tmp_path, tiny_neox, monkeypatch,
 
 def test_pairs_that_are_not_planned_are_left_out(tmp_path, tiny_neox):
     """``cfg.planned(seed, arm)`` (contract 1.1), from the config itself: an arm whose ``seeds``
-    leave a seed out is neither evaluated nor listed for that seed, even where its weights exist
-    and even when asked for by name; a planned pair without weights is listed as missing."""
+    leave a seed out is not evaluated for that seed, even where its weights exist and even when
+    asked for by name -- then it is named in ``not_planned``; a planned pair without weights is
+    listed as missing."""
     arms = [ArmSpec(name="A1", rate_cap=0.2, seeds=[0]), ArmSpec(name="B", rate_cap=0.2)]
     sess = _session(tmp_path, "neox", tiny_neox, arms=arms, seeds=(0, 1))
     assert [sess.cfg.planned(s, a) for s in (0, 1) for a in ("A1", "B")] == [True, True, False, True]
     for seed in (0, 1):
         make_arm_weights(sess, seed, arms[0])  # weights of the unplanned pair (1, A1) exist as well
     assert evaluate.run_evaluation(sess) == {"evaluated": [[0, "A1"]], "skipped": [],
-                                             "missing_weights": [[0, "B"], [1, "B"]]}
+                                             "missing_weights": [[0, "B"], [1, "B"]], "not_planned": []}
     assert not sess.paths.eval_json(1, "A1").exists() and not sess.paths.eval_npz(1, "A1").exists()
     assert evaluate.run_evaluation(sess, seeds=[1], arms=["A1"]) == {"evaluated": [], "skipped": [],
-                                                                     "missing_weights": []}
+                                                                     "missing_weights": [], "not_planned": [[1, "A1"]]}
     assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"]],
-                                             "missing_weights": [[0, "B"], [1, "B"]]}
+                                             "missing_weights": [[0, "B"], [1, "B"]], "not_planned": []}
+    assert evaluate.run_evaluation(sess, seeds=[1, 0]) == {"evaluated": [], "skipped": [[0, "A1"]],
+                                                           "missing_weights": [[1, "B"], [0, "B"]],
+                                                           "not_planned": [[1, "A1"]]}
+    assert evaluate.run_evaluation(sess, arms=["B", "A1"])["not_planned"] == [[1, "A1"]]
     assert not sess.paths.eval_json(1, "A1").exists()
 
 
@@ -1668,9 +1682,11 @@ def test_result_computed_from_other_inputs_is_refused(tmp_path, tiny_neox):
         with pytest.raises(RuntimeError, match="pool_sha256 differ.*force=True"):
             call()
     assert read_json(sess.paths.baselines_json) == base
-    assert evaluate.run_evaluation(sess, force=True) == {"evaluated": [[0, "A1"]], "skipped": [], "missing_weights": []}
+    assert evaluate.run_evaluation(sess, force=True) == {"evaluated": [[0, "A1"]], "skipped": [], "missing_weights": [],
+                                                         "not_planned": []}
     assert read_json(sess.paths.baselines_json)["pool_sha256"] == {"eval_docs": "0" * 64}
-    assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"]], "missing_weights": []}
+    assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"]], "missing_weights": [],
+                                             "not_planned": []}
 
     sess.cfg.eval.link_min_weight = 0.31  # another config
     with pytest.raises(RuntimeError, match="config_sha256 differ.*force=True"):
@@ -2166,6 +2182,115 @@ def test_float64_temporaries_are_cut_into_spans(monkeypatch):
     assert evaluate._spans(3, 100) == [(0, 1), (1, 2), (2, 3)]  # a row larger than the limit: one row
     with pytest.raises(ValueError, match="cannot be cut"):
         evaluate._by_rows(measure.kl_from_logits, lp, lq[:, :5], axis=1)
+
+
+@pytest.mark.parametrize("arch, q_head, k_head", [("neox", 1, 3), ("qwen", 0, 1)])
+def test_dense_credit_counts_only_the_links_with_positive_mass_on_its_side(arch, q_head, k_head, tmp_path, tiny_neox,
+                                                                          tiny_qwen):
+    """Decision 3 on the whole stage, against the definitions.  Planted: query head ``q_head``
+    keeps only its most frequently firing query neuron and key head ``k_head`` only its most
+    frequently firing key neuron (the other neurons of the two heads never fire).  A single
+    query neuron's row of the pair matrix is the whole sum of the matrix, so every link of
+    ``q_head`` whose neuron score is <= 0 has no positive mass on the query side while its key
+    neurons can still carry positive columns, and the other way round for the heads that read
+    ``k_head``: many links have positive mass on one side only.  Known answer from the per-link
+    shares of ``_links_by_definition`` and the stored rates of the primary window: the dense
+    credit of a side is the mean, over the links with positive mass ON THAT SIDE, of the share
+    of the neurons with rate >= t; ``credit_weighted_rate``, ``top10_share`` and ``n80_neurons``
+    come from the pooled credit of those links, ``per_head`` from each head's links with mass
+    (NaN for a head without)."""
+    spec = ArmSpec(name="A1", rate_cap=0.2)
+    sess = _session(tmp_path, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=[spec])
+    folded = make_arm_weights(sess, 0, spec, save=False)
+    with torch.no_grad():
+        x = sess.adapter.capture_x(sess.model, sess.pool.eval_windows(0))
+        for side, head in (("q", q_head), ("k", k_head)):
+            fires = (folded.side(side).acts(x)[:, :, head] > 0).double().mean((0, 1))  # [M]
+            silent = torch.arange(fires.numel()) != int(fires.argmax())
+            folded.side(side).b[head, silent] = -1e3
+    _store(sess, "A1", folded)
+    res = evaluate.evaluate_arm(sess, 0, "A1")
+    _, arr = _load(sess, "A1")
+    links = _links_by_definition(sess, folded)
+    L = len(links)
+    assert res["credit"]["n_links"] == L
+    no_mass = {}
+    for side in ("q", "k"):
+        s = res["credit"][side]
+        heads = np.array([k.head if side == "q" else k.key_head for k in links])
+        shares = np.stack([getattr(k, "c" + side) for k in links])  # [L, M]: rows sum to 1 or are all 0
+        mass = shares.sum(1) > 0
+        no_mass[side] = ~mass
+        n_pos = int(mass.sum())
+        rate = arr[f"rate_{side}"][0].astype(np.float64)  # [H, M]
+        assert s["n_links_positive_mass"] == n_pos == L - s["n_links_no_credit"]
+        assert s["dense_credit_denominator"] == pytest.approx(n_pos, rel=1e-9)
+        assert s["dense_credit_normalisation"] == evaluate.DENSE_CREDIT_NORMALISATION
+        # at least a tenth of the links has no mass on this side: dividing by all strong links
+        # would make every dense credit at least 10 % smaller
+        assert (~mass).mean() >= 0.1
+        for t in (0.1, 0.2, 0.5):
+            dense_share = (shares * (rate[heads] >= t)).sum(1)  # [L]: the dense neurons' share of each link
+            want = dense_share[mass].mean()
+            assert s["dense_credit"][str(t)] == pytest.approx(want, abs=1e-9), (side, t)
+            for h in range(rate.shape[0]):
+                own = mass & (heads == h)
+                got = as_float(s["per_head"]["dense_credit"][str(t)][h])
+                if own.any():
+                    assert got == pytest.approx(dense_share[own].mean(), abs=1e-9), (side, t, h)
+                else:
+                    assert math.isnan(got), (side, t, h)
+        assert abs(res["credit"][side]["dense_credit"]["0.2"] - (shares * (rate[heads] >= 0.2)).sum() / L) > 0.05
+        assert s["credit_weighted_rate"] == pytest.approx((shares * rate[heads]).sum(1)[mass].mean(), abs=1e-9)
+        pooled = np.zeros_like(rate)
+        np.add.at(pooled, heads[mass], shares[mass])
+        ordered = np.sort(pooled.ravel() / n_pos)[::-1]
+        assert s["top10_share"] == pytest.approx(ordered[:10].sum(), abs=1e-9)
+        assert s["n80_neurons"] == int((np.cumsum(ordered) < 0.8 - 1e-12).sum()) + 1
+    # the plant works: links with mass on one side only, on both sides, so the denominators differ
+    assert (no_mass["q"] & ~no_mass["k"]).sum() >= 5 and (no_mass["k"] & ~no_mass["q"]).sum() >= 5
+    assert res["credit"]["q"]["n_links_positive_mass"] != res["credit"]["k"]["n_links_positive_mass"]
+
+
+def test_credit_side_keeps_its_numbers_to_the_last_bit():
+    """``_credit_side`` hands ``credit.credit_summary`` the pooled credit ``credit_doc.sum(0) /
+    n_links`` (as before decision 3 was written down), which ``credit_summary`` renormalises, so
+    that every stored summary is the earlier one to the last bit.  On the planted float64
+    credit, dividing by ``credit_doc.sum()`` instead changes the last bit of some summaries
+    (checked, so that the test tells the two computations apart).  Without a link with positive
+    mass on the side: NaN, denominator 0, no n80."""
+    rng = np.random.default_rng(0)
+    n_docs, H, M, L, thresholds = 5, 4, 32, 69, [0.1, 0.2, 0.5]
+    credit_doc, n_no = np.zeros((n_docs, H, M)), 0
+    for _ in range(L):
+        if rng.random() < 0.15:  # a link without positive mass on this side adds nothing
+            n_no += 1
+            continue
+        raw = rng.random(M) * (rng.random(M) < 0.4)
+        if raw.sum() == 0:
+            raw[0] = 1.0
+        credit_doc[rng.integers(n_docs), rng.integers(H)] += raw / raw.sum()
+    assert (credit_doc.sum((0, 2)) > 0).all() and n_no > 0
+    rate0 = rng.random((H, M)).astype(np.float32)
+    rate = torch.from_numpy(rate0)
+
+    def stored(p):  # what _credit_side records from the pooled credit p
+        heads = [credit.credit_summary(p[h], rate[h], thresholds)["dense_credit"] for h in range(H)]
+        return {**credit.credit_summary(p, rate, thresholds),
+                "per_head": {"dense_credit": {str(t): [float(d[str(t)]) for d in heads] for t in thresholds}}}
+
+    out = evaluate._credit_side(credit_doc, L, rate0, n_no, thresholds)
+    base = stored(torch.from_numpy(credit_doc.sum(0) / L))
+    for key, value in base.items():
+        assert out[key] == value, key  # bit for bit
+    assert stored(torch.from_numpy(credit_doc.sum(0) / credit_doc.sum())) != base
+    assert out["dense_credit_denominator"] == float(credit_doc.sum()) == pytest.approx(L - n_no, rel=1e-12)
+    assert out["n_links_positive_mass"] == L - n_no and out["n_links_no_credit"] == n_no
+    assert out["dense_credit_normalisation"] == evaluate.DENSE_CREDIT_NORMALISATION
+    none = evaluate._credit_side(np.zeros((n_docs, H, M)), L, rate0, L, thresholds)
+    assert all(math.isnan(v) for v in none["dense_credit"].values()) and math.isnan(none["credit_weighted_rate"])
+    assert none["dense_credit_denominator"] == 0.0 and none["n_links_positive_mass"] == 0
+    assert none["n80_neurons"] == -1
 
 
 def test_ratios_of_signed_sums_are_guarded():

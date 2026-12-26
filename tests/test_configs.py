@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import re
 import types
 import typing
@@ -20,7 +21,7 @@ from dauerfeuer import data as D
 from dauerfeuer import endpoints, gates, pilot
 from dauerfeuer.cli import resolve_config
 from dauerfeuer.config import (DESIGN_RANKS, ConfigError, DataCfg, DesignCfg, EvalCfg, ExperimentCfg, PilotCfg,
-                               TrainCfg, config_to_dict, load_config)
+                               TrainCfg, config_from_dict, config_to_dict, load_config)
 from dauerfeuer.neurons import QKSide
 from dauerfeuer.session import data_tag
 from dauerfeuer.train import total_steps
@@ -55,8 +56,16 @@ FULL_DATA = dict(dataset=DATASET, train_files=["val.jsonl.zst"], eval_files=["te
 
 # an arm without any option: 2 x d_head ReLU neurons, ICA start at the 7 % quantile, key pinning
 PLAIN = dict(activation="relu", extra_neurons=0, init="ica_quantile", rate_cap=0.07, budget_from=None,
-             budget_mode="equal", static_bias=False, dense_rank=0, k_pin=True, q_pin=False, init_rate=None,
-             budget_ramp_frac=0.0, lr_scale=1.0, cap_coef=None, seeds=None)
+             budget_mode="equal", static_bias=False, dense_rank=0, k_pin=True, q_pin=False, center_inputs=True,
+             init_rate=None, budget_ramp_frac=0.0, lr_scale=1.0, cap_coef=None, seeds=None)
+KINDS = {  # file -> design.kind (None: the file has no design section)
+    "smoke_pythia70m.yaml": "smoke",
+    "pythia410m_core.yaml": "main_grid",
+    "pythia410m_characterize.yaml": None,
+    "pythia410m_checkpoints.yaml": "exploratory",
+    "qwen3_calibration.yaml": "calibration",
+    "qwen3_arm2.yaml": "exploratory",
+}
 CORE = [  # (name, what differs from PLAIN, role)
     ("A1", {}, "Arm 1: per-neuron cap 7 % (source recipe)"),
     ("A3", dict(static_bias=True), "Arm 3: cap + static bias in q and k"),
@@ -296,7 +305,7 @@ def test_core_config_writes_every_setting_out():
 def test_core_design_roles():
     cfg = _load("pythia410m_core.yaml")
     assert dataclasses.asdict(cfg.design) == dict(
-        cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
+        kind="main_grid", cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
         path={1: "A4r1", 2: "A4r2", 4: "A4r4", 8: "A4r8"}, capacity={0: "K0", 1: "K1", 2: "K2", 4: "K4", 8: "K8"},
         linear="LIN", alt_cap="A1c5", alt_budget="A2c5", reference={}, calibration="qwen3_calibration",
         characterization="pythia410m_characterize")
@@ -390,7 +399,8 @@ def test_qwen_calibration():
     assert cfg.eval == core.eval and cfg.train.ckpt_every == 500 and cfg.train.log_every == 50
     raw = yaml.safe_load((CONFIGS / "qwen3_calibration.yaml").read_text(encoding="utf-8"))
     assert raw["train"]["prefix_autocast"] == "bfloat16"  # written out: it must not follow a changed default
-    assert cfg.design == DesignCfg(cap="A1", reference={"KN": 0.0062, "KA": 0.200, "n80": 322.0, "cancellation": 1.60})
+    assert cfg.design == DesignCfg(kind="calibration", cap="A1",
+                                   reference={"KN": 0.0062, "KA": 0.200, "n80": 322.0, "cancellation": 1.60})
     assert cfg.design.reference == gates.TABLE7
     assert cfg.pilot == PilotCfg(seed=100, steps=1220, source=None) and _steps(cfg) == 6103
     roles = pilot._roles(cfg)
@@ -410,7 +420,7 @@ def test_qwen_arm2_is_exploratory_and_takes_the_calibration_s_arm_1():
         _arm("A2c5", dict(rate_cap=None, budget_from="A1c5", init_rate=0.05), "-")])
     assert cfg.seeds == [0] == cal.seeds  # the external budget source is the calibration's arm of the same seed
     assert cfg.pilot == PilotCfg(seed=100, steps=None, source="qwen3_calibration")
-    assert cfg.design == DesignCfg()  # no role in the confirmatory analysis
+    assert cfg.design == DesignCfg(kind="exploratory")  # no role in the confirmatory analysis
     assert [a.name for a in cfg.arms_in_phase(1)] == ["A1c5"] and [a.name for a in cfg.arms_in_phase(2)] == ["A2", "A2c5"]
 
 
@@ -440,7 +450,7 @@ def test_checkpoint_template_and_revision_override():
     assert _arms(cfg) == [dataclasses.asdict(core.arm("A1")), dataclasses.asdict(core.arm("A2"))]
     assert cfg.seeds == [0] and cfg.data == core.data
     assert cfg.train == core.train and cfg.eval == core.eval and cfg.train.ckpt_every == 500
-    assert cfg.design == DesignCfg(cap="A1", budget="A2")
+    assert cfg.design == DesignCfg(kind="exploratory", cap="A1", budget="A2")
     assert cfg.pilot == PilotCfg(seed=100, steps=None, source="pythia410m_core")  # the settings of the main grid
     assert "--revision" in path.read_text(encoding="utf-8")
 
@@ -484,7 +494,7 @@ def test_smoke_config():
         "paircheck_resamples": 2, "bootstrap_reps": 500, "noise_batch_sizes": [4, 3]}
     # 8 steps are exactly one pass over the 64 sequences
     assert cfg.data.train_tokens // cfg.data.seq_len // cfg.train.batch_seqs == cfg.train.max_steps == 8
-    assert cfg.design == DesignCfg(cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
+    assert cfg.design == DesignCfg(kind="smoke", cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
                                    path={1: "A4r1", 2: "A4r2"}, capacity={0: "K0", 1: "K1", 2: "K2"}, linear="LIN",
                                    alt_cap="A1c5", alt_budget="A2c5")
     assert sorted(cfg.design.named_arms()) == sorted(names)
@@ -609,6 +619,21 @@ def _arm_entry(doc: dict, name: str) -> dict:
     (lambda d: _arm_entry(d, "A2").update(budget_mode="at"), r"arms\[A2\]\.budget_mode must be equal or max"),
     (lambda d: _arm_entry(d, "A1c5").update(seeds=[0, 5]), r"arms\[A1c5\]\.seeds \[5\] are not seeds of the config"),
     (lambda d: _arm_entry(d, "A2").update(budget_from="x:"), r"arms\[A2\]\.budget_from='x:': an external budget source"),
+    # the centring switch is a real bool (the dump quotes the string "no", so it is read back as a string)
+    (lambda d: _arm_entry(d, "A1").update(center_inputs="no"), r"arms\[A1\]\.center_inputs must be true or false, "
+                                                                r"got 'no'"),
+    (lambda d: _arm_entry(d, "A3").update(center_inputs=0), r"arms\[A3\]\.center_inputs must be true or false, got 0"),
+    (lambda d: _arm_entry(d, "LIN").update(center_inputs=1), r"arms\[LIN\]\.center_inputs must be true or false, "
+                                                               r"got 1"),
+    # design.kind: required in a design section, one of four values, main grid and calibration need their partner
+    (lambda d: d["design"].pop("kind"), r"bad\.yaml: design\.kind is missing: a design section names the kind of its "
+                                        r"experiment, one of \['main_grid', 'calibration', 'exploratory', 'smoke'\]"),
+    (lambda d: d.update(design={}), r"design\.kind is missing"),
+    (lambda d: d["design"].update(kind="main"), r"design\.kind must be one of \['main_grid', 'calibration', "
+                                                r"'exploratory', 'smoke'\], got 'main'"),
+    (lambda d: d["design"].update(kind=True), r"design\.kind must be one of .*, got True"),
+    (lambda d: d["design"].update(kind="main_grid"), r"design\.kind main_grid needs design\.calibration"),
+    (lambda d: d["design"].update(kind="calibration"), r"design\.kind calibration needs design\.reference"),
 ])
 def test_every_rejection_names_its_key(tmp_path, change, message):
     """The validation gaps closed in wave 2 (``load_config``, as a user reaches them): each
@@ -623,3 +648,76 @@ def test_every_rejection_names_its_key(tmp_path, change, message):
 def _write(path: Path, doc: dict) -> Path:
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     return path
+
+
+# ---------------------------------------------------------------------------- shipped settings of wave 2b
+def test_every_shipped_config_links_from_position_32_centres_every_arm_and_names_its_kind():
+    """Strong links count from query position 32 (docs/praeregistrierung.md, section "Messgrößen"); every
+    arm reads its input centred (``center_inputs`` true, the default, in every shipped config; section
+    "Aufbau"); every design section names its kind, written out in the file (the checkpoints and Qwen3's
+    Arm 2 are exploratory: section "Explorativ")."""
+    assert set(KINDS) == set(NAMES)
+    for name, kind in KINDS.items():
+        cfg = _load(name)
+        assert cfg.eval.link_min_query_pos == 32, name
+        assert [a.center_inputs for a in cfg.arms] == [True] * len(cfg.arms), name
+        assert cfg.design.kind == kind, name
+        raw = yaml.safe_load((CONFIGS / name).read_text(encoding="utf-8"))
+        assert ("design" in raw) == (kind is not None), name
+        if kind is not None:
+            assert raw["design"]["kind"] == kind, name
+    assert _load("pythia410m_core.yaml").design.calibration == "qwen3_calibration"
+    assert _load("qwen3_calibration.yaml").design.reference == gates.TABLE7
+
+
+@pytest.mark.parametrize("kind, extra", [("main_grid", {"calibration": "some_calibration"}),
+                                         ("calibration", {"reference": {"KN": 0.0062}}),
+                                         ("exploratory", {}), ("smoke", {})])
+def test_every_design_kind_loads_and_survives_the_round_trip(tmp_path, kind, extra):
+    """Each kind a config file may give its design (``DESIGN_KINDS``; null: the next test) loads,
+    and ``config_to_dict`` -> YAML -> ``load_config`` gives the same config."""
+    doc = config_to_dict(_load("smoke_pythia70m.yaml"))
+    doc["design"].update(kind=kind, **extra)
+    cfg = load_config(_write(tmp_path / "k.yaml", doc))
+    assert cfg.design.kind == kind and config_to_dict(cfg) == doc
+    again = load_config(_write(tmp_path / "again.yaml", config_to_dict(cfg)))
+    assert config_to_dict(again) == doc
+    # without a design section there is no kind, and nothing to refuse
+    bare = {k: v for k, v in doc.items() if k != "design"}
+    bare["arms"] = [a for a in doc["arms"] if a["name"] == "A1"]
+    bare["pilot"] = None
+    assert load_config(_write(tmp_path / "bare.yaml", bare)).design == DesignCfg()
+    assert load_config(_write(tmp_path / "null.yaml", {**bare, "design": None})).design == DesignCfg()
+
+
+def test_a_null_kind_is_refused_in_a_config_file_whose_design_gives_anything(tmp_path):
+    """``design.kind`` null is what ``config_to_dict`` writes for a design built in code without a
+    kind: the round trip through a run directory's ``config.json`` (``config_to_dict`` -> JSON ->
+    ``config_from_dict``) is exact, roles and all.  A config file (``load_config``) may give null
+    only for a design that gives nothing else (the dump of ``DesignCfg()``); with a role, a
+    reference, a calibration or a characterization it is refused, naming design.kind and what the
+    section gives -- otherwise a file with the roles of the main grid would be judged as not the
+    main grid."""
+    doc = config_to_dict(_load("smoke_pythia70m.yaml"))
+    doc["design"]["kind"] = None
+    cfg = config_from_dict(json.loads(json.dumps(doc)), "config.json")
+    assert cfg.design.kind is None and cfg.design.path == {1: "A4r1", 2: "A4r2"} and config_to_dict(cfg) == doc
+    with pytest.raises(ConfigError, match=re.escape(
+            f"{tmp_path / 'null.yaml'}: design.kind is null, but the design section gives ['cap', 'budget', "
+            "'budget_dense_start', 'bias', 'path', 'capacity', 'linear', 'alt_cap', 'alt_budget']: a config file "
+            "names the kind of its experiment, one of ['main_grid', 'calibration', 'exploratory', 'smoke']")):
+        load_config(_write(tmp_path / "null.yaml", doc))
+    bare = {k: v for k, v in doc.items() if k != "design"}
+    bare["arms"] = [a for a in doc["arms"] if a["name"] == "A1"]
+    bare["pilot"] = None
+    empty = config_to_dict(dataclasses.replace(cfg, design=DesignCfg()))["design"]
+    assert empty["kind"] is None and empty["path"] == {} and empty["reference"] == {}
+    for entry in ({"cap": "A1"}, {"path": {1: "A1"}}, {"capacity": {0: "A1"}}, {"reference": {"KN": 0.0062}},
+                  {"calibration": "some_calibration"}, {"characterization": "some_characterization"}):
+        with pytest.raises(ConfigError, match=re.escape(f"design.kind is null, but the design section gives "
+                                                        f"{list(entry)}: a config file names the kind")):
+            load_config(_write(tmp_path / "one.yaml", {**bare, "design": {**empty, **entry}}))
+    # a design section that gives nothing keeps null, in full or as the kind alone
+    nothing = {**bare, "design": empty}
+    assert config_to_dict(load_config(_write(tmp_path / "empty.yaml", nothing))) == nothing
+    assert load_config(_write(tmp_path / "kind.yaml", {**bare, "design": {"kind": None}})).design == DesignCfg()

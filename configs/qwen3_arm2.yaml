@@ -53,6 +53,11 @@ train:
   log_every: 50
   prefix_autocast: bfloat16  # frozen prefix on GPU while training (docs/entscheidungen.md, section "Messung")
 
+# No arm has a role in the confirmatory analysis; the design only marks the experiment as exploratory
+# (docs/praeregistrierung.md, section "Explorativ": Arm 2 and the 5 % cap on Qwen3-1.7B).
+design:
+  kind: exploratory
+
 # The settings chosen by the calibration's pilot.
 pilot:
   source: qwen3_calibration

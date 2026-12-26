@@ -33,7 +33,11 @@ which every arm's evaluation uses as well), per link:
    ``R`` copies), else ``mechanism_candidate``;
 5. the chance value under independence: with the firing rates ``r_a``, ``r_b`` of the two
    neurons (the evaluation's rates of the arm, primary window) and ``p = r_a * r_b`` per copy,
-   ``chance = P(Binomial(R, p) >= ceil(R / 2))``.
+   ``chance = P(Binomial(R, p) >= ceil(R / 2))``.  Next to it the chance value given the query
+   side: with ``n_a`` the number of the ``R`` copies with the KEY token replaced in which the
+   query neuron ``a`` fires (as observed in step 3), ``chance_given_query = P(Binomial(n_a,
+   r_b) >= ceil(R / 2))``: the probability of the verdict shared_context if the key neuron fired
+   in those copies independently with its rate ``r_b`` (0 where ``n_a < ceil(R / 2)``).
 
 Three kinds of links get no verdict; they keep every record of steps 1 to 3, carry their own
 label and are left out of the summary fractions (labels in this order of precedence):
@@ -84,19 +88,21 @@ are drawn from, :func:`dauerfeuer.evaluate.links_sha256`) and
                                                         [R] per copy with the QUERY token replaced
               both_fire_keysub, a_fire_keysub, b_fire_keysub, both_fire_querysub,
               a_fire_querysub, b_fire_querysub          fractions of the R copies (NaN: no_pair)
-              chance                                    step 5 (NaN without a pair or without an
-                                                        evaluation file)
+              chance, chance_given_query                step 5 (both NaN without a pair or without
+                                                        an evaluation file)
               w_native_keysub, w_repl_keysub, w_native_querysub, w_repl_querysub
                                                         mean attention weight over the R copies
               label                                     shared_context | mechanism_candidate |
                                                         no_pair | self_link | key_silent
     summary   n_classified (links labelled shared_context or mechanism_candidate),
-              frac_shared_context and mean_chance (over the classified links);
+              frac_shared_context, mean_chance and mean_chance_given_query (over the classified
+              links); n_links_per_head and n_classified_per_head ([Hq] counts of the probed links
+              of every label and of the classified links, by query head);
               by_class: the pair's class dense_dense, dense_sparse (either order), sparse_sparse
               ("dense": rate >= eval.dense_primary) with n_links (classified links; -1: rates
-              unknown), frac_shared_context and mean_chance; the counts add up to n_classified;
-              by_density: the same with the order kept, cells dense_dense, dense_sparse,
-              sparse_dense, sparse_sparse (a first);
+              unknown), frac_shared_context, mean_chance and mean_chance_given_query; the counts
+              add up to n_classified; by_density: the same with the order kept, cells
+              dense_dense, dense_sparse, sparse_dense, sparse_sparse (a first);
               known_answer: median_rel_err_q/k, max_rel_err_q/k, n_checked_q/k, rtol, passed
               (true / false, null if nothing could be checked);
               attention: means over links of w_native, w_before, w_after_q, w_after_k and of the
@@ -171,6 +177,25 @@ def chance_both_fire(rate_a: np.ndarray, rate_b: np.ndarray, n_copies: int) -> n
     k = np.arange((n_copies + 1) // 2, n_copies + 1)
     coef = np.array([math.comb(n_copies, int(i)) for i in k], dtype=np.float64)
     return (coef[None, :] * p[:, None] ** k[None, :] * (1.0 - p[:, None]) ** (n_copies - k)[None, :]).sum(1)
+
+
+def chance_given_query(n_query_fires: np.ndarray, rate_b: np.ndarray, n_copies: int) -> np.ndarray:
+    """``P(Binomial(n_a, rate_b) >= ceil(n_copies / 2))`` per link (float64), ``n_a`` =
+    ``n_query_fires`` (integers in ``[0, n_copies]``): the probability that both neurons fire in
+    at least half of ``n_copies`` copies if the query neuron fires in ``n_a`` of them (as
+    observed) and the key neuron fires in every copy independently with its firing rate.  0 where
+    ``n_a < ceil(n_copies / 2)``; NaN where ``rate_b`` is NaN."""
+    n_a, rate_b = np.asarray(n_query_fires), np.asarray(rate_b, dtype=np.float64)
+    if n_a.ndim != 1 or n_a.shape != rate_b.shape or n_copies < 1 or not np.issubdtype(n_a.dtype, np.integer):
+        raise ValueError(f"the counts must be an integer vector as long as the rates and n_copies positive, got "
+                         f"{n_a.dtype} {n_a.shape}, rates {rate_b.shape} and n_copies {n_copies}")
+    if len(n_a) and (n_a.min() < 0 or n_a.max() > n_copies):
+        raise ValueError(f"the counts must lie in [0, {n_copies}], got {n_a.min()} to {n_a.max()}")
+    k = np.arange((n_copies + 1) // 2, n_copies + 1)
+    # C(m, k) for m = 0 .. n_copies (0 for k > m); the exponent of (1 - rate_b) is kept >= 0 where C is 0
+    coef = np.array([[math.comb(m, int(i)) for i in k] for m in range(n_copies + 1)], dtype=np.float64)[n_a]
+    rest = np.clip(n_a[:, None] - k[None, :], 0, None)
+    return (coef * rate_b[:, None] ** k[None, :] * (1.0 - rate_b[:, None]) ** rest).sum(1)
 
 
 def _log_pattern(ad: AttentionAdapter, q_raw: torch.Tensor, k_raw: torch.Tensor) -> torch.Tensor:
@@ -482,13 +507,16 @@ def _paircheck(sess: Session, seed: int, arm: str, link_list: dict[str, np.ndarr
         dense_a[has_pair] = rate_a[has_pair] >= float(ev.dense_primary)
         dense_b[has_pair] = rate_b[has_pair] >= float(ev.dense_primary)
     chance = chance_both_fire(rate_a, rate_b, R)  # NaN without a pair or without rates
+    n_query_fires = fire_a[:, 0].sum(1)  # copies with the KEY token replaced in which a fires (0 without a pair)
+    chance_q = np.where(np.isnan(chance), NAN, chance_given_query(n_query_fires, rate_b, R))
 
     def verdicts(cell: np.ndarray) -> dict:
         """Number of links in ``cell`` ``[n]`` bool (-1: rates unknown), the fraction of them
-        labelled shared_context and their mean chance value."""
+        labelled shared_context and their mean chance values."""
         return {"n_links": int(cell.sum()) if rate is not None else -1,
                 "frac_shared_context": float(shared[cell].mean()) if cell.any() else NAN,
-                "mean_chance": float(chance[cell].mean()) if cell.any() else NAN}
+                "mean_chance": float(chance[cell].mean()) if cell.any() else NAN,
+                "mean_chance_given_query": float(chance_q[cell].mean()) if cell.any() else NAN}
 
     by_density = {f"{name_a}_{name_b}": verdicts(classified & (dense_a == flag_a) & (dense_b == flag_b))
                   for name_a, flag_a in (("dense", 1), ("sparse", 0)) for name_b, flag_b in (("dense", 1), ("sparse", 0))}
@@ -537,7 +565,7 @@ def _paircheck(sess: Session, seed: int, arm: str, link_list: dict[str, np.ndarr
             "w_native_querysub_copies": w_nat_cf[:, 1], "w_repl_querysub_copies": w_rep_cf[:, 1],
             "both_fire_keysub": both_keysub, "a_fire_keysub": frac(fire_a, 0), "b_fire_keysub": frac(fire_b, 0),
             "both_fire_querysub": frac(both, 1), "a_fire_querysub": frac(fire_a, 1),
-            "b_fire_querysub": frac(fire_b, 1), "chance": chance,
+            "b_fire_querysub": frac(fire_b, 1), "chance": chance, "chance_given_query": chance_q,
             "w_native_keysub": frac(w_nat_cf, 0, False), "w_repl_keysub": frac(w_rep_cf, 0, False),
             "w_native_querysub": frac(w_nat_cf, 1, False), "w_repl_querysub": frac(w_rep_cf, 1, False),
             "label": label,
@@ -546,6 +574,9 @@ def _paircheck(sess: Session, seed: int, arm: str, link_list: dict[str, np.ndarr
             "n_classified": int(classified.sum()),
             "frac_shared_context": float(shared[classified].mean()) if classified.any() else NAN,
             "mean_chance": float(chance[classified].mean()) if classified.any() else NAN,
+            "mean_chance_given_query": float(chance_q[classified].mean()) if classified.any() else NAN,
+            "n_links_per_head": np.bincount(head, minlength=g.n_q_heads).tolist(),
+            "n_classified_per_head": np.bincount(head[classified], minlength=g.n_q_heads).tolist(),
             "by_class": by_class,
             "by_density": by_density,
             "known_answer": {
@@ -615,11 +646,14 @@ def run_paircheck(sess: Session, seeds=None, arms=None, force: bool = False) -> 
     ``seeds`` defaults to all seeds of the config, ``arms`` (arm names) to
     :func:`default_arms`; a seed or arm the config does not have raises ``ValueError`` before
     anything runs.  A pair that the config does not plan (``cfg.planned(seed, arm)`` is False:
-    the arm's ``seeds`` leave the seed out) is left out without a trace.  Returns
-    ``{"checked": [...], "skipped": [...], "missing_weights": [...]}`` with ``[seed, arm]``
-    entries: ``skipped`` are the pairs whose result file already existed (and ``force`` was not
-    set), ``missing_weights`` the planned pairs without a weights file."""
+    the arm's ``seeds`` leave the seed out) is left out.  Returns ``{"checked": [...],
+    "skipped": [...], "missing_weights": [...], "not_planned": [...]}`` with ``[seed, arm]``
+    entries in the order of ``seeds`` and ``arms``: ``skipped`` are the pairs whose result file
+    already existed (and ``force`` was not set), ``missing_weights`` the planned pairs without a
+    weights file, ``not_planned`` the pairs left out because the config does not plan them --
+    listed only when ``seeds`` or ``arms`` is given (empty when both take their defaults)."""
     cfg, paths = sess.cfg, sess.paths
+    explicit_seeds, explicit_arms = seeds is not None, arms is not None
     seeds = list(cfg.seeds) if seeds is None else list(seeds)
     known = [a.name for a in cfg.arms]
     arms = default_arms(cfg) if arms is None else list(arms)
@@ -629,10 +663,13 @@ def run_paircheck(sess: Session, seeds=None, arms=None, force: bool = False) -> 
     unknown_seeds = [s for s in seeds if s not in cfg.seeds]
     if unknown_seeds:
         raise ValueError(f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
-    summary: dict[str, list] = {"checked": [], "skipped": [], "missing_weights": []}
+    explicit = explicit_seeds or explicit_arms
+    summary: dict[str, list] = {"checked": [], "skipped": [], "missing_weights": [], "not_planned": []}
     for seed in seeds:
         for arm in arms:
             if not cfg.planned(seed, arm):
+                if explicit:
+                    summary["not_planned"].append([seed, arm])
                 continue
             if not paths.weights(seed, arm).exists():
                 summary["missing_weights"].append([seed, arm])

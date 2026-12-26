@@ -119,6 +119,22 @@ def cut_changes(old: dict, new: dict) -> list[str] | None:
     return changes if rest(a) == rest(b) else None
 
 
+def cuts_not_allowed(cfg: ExperimentCfg) -> list[str]:
+    """Why section 12 of docs/praeregistrierung.md does not allow the plan of the main grid
+    ``cfg`` (one English line each; empty if it does): ``endpoints.cuts_not_allowed`` of the
+    design of the analysis (``collect.design_of(cfg)``, with the planned seeds of every arm)
+    and the seeds of the experiment.  A design without cap or budget arm has no such design:
+    then the line says that section 12 never cuts these two roles."""
+    from . import collect, endpoints  # the analysis modules are not needed to open a session otherwise
+
+    design = collect.design_of(cfg)
+    if design is None:
+        missing = [role for role in ("cap", "budget") if getattr(cfg.design, role) is None]
+        return [f"design.{' and design.'.join(missing)} name no arm; section 12 never cuts the cap arm and the "
+                "budget arm"]
+    return endpoints.cuts_not_allowed(design, list(cfg.seeds))
+
+
 def record_config(cfg: ExperimentCfg, paths: RunPaths, allow_cuts: bool = False) -> None:
     """Write the resolved config next to the results; refuse to mix two configs in one run.
 
@@ -130,8 +146,12 @@ def record_config(cfg: ExperimentCfg, paths: RunPaths, allow_cuts: bool = False)
     ``PRE_TRAINING_FILES``, ``cfg`` replaces it; ``config.json`` keeps the replaced configs
     under ``history`` (hash, config, the edits, the provenance of the replacement).  Anything
     else is a ``RuntimeError`` that names the differing sections.  (A derived config, such as a
-    round of the pilot, is never cut: :func:`derive_session` records it without
-    ``allow_cuts``.)"""
+    round of the pilot, is never cut: :func:`derive_session` records it without ``allow_cuts``.)
+
+    With ``allow_cuts``, the plan of a main grid (``design.kind`` "main_grid") is recorded only
+    if section 12 allows it, both when it replaces the recorded config and when it is the first
+    config of the directory: otherwise ``RuntimeError`` listing the reasons
+    (:func:`cuts_not_allowed`), and nothing is written."""
     sha = config_sha(cfg)
     new = config_to_dict(cfg)
     if paths.config_json.exists():
@@ -156,6 +176,7 @@ def record_config(cfg: ExperimentCfg, paths: RunPaths, allow_cuts: bool = False)
                 f"{paths.root} already holds results of a different config "
                 f"(stored {old.get('config_sha256', '?')[:12]}, now {sha[:12]}; {why}). "
                 "Use another experiment name or output directory.")
+        _refuse_plan(cfg, paths, changes)
         history = list(old.get("history") or []) + [
             {"config_sha256": old.get("config_sha256"), "config": stored, "provenance": old.get("provenance"),
              "replaced_by": {"config_sha256": sha, "changes": changes, "provenance": provenance()}}]
@@ -163,7 +184,24 @@ def record_config(cfg: ExperimentCfg, paths: RunPaths, allow_cuts: bool = False)
                                        "history": history})
         log(f"{paths.config_json}: config replaced before the first training step ({'; '.join(changes)})")
         return
+    if allow_cuts:
+        _refuse_plan(cfg, paths, None)
     write_json(paths.config_json, {"config": new, "config_sha256": sha, "provenance": provenance()})
+
+
+def _refuse_plan(cfg: ExperimentCfg, paths: RunPaths, changes: list[str] | None) -> None:
+    """``RuntimeError`` if ``cfg`` is a main grid (``design.kind`` "main_grid") whose plan
+    section 12 does not allow (:func:`cuts_not_allowed`); ``changes`` are the edits of the cut
+    that is being recorded (None for the first config of the directory)."""
+    if cfg.design.kind != "main_grid":
+        return
+    refused = cuts_not_allowed(cfg)
+    if refused:
+        what = f"the cut of the main grid ({'; '.join(changes)})" if changes else "the plan of the main grid"
+        raise RuntimeError(
+            f"{paths.root}: {what} is not one that docs/praeregistrierung.md, section 12 allows, so it is not "
+            f"recorded: {'; '.join(refused)}. Section 12 cuts, in this order, 1. A1c5 and A2c5 to one seed, 2. the "
+            "ranks 2 and 4 (A4r2, A4r4, K2, K4), and never A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8 or LIN")
 
 
 def derive_session(sess: Session, cfg: ExperimentCfg) -> Session:
@@ -182,8 +220,47 @@ def derive_session(sess: Session, cfg: ExperimentCfg) -> Session:
                    adapter=sess.adapter, pool=sess.pool)
 
 
+# The fields of the session's stamp (``Session.stamp``) that ``selfcheck.json`` must carry to
+# count as the self-check of the session; ``pool_fingerprint`` is None on both sides where the
+# pool records none.
+SELFCHECK_STAMP = ("experiment", "config_sha256", "pool_sha256", "pool_fingerprint")
+
+
+def run_self_check(sess: Session) -> dict:
+    """The adapter self-check of the session (``adapter.self_check`` on the first two
+    evaluation windows, at most the pool's documents), kept in ``sess.paths.selfcheck_json``
+    together with the session's stamp (``Session.stamp``: experiment, config hash, pool hashes,
+    pool fingerprint where recorded, provenance).  Run and written when the file is missing,
+    cannot be read, or records another value of any field of :data:`SELFCHECK_STAMP` than the
+    session has (also a file written before the stamp was recorded); otherwise left as it is.
+    Returns the file's content."""
+    path = sess.paths.selfcheck_json
+    stamp = sess.stamp()
+    want = _normal({k: stamp.get(k) for k in SELFCHECK_STAMP})
+    if path.exists():
+        try:
+            stored = read_json(path)
+        except ValueError:
+            stored = None
+        got = _normal({k: stored.get(k) for k in SELFCHECK_STAMP}) if isinstance(stored, dict) else None
+        if got == want:
+            return stored
+        differ = [k for k in SELFCHECK_STAMP if got is None or got[k] != want[k]]
+        log(f"{path} was written for other inputs ({', '.join(differ)} differ from this session's): the adapter "
+            "self-check runs again")
+    ids = sess.pool.eval_windows(0, n_docs=min(2, sess.pool.n_docs)).to(sess.device)
+    report = sess.adapter.self_check(sess.model, ids)
+    write_json(path, {**report, **stamp})
+    log(f"adapter self-check passed: {report}")
+    return read_json(path)
+
+
 def open_session(cfg: ExperimentCfg, out_root: str | Path, device: str | None = None,
                  need_model: bool = True, need_pool: bool = True, self_check: bool = True) -> Session:
+    """The session of ``cfg`` under ``out_root``: records the config (:func:`record_config`,
+    cuts allowed), loads the token pool (``need_pool``) and the model with its adapter
+    (``need_model``) on ``device`` (default: CUDA if available), and with both loaded and
+    ``self_check`` keeps the adapter self-check current (:func:`run_self_check`)."""
     paths = RunPaths.make(out_root, cfg.name)
     record_config(cfg, paths, allow_cuts=True)
     dev = pick_device(device)
@@ -195,9 +272,7 @@ def open_session(cfg: ExperimentCfg, out_root: str | Path, device: str | None = 
     if need_model:
         model, tok = load_model(cfg.model.name, cfg.model.revision, dev)
         adapter = make_adapter(model, cfg.model.layer).to(dev)
-        if self_check and pool is not None and not paths.selfcheck_json.exists():
-            ids = pool.eval_windows(0, n_docs=min(2, pool.n_docs)).to(dev)
-            report = adapter.self_check(model, ids)
-            write_json(paths.selfcheck_json, {**report, "provenance": provenance()})
-            log(f"adapter self-check passed: {report}")
-    return Session(cfg=cfg, paths=paths, device=dev, model=model, tokenizer=tok, adapter=adapter, pool=pool)
+    sess = Session(cfg=cfg, paths=paths, device=dev, model=model, tokenizer=tok, adapter=adapter, pool=pool)
+    if need_model and self_check and pool is not None:
+        run_self_check(sess)
+    return sess

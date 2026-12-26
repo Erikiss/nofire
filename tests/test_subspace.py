@@ -30,6 +30,8 @@ FULL_COUNTS = {"read_block_path": 8, "read_block_path_euclid": 8, "read_block_bl
                "func_path_path": 1, "func_bias_bias": 1, "neuron_match": 4}
 F_KEY = ("kind", "rank", "draw", "arm_a", "seed_a", "arm_b", "seed_b")  # identifies a comparison of F
 WITHIN_ARM = ("block", "block_full", "neighbors", "path", "path_full")  # F kinds that compare one arm in two seeds
+F_SPLIT = 32  # preregistration, section 5: F also for the query positions below 32 and from 32 on
+SEQ_LEN = 48  # windows of the runs here: both sides of the split of F hold query positions
 
 
 # --------------------------------------------------------------------------- independent references
@@ -259,17 +261,36 @@ def eager_pattern(arch: str, ids: torch.Tensor, layer: int) -> torch.Tensor:
     return out.attentions[layer].double()
 
 
-def literal_f_sums(p: torch.Tensor, a: torch.Tensor, b: torch.Tensor, mq: int) -> np.ndarray:
-    """``[N, 3, 2]`` float64: per document the p-weighted covariances
-    ``cov(u, v)[h, t] = sum_s p u v - (sum_s p u)(sum_s p v)`` of (a, b), (a, a) and (b, b),
-    summed over the heads and over the queries ``t < mq`` / ``t >= mq``: the formula as written
-    (no centring).  ``p`` ``[N, H, T, T]`` weighs the keys (0 above the diagonal)."""
+def literal_cov(p: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``[N, 3, H, T]`` float64: per document, head and query the p-weighted covariances
+    ``cov(u, v)[h, t] = sum_s p u v - (sum_s p u)(sum_s p v)`` of (a, b), (a, a) and (b, b): the
+    formula as written (no centring).  ``p`` ``[N, H, T, T]`` weighs the keys (0 above the
+    diagonal)."""
     out = []
     for u, v in ((a, b), (a, a), (b, b)):
         u, v = u.double(), v.double()
-        per_query = ((p * u * v).sum(-1) - (p * u).sum(-1) * (p * v).sum(-1)).sum(1)  # [N, T]
-        out.append(torch.stack([per_query[:, :mq].sum(-1), per_query[:, mq:].sum(-1)], -1))
-    return torch.stack(out, 1).numpy()
+        out.append((p * u * v).sum(-1) - (p * u).sum(-1) * (p * v).sum(-1))
+    return torch.stack(out, 1)
+
+
+def literal_f_sums(p: torch.Tensor, a: torch.Tensor, b: torch.Tensor, mq: int) -> np.ndarray:
+    """``[N, 3, 2]`` float64: :func:`literal_cov` summed over the heads and over the queries
+    ``t < mq`` / ``t >= mq``."""
+    per_query = literal_cov(p, a, b).sum(2)  # [N, 3, T]
+    return torch.stack([per_query[..., :mq].sum(-1), per_query[..., mq:].sum(-1)], -1).numpy()
+
+
+def literal_f_sums_head(p: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> np.ndarray:
+    """``[3, N, H]`` float64: :func:`literal_cov` summed over all queries, per document and head
+    (the layout of ``f_sums_head``: documents on axis 1 here, axis 2 there)."""
+    return literal_cov(p, a, b).sum(-1).transpose(0, 1).numpy()
+
+
+def f_over_heads(sums_head: np.ndarray, heads) -> float:
+    """F over the documents and the given query heads from per-head sums ``[3, n_docs, Hq]``,
+    written out: ``sum xy / sqrt(sum xx * sum yy)``."""
+    xy, xx, yy = (float(sums_head[i][:, list(heads)].sum()) for i in range(3))
+    return xy / math.sqrt(xx * yy)
 
 
 def f_from_sums(sums) -> float:
@@ -332,6 +353,16 @@ def remap(folded: FoldedQK, maps: dict) -> None:
 
 
 # --------------------------------------------------------------------------- tiny runs
+def long_windows(cfg, seq_len: int = SEQ_LEN):
+    """``cfg`` with evaluation windows of ``seq_len`` tokens (training stream and documents grown
+    to match), so that the windows reach past the split of F at query position 32."""
+    data = dataclasses.replace(cfg.data, seq_len=seq_len, train_tokens=24 * seq_len,
+                               eval_min_tokens=max(cfg.data.eval_offsets) + seq_len)
+    cfg = dataclasses.replace(cfg, data=data)
+    cfg.validate()
+    return cfg
+
+
 def with_design(cfg):
     """``cfg`` with the roles of the decision rule given to those of its arms that tiny_arms()
     names for them: cap A1, budget A2, dense start A2dense, bias A3, path of rank 2 A4r2,
@@ -401,11 +432,12 @@ def restamp(sess) -> None:
 
 
 def build_run(root, arch: str, cfg=None, empty: dict | None = None):
-    """A tiny session (roles of the decision rule: :func:`with_design`) with the weights the
-    comparison reads (dense paths made non-zero) and decomposition files for every seed.
-    ``empty`` = ``{(arm, seed): number of leading heads without a dense neuron}``; by default the
-    block of A2 in seed 1 has no dense neuron in query head 0 and key head 0."""
-    sess = make_session(root, arch=arch, cfg=with_design(cfg if cfg is not None else tiny_cfg()))
+    """A tiny session (roles of the decision rule: :func:`with_design`; windows of ``SEQ_LEN``
+    tokens: :func:`long_windows`) with the weights the comparison reads (dense paths made
+    non-zero) and decomposition files for every seed.  ``empty`` = ``{(arm, seed): number of
+    leading heads without a dense neuron}``; by default the block of A2 in seed 1 has no dense
+    neuron in query head 0 and key head 0."""
+    sess = make_session(root, arch=arch, cfg=with_design(long_windows(cfg if cfg is not None else tiny_cfg())))
     cfg, g = sess.cfg, sess.adapter.geometry
     empty = {("A2", 1): 1} if empty is None else empty
     names = [name for name in ARMS if name in {spec.name for spec in cfg.arms}]
@@ -633,22 +665,28 @@ def test_dense_part_is_the_sum_of_the_blocks_that_involve_it(base_runs, arch):
     lib = LibraryPost(sess.model, g.layer)
     x = ad.capture_x(sess.model, sess.pool.eval_windows(0, n_docs=2))
     gen = torch.Generator().manual_seed(3)
+
+    def close(got: torch.Tensor, want: torch.Tensor, full_map: torch.Tensor) -> bool:
+        """float32 against float64 within 1e-4 of the size of the full map.  Qwen3's query norm
+        divides by the RMS of the raw query, which magnifies the float32 rounding where a raw
+        query is small (in these runs down to 1e-4 of its typical size): 1.6e-5 of the map for
+        the replacement A2 of Qwen3 here, below 1e-6 everywhere else."""
+        return torch.allclose(got.double(), want, rtol=0, atol=1e-4 * float(full_map.abs().max()))
+
     for arm in ("A4r2", "A3"):  # dense path: low-rank map + static bias, static bias only
         folded = load_folded(str(sess.paths.weights(0, arm)))[0]
         full, without = sp.dense_part_scores(ad, folded, x)
         assert torch.equal(full, folded.attend(ad, x)["scores"])  # the arm's own forward pass
         ref_full, ref_part = reference_parts(lib, folded, x)
         assert ref_part.abs().max() > 0.05
-        assert torch.allclose(full.double(), ref_full, atol=1e-4)
-        assert torch.allclose((full - without).double(), ref_part, atol=1e-4)
+        assert close(full, ref_full, ref_full) and close(full - without, ref_part, ref_full)
     folded = load_folded(str(sess.paths.weights(0, "A2")))[0]
     dense_q = torch.rand(g.n_q_heads, 2 * g.d_head, generator=gen) < 0.3
     dense_k = torch.rand(g.n_k_heads, 2 * g.d_head, generator=gen) < 0.3
     full, without = sp.dense_part_scores(ad, folded, x, (~dense_q).float(), (~dense_k).float())
     ref_full, ref_part = reference_parts(lib, folded, x, dense_q, dense_k)
     assert ref_part.abs().max() > 0.05
-    assert torch.allclose(full.double(), ref_full, atol=1e-4)
-    assert torch.allclose((full - without).double(), ref_part, atol=1e-4)
+    assert close(full, ref_full, ref_full) and close(full - without, ref_part, ref_full)
     # no dense neuron: nothing is removed; every neuron dense: nothing is left
     keep_q, keep_k = torch.ones(g.n_q_heads, 2 * g.d_head), torch.ones(g.n_k_heads, 2 * g.d_head)
     full, without = sp.dense_part_scores(ad, folded, x, keep_q, keep_k)
@@ -659,7 +697,7 @@ def test_dense_part_is_the_sum_of_the_blocks_that_involve_it(base_runs, arch):
     folded = load_folded(str(sess.paths.weights(0, "A4r2")))[0]
     full, without = sp.dense_part_scores(ad, folded, x, (~dense_q).float(), (~dense_k).float())
     ref_full, ref_part = reference_parts(lib, folded, x, dense_q, dense_k)
-    assert torch.allclose((full - without).double(), ref_part, atol=1e-4)
+    assert close(full - without, ref_part, ref_full)
     with pytest.raises(ValueError):
         sp.dense_part_scores(ad, folded, x, keep_q, None)
 
@@ -782,12 +820,12 @@ def test_parts_of_the_scores_and_the_native_pattern(base_runs, arch):
     lib = LibraryPost(sess.model, g.layer)
     ids = sess.pool.eval_windows(0, n_docs=2)
     x = ad.capture_x(sess.model, ids)
-    M = 2 * g.d_head
+    M, T = 2 * g.d_head, SEQ_LEN
     # the native pattern is the attention of the Hugging Face layer (eager attention)
     p = sp.native_pattern(ad, x)
-    assert p.dtype == torch.float64 and p.shape == (2, g.n_q_heads, 32, 32)
+    assert p.dtype == torch.float64 and p.shape == (2, g.n_q_heads, T, T)
     assert torch.allclose(p, eager_pattern(arch, ids, g.layer), atol=1e-5, rtol=0)
-    assert float(p.triu(1).abs().max()) == 0.0 and torch.allclose(p.sum(-1), torch.ones(2, g.n_q_heads, 32,
+    assert float(p.triu(1).abs().max()) == 0.0 and torch.allclose(p.sum(-1), torch.ones(2, g.n_q_heads, T,
                                                                                           dtype=torch.float64))
     # "full": the arm's own forward pass; "path": every term that involves the dense path
     for arm in ("A4r2", "A3"):
@@ -803,7 +841,7 @@ def test_parts_of_the_scores_and_the_native_pattern(base_runs, arch):
     k_set = torch.rand(g.n_k_heads, M, generator=gen) < 0.3
     q_set[0], k_set[0] = False, False  # nothing in query head 0 and key head 0
     part = sp.part_scores(ad, folded, x, "neurons", q_set, k_set)
-    assert part.shape == (2, g.n_q_heads, 32, 32)
+    assert part.shape == (2, g.n_q_heads, T, T)
     assert torch.allclose(part.double(), reference_parts(lib, folded, x, q_set, k_set)[1], atol=1e-4)
     # a head without the part contributes exactly 0: query head 0 reads key head 0 (Qwen3: so does query head 1,
     # whose own query neurons are in the part)
@@ -887,6 +925,42 @@ def test_f_sums_equal_the_covariance_formula():
             sp.f_sums(*bad, mq)
     with pytest.raises(ValueError, match="one shape"):
         sp.split_dot(a, b[:, :1], mq)
+    # per query head and query position: what the per-head sums of the stage add up over the queries
+    w = sp.PatternWeights(p)
+    per_query = sp.query_dot(w.centred(a), w.centred(b))
+    assert per_query.shape == (B, H, T) and per_query.dtype == torch.float64
+    by_hand = np.zeros((B, H, T))
+    for n, h, t in itertools.product(range(B), range(H), range(T)):
+        wt, uu, vv = p[n, h, t, : t + 1], a[n, h, t, : t + 1], b[n, h, t, : t + 1]
+        by_hand[n, h, t] = float((wt * uu * vv).sum() - (wt * uu).sum() * (wt * vv).sum())
+    assert np.allclose(per_query.numpy(), by_hand, rtol=1e-12, atol=1e-12)
+    assert torch.allclose(sp.split_sums(per_query, mq), got[:, 0], rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError, match="one shape"):
+        sp.query_dot(a, b[:, :1])
+
+
+def test_covered_heads_known_answers():
+    """A query head is covered in a draw if neither its query block nor the key block of its key
+    head lacks a set; a head that reads no dense block never lacks one.  Planted masks with
+    shared key heads (query heads 0, 1 read key head 0; 2, 3 key head 1; 4, 5 key head 2)."""
+    q_to_k = (0, 0, 1, 1, 2, 2)
+    unmatched = {"q": torch.tensor([[False] * 6,  # draw 0: every block has its set
+                                    [False] * 6,  # draw 1: the key block of key head 1 lacks its set
+                                    [False, True, False, False, False, True],  # draw 2: query blocks 1 and 5
+                                    [True, False, True, True, True, False]]),  # draw 3: all but heads 1 and 5
+                 "k": torch.tensor([[False, False, False],
+                                    [False, True, False],
+                                    [False, False, False],
+                                    [True, True, False]])}
+    want = [[True] * 6,
+            [True, True, False, False, True, True],  # key head 1 uncovers both query heads that read it
+            [True, False, True, True, True, False],
+            [False, False, False, False, False, True]]  # head 5 reads no block lacking a set
+    got = sp.covered_heads(unmatched, q_to_k)
+    assert got.dtype == torch.bool and got.tolist() == want
+    # without shared key heads the key block uncovers its own query head only
+    assert sp.covered_heads({"q": torch.zeros(1, 3, dtype=torch.bool), "k": torch.tensor([[False, True, False]])},
+                            (0, 1, 2)).tolist() == [[True, False, True]]
 
 
 def test_f_known_answers():
@@ -946,15 +1020,16 @@ def test_run_comparison_equals_independent_recomputation(done_runs, tmp_path, ar
 
     # ---- documented structure
     for key in ("experiment", "config_sha256", "provenance", "seeds", "primary_tau", "ridge_rel", "match_corr",
-                "arms", "function_pass", "inputs", "xstats_sha256", "missing", "rejected", "f_docs", "f_comparisons",
-                "f_skipped", "no_common_rank", "entities", "records", "summary", "n_records", "caveats",
-                "compare_npz_sha256", "timing_s"):
+                "arms", "function_pass", "inputs", "xstats_sha256", "missing", "rejected", "f_docs", "f_split_pos",
+                "f_comparisons", "f_skipped", "no_common_rank", "entities", "records", "summary", "n_records",
+                "caveats", "compare_npz_sha256", "timing_s"):
         assert key in rec, key
     assert rec["config_sha256"] == sess.sha and rec["n_records"] == FULL_COUNTS and rec["no_common_rank"] == []
     assert rec["compare_npz_sha256"] == sha256_file(sess.paths.compare_npz)
     assert out == {"skipped": False, "compare_json": str(done.sess.paths.compare_json),
                    "compare_npz": str(done.sess.paths.compare_npz), "seeds": [0, 1], "n_records": FULL_COUNTS,
-                   "n_f_comparisons": len(expected_f()), "missing": [], "rejected": [], "f_skipped": rec["f_skipped"]}
+                   "n_f_comparisons": len(expected_f()), "missing": [], "rejected": [], "f_skipped": rec["f_skipped"],
+                   "not_planned": []}
     # every file that was read is recorded with its content hash
     files = {(seed, arm, "weights"): sess.paths.weights(seed, arm) for seed in (0, 1) for arm in ARMS}
     files.update({(seed, arm, "decompose_npz"): sess.paths.decompose_npz(seed, arm)
@@ -964,8 +1039,9 @@ def test_run_comparison_equals_independent_recomputation(done_runs, tmp_path, ar
     assert len(rec["inputs"]) == len(files) and rec["xstats_sha256"] == sha256_file(sess.paths.xstats_npz)
     assert rec["arms"] == {"budget": ["A2", "A2dense"], "path": ["A4r2"], "bias_only": ["A3"],
                            "neuron_stability": ["A1", "A2"]}
-    assert rec["function_pass"] == {"n_docs": 4, "seq_len": 32, "window_offset": 0, "min_query_pos": 8,
+    assert rec["function_pass"] == {"n_docs": 4, "seq_len": SEQ_LEN, "window_offset": 0, "min_query_pos": 8,
                                     "fold_rule": rec["function_pass"]["fold_rule"], "n_entities": 8}
+    assert rec["f_split_pos"] == F_SPLIT == sp.F_SPLIT_POS and rec["f_docs"] == 4
     assert "comparable only up to" in rec["caveats"]["write_block_path"]
     n_rec = sum(FULL_COUNTS.values())
     assert len(rec["records"]) == n_rec and npz["sim"].shape == (n_rec, g.n_q_heads, g.n_q_heads)
@@ -1046,7 +1122,7 @@ def test_run_comparison_equals_independent_recomputation(done_runs, tmp_path, ar
     primary = [d[0] for d in definitions(cfg)].index("primary")
     ids = sess.pool.eval_windows(0, n_docs=cfg.eval.block_docs)
     x = ad.capture_x(sess.model, ids)
-    mq = cfg.eval.link_min_query_pos
+    mq = cfg.eval.link_min_query_pos  # the extras centre from here on; F does not use it
     lib = LibraryPost(sess.model, g.layer)
     centred = {}
     for seed in (0, 1):
@@ -1112,7 +1188,7 @@ def test_run_comparison_equals_independent_recomputation(done_runs, tmp_path, ar
             dense = [blocks[arm, seed][f"dense_mask_{side}"][primary] for seed in (0, 1)] if arm == "A2" else [None,
                                                                                                              None]
             want = neuron_match_reference(z[0], z[1], *dense)
-            assert r["n_tokens"] == 4 * 32 and r["threshold"] == 0.7 and r["n_null"] == 0
+            assert r["n_tokens"] == 4 * SEQ_LEN and r["threshold"] == 0.7 and r["n_null"] == 0
             assert np.allclose(floats(r["matched"]), want["matched"], atol=1e-12, equal_nan=True)
             assert r["n_fired"] == want["n_fired"] and 0 < r["n_fired"]
             for key in ("matched_frac", "matched_frac_a_to_b", "matched_frac_b_to_a"):
@@ -1177,30 +1253,44 @@ def test_run_comparison_equals_independent_recomputation(done_runs, tmp_path, ar
 
     sides = {"block": ("block", "block"), "block_full": ("full", "full"), "neighbors": ("neighbors", "neighbors"),
              "path": ("path", "path"), "path_full": ("full", "full"), "block_vs_path": ("block", "path")}
+    n_docs = cfg.eval.block_docs
+    assert npz["f_sums"].shape == (len(expected_f()), 3, 2, n_docs) and npz["f_sums"].dtype == np.float64
+    assert npz["f_sums_head"].shape == (len(expected_f()), 3, n_docs, g.n_q_heads)
+    assert npz["f_sums_head"].dtype == np.float64
     for j, r in enumerate(rec["f_comparisons"]):
         kind_a, kind_b = sides[r["kind"]]
-        want = literal_f_sums(p, part(kind_a, r["arm_a"], r["seed_a"], r["draw"]),
-                              part(kind_b, r["arm_b"], r["seed_b"], r["draw"]), mq)  # [N, 3, 2]
+        part_a = part(kind_a, r["arm_a"], r["seed_a"], r["draw"])
+        part_b = part(kind_b, r["arm_b"], r["seed_b"], r["draw"])
+        # split at query position 32, whatever eval.link_min_query_pos (8 here) says
+        want = literal_f_sums(p, part_a, part_b, F_SPLIT)  # [N, 3, 2]
         got = npz["f_sums"][j].transpose(2, 0, 1)
         scale = np.abs(want).max()
         assert scale > 1e-2 and np.allclose(got, want, rtol=1e-4, atol=1e-6 * scale), r
+        assert np.abs(want[..., 1]).max() > 1e-3 * scale  # the windows reach past the split
         # (f) the split by query position adds up to the sums over all queries
-        assert np.allclose(got.sum(-1), literal_f_sums(p, part(kind_a, r["arm_a"], r["seed_a"], r["draw"]),
-                                                       part(kind_b, r["arm_b"], r["seed_b"], r["draw"]), 0)[..., 1],
-                           rtol=1e-4, atol=1e-6 * scale)
+        assert np.allclose(got.sum(-1), literal_f_sums(p, part_a, part_b, 0)[..., 1], rtol=1e-4, atol=1e-6 * scale)
+        # the sums per query head (over all queries), and the two reductions agree
+        want_head = literal_f_sums_head(p, part_a, part_b)  # [3, N, Hq]
+        assert np.allclose(npz["f_sums_head"][j], want_head, rtol=1e-4, atol=1e-6 * scale), r
+        assert np.allclose(npz["f_sums_head"][j].sum(-1), npz["f_sums"][j].sum(1), rtol=1e-12, atol=1e-12 * scale)
         for name, cols in (("f", [0, 1]), ("f_early", [0]), ("f_late", [1])):
             assert as_float(r[name]) == pytest.approx(f_from_sums(want[:, :, cols].transpose(1, 0, 2)), abs=1e-5)
             # and exactly the formula (written out here) applied to the sums the NPZ stores
             assert as_float(r[name]) == pytest.approx(f_from_sums(npz["f_sums"][j][:, cols]), rel=1e-12, abs=0)
-        # the dense blocks without a set in a neighbour draw, read off the files
+        assert as_float(r["f"]) == pytest.approx(f_over_heads(npz["f_sums_head"][j], range(g.n_q_heads)), rel=1e-12)
+        # the dense blocks without a set in a neighbour draw, and the query heads covered in both seeds, read off
+        # the files: a head is covered if neither its query block nor the key block of its key head lacks a set
+        if r["kind"] != "neighbors":
+            assert r["unmatched_a"] is None and r["unmatched_b"] is None and r["covered_heads"] is None
+            continue
+        covered = set(range(g.n_q_heads))
         for who in "ab":
-            if r["kind"] != "neighbors":
-                assert r[f"unmatched_{who}"] is None
-                continue
             file = blocks[r[f"arm_{who}"], r[f"seed_{who}"]]
-            assert r[f"unmatched_{who}"] == {
-                s: [h for h in range(file[f"nb_mask_{s}"].shape[1]) if file[f"dense_mask_{s}"][primary][h].any()
-                    and not file[f"nb_mask_{s}"][r["draw"]][h].any()] for s in "qk"}, (r, who)
+            lacking = {s: [h for h in range(file[f"nb_mask_{s}"].shape[1]) if file[f"dense_mask_{s}"][primary][h].any()
+                           and not file[f"nb_mask_{s}"][r["draw"]][h].any()] for s in "qk"}
+            assert r[f"unmatched_{who}"] == lacking, (r, who)
+            covered -= {h for h in range(g.n_q_heads) if h in lacking["q"] or g.q_to_k[h] in lacking["k"]}
+        assert r["covered_heads"] == sorted(covered), r
 
     # ---- idempotent
     here = {**out, "compare_json": str(sess.paths.compare_json), "compare_npz": str(sess.paths.compare_npz)}
@@ -1557,18 +1647,22 @@ def test_which_comparisons_f_makes(done_runs, tmp_path):
     complete, every = {"q": [], "k": []}, {name: list(range(len(dense[name]))) for name in "qk"}
     for j, r in enumerate(rec["f_comparisons"]):
         if r["kind"] != "neighbors":
-            assert r["unmatched_a"] is None and r["unmatched_b"] is None
+            assert r["unmatched_a"] is None and r["unmatched_b"] is None and r["covered_heads"] is None
             continue
         f, (xy, xx, yy) = [as_float(r[k]) for k in ("f", "f_early", "f_late")], npz["f_sums"][j].sum((1, 2))
         if r["draw"] == 2:  # seed 0 holds no set at all: an empty part, F undefined, its sums stored
-            assert (r["unmatched_a"], r["unmatched_b"]) == (every, complete)
+            assert (r["unmatched_a"], r["unmatched_b"]) == (every, complete) and r["covered_heads"] == []
             assert all(np.isnan(f)) and xy == 0.0 and xx == 0.0 and yy > 0, r
         elif r["draw"] == 3:  # seed 1 lacks head 1, the other heads meet their own copies: F = sqrt(yy / xx) < 1
             assert (r["unmatched_a"], r["unmatched_b"]) == (complete, {"q": [1], "k": [1]})
             assert xy == pytest.approx(yy, rel=1e-12) and 0 < yy < 0.99 * xx
             assert f[0] == pytest.approx(math.sqrt(yy / xx), rel=1e-12)
+            # over the heads covered in both seeds the two parts are the same: F = 1 from the per-head sums
+            assert r["covered_heads"] == [0, 2, 3]
+            assert f_over_heads(npz["f_sums_head"][j], r["covered_heads"]) == pytest.approx(1.0, abs=1e-9)
+            assert npz["f_sums_head"][j][2][:, 1].sum() == 0.0 < npz["f_sums_head"][j][1][:, 1].sum()
         else:  # draw i meets its own copy
-            assert (r["unmatched_a"], r["unmatched_b"]) == (complete, complete)
+            assert (r["unmatched_a"], r["unmatched_b"]) == (complete, complete) and r["covered_heads"] == [0, 1, 2, 3]
             assert all(abs(v - 1.0) <= 1e-9 for v in f), r
 
     # (seed, arm) pairs the config does not plan (ArmSpec.seeds) are left out without a word
@@ -1583,6 +1677,7 @@ def test_which_comparisons_f_makes(done_runs, tmp_path):
 
     out, rec = planned_only("planned", {"A3": [0], "A2dense": [1]})
     assert out["missing"] == [] and out["rejected"] == [] and [r["kind"] for r in rec["f_skipped"]] == ["neighbors"]
+    assert out["not_planned"] == []  # nothing asked for: nothing to name
     assert f_rows(rec) == [row for row in expected_f() if not (row[5] == "A3" and row[6] == 1)]
     read = {(item["seed"], item["arm"]) for item in rec["inputs"]}
     assert (1, "A3") not in read and (0, "A2dense") not in read and (0, "A3") in read and (1, "A2dense") in read
@@ -1591,9 +1686,132 @@ def test_which_comparisons_f_makes(done_runs, tmp_path):
         ("block", "A2", 1), ("block", "A2dense", 1), ("path", "A4r2", 1)}
     # the budget arm not planned in seed 1: no comparison of its block or its full map
     out, rec = planned_only("budget", {"A2": [0]})
-    assert out["missing"] == [] and rec["f_skipped"] == []
+    assert out["missing"] == [] and rec["f_skipped"] == [] and out["not_planned"] == []
     assert f_rows(rec) == [row for row in expected_f() if row[0] in ("path", "path_full")
                            or (row[0] == "block_vs_path" and row[4] == 0)]
+
+
+def test_pairs_the_config_does_not_plan_are_named_when_seeds_are_asked_for(done_runs, tmp_path):
+    """``not_planned``: the pairs (seed, arm) of the seeds asked for and the arms the stage reads
+    that the config does not plan, seeds in the order of the config; empty when the seeds take
+    their default.  The same whether the stage computes or keeps the stored comparison."""
+    base = done_runs["neox"].sess
+    cfg = dataclasses.replace(base.cfg, arms=[dataclasses.replace(a, seeds={"A3": [0], "A2dense": [1]}.get(a.name,
+                                                                                                         a.seeds))
+                                              for a in base.cfg.arms])
+    cfg.validate()
+    sess = dataclasses.replace(clone(base, tmp_path), cfg=cfg)
+    restamp(sess)
+    out = sp.run_comparison(sess, seeds=[1, 0], force=True)
+    assert out["skipped"] is False and out["seeds"] == [0, 1]
+    assert out["not_planned"] == [[0, "A2dense"], [1, "A3"]]
+    assert sp.run_comparison(sess) == {**out, "skipped": True, "not_planned": []}
+    assert sp.run_comparison(sess, seeds=[1]) == {**out, "skipped": True, "not_planned": [[1, "A3"]]}
+    assert sp.run_comparison(sess, seeds=[0])["not_planned"] == [[0, "A2dense"]]
+    every = clone(base, tmp_path / "every")  # the base run plans every arm for every seed
+    assert sp.run_comparison(every, seeds=[0, 1]) == {**done_runs["neox"].out, "skipped": True,
+                                                      "compare_json": str(every.paths.compare_json),
+                                                      "compare_npz": str(every.paths.compare_npz)}
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_covered_heads_and_the_f_of_their_heads_on_planted_gaps(done_runs, tmp_path, arch):
+    """Planted known answer for the neighbour comparison over the covered heads (preregistration,
+    section 6).  Seed 1 is seed 0 with the same neighbour sets except planted gaps, and query
+    head ``h0`` reads no dense block (no query block, and its key head 0 has no key block).
+    Draw 1: the key block of key head 1 lacks its set in seed 1, which uncovers every query head
+    that reads key head 1 (Qwen3: two).  Draw 2: the query block of head 2 lacks its set in seed
+    0.  Draw 3: seed 0 holds no set at all; only ``h0`` stays covered.  Over the covered heads the
+    two neighbour parts are the same, so F from the per-head sums is 1 there."""
+    sess = clone(done_runs[arch].sess, tmp_path)
+    g = sess.adapter.geometry
+    copy_seed(sess)
+    readers = {k: [h for h in range(g.n_q_heads) if g.q_to_k[h] == k] for k in range(g.n_k_heads)}
+    h0 = readers[0][-1]
+    arrays = block_file(sess, 0, "A2")
+    dense = {s: arrays[f"dense_mask_{s}"][0].copy() for s in "qk"}  # the primary definition comes first
+    for s in "qk":
+        dense[s][~dense[s].any(1), 0] = True  # every block non-empty ...
+    dense["q"][h0], dense["k"][0] = False, False  # ... except the two that head h0 would read
+    nb = {s: neighbour_sets(dense[s], 4, torch.Generator().manual_seed(6)) for s in "qk"}
+    assert all((nb[s].any(2) == dense[s].any(1)[None]).all() for s in "qk")  # a set for every block, every draw
+    for seed in (0, 1):
+        masks = {s: nb[s].copy() for s in "qk"}
+        if seed == 0:
+            masks["q"][2, 2] = False  # draw 2: the query block of head 2 lacks its set
+            masks["q"][3], masks["k"][3] = False, False  # draw 3: no set at all
+        else:
+            masks["k"][1, 1] = False  # draw 1: the key block of key head 1 lacks its set
+        for s in "qk":
+            arrays[f"dense_mask_{s}"][0], arrays[f"nb_mask_{s}"] = dense[s], masks[s]
+        save_block(sess, seed, "A2", arrays)
+    sp.run_comparison(sess, force=True)
+    rec, npz, _ = load_outputs(sess)
+    every = set(range(g.n_q_heads))
+    want = {0: every, 1: every - set(readers[1]), 2: every - {2}, 3: {h0}}
+    assert h0 not in readers[1] + [2] and len(readers[1]) == (2 if arch == "qwen" else 1)
+    rows = {r["draw"]: j for j, r in enumerate(rec["f_comparisons"]) if r["kind"] == "neighbors"}
+    assert sorted(rows) == [0, 1, 2, 3]
+    for draw, j in rows.items():
+        r, sums = rec["f_comparisons"][j], npz["f_sums_head"][j]
+        assert r["covered_heads"] == sorted(want[draw]), (draw, r["covered_heads"])
+        assert (sums[:, :, h0] == 0.0).all()  # a head that reads no dense block has no neighbour part
+        assert np.allclose(sums.sum(-1), npz["f_sums"][j].sum(1), rtol=1e-12, atol=0)
+        if draw < 3:  # the same parts in the covered heads: F = 1 there
+            assert f_over_heads(sums, r["covered_heads"]) == pytest.approx(1.0, abs=1e-9), draw
+        if draw in (1, 2):  # ... but not over every head
+            assert as_float(r["f"]) < 1.0 - 1e-6 and as_float(r["f"]) == pytest.approx(
+                f_over_heads(sums, every), rel=1e-12)
+    assert math.isnan(as_float(rec["f_comparisons"][rows[3]]["f"]))  # seed 0 holds no set: an empty part
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_the_split_of_f_does_not_follow_link_min_query_pos(done_runs, tmp_path, arch):
+    """The preregistration (section 5) splits F at query position 32; ``eval.link_min_query_pos``
+    (from where links and the extras count) does not move it.  Known answer with 16: the sums of
+    the dense parts (kind block) and of the full maps (kind block_full) of A2 in seeds 0 and 1,
+    the covariance formula as written on the pattern of the Hugging Face layer with the parts
+    from the explicit bilinear split in float64, split at 32 -- and not at 16.  Against the run
+    with 8: every sum of F -- both sides of the split and the per-head sums -- and every value of
+    F comes out bit for bit as before, while the extras, which centre from
+    ``link_min_query_pos`` on, change."""
+    done = done_runs[arch].sess
+    cfg = dataclasses.replace(done.cfg, eval=dataclasses.replace(done.cfg.eval, link_min_query_pos=16))
+    cfg.validate()
+    sess = dataclasses.replace(clone(done, tmp_path), cfg=cfg)
+    restamp(sess)
+    sp.run_comparison(sess, force=True)
+    (rec8, npz8, _), (rec16, npz16, _) = load_outputs(done), load_outputs(sess)
+    assert rec16["function_pass"]["min_query_pos"] == 16 and rec8["function_pass"]["min_query_pos"] == 8
+    assert rec16["f_split_pos"] == rec8["f_split_pos"] == F_SPLIT
+
+    g = sess.adapter.geometry
+    ids = sess.pool.eval_windows(0, n_docs=cfg.eval.block_docs)
+    x = sess.adapter.capture_x(sess.model, ids)
+    lib = LibraryPost(sess.model, g.layer)
+    p = eager_pattern(arch, ids, g.layer)
+    p = p / p.sum(-1, keepdim=True)
+    primary = [d[0] for d in definitions(cfg)].index("primary")
+    nothing = [torch.zeros(H, 2 * g.d_head, dtype=torch.bool) for H in (g.n_q_heads, g.n_k_heads)]
+    rows = f_rows(rec16)
+    for kind in ("block", "block_full"):
+        maps = []
+        for seed in (0, 1):
+            folded = load_folded(str(sess.paths.weights(seed, "A2")))[0]
+            masks = [torch.from_numpy(block_file(sess, seed, "A2")[f"dense_mask_{s}"][primary]) for s in "qk"]
+            full, part = reference_parts(lib, folded, x, *(masks if kind == "block" else nothing))
+            maps.append(part if kind == "block" else full)
+        got = npz16["f_sums"][rows.index((kind, None, None, "A2", 0, "A2", 1))].transpose(2, 0, 1)  # [N, 3, 2]
+        want = literal_f_sums(p, maps[0], maps[1], F_SPLIT)
+        scale = np.abs(want).max()
+        assert scale > 1e-2 and np.allclose(got, want, rtol=1e-4, atol=1e-6 * scale), kind
+        at_16 = literal_f_sums(p, maps[0], maps[1], 16)  # where the old code put the split
+        assert np.abs(at_16 - want).max() > 1e-2 * scale and not np.allclose(got, at_16, rtol=1e-4, atol=1e-6 * scale)
+    for key in ("f_sums", "f_sums_head"):
+        assert np.array_equal(npz16[key], npz8[key]), key
+    assert rec16["f_comparisons"] == rec8["f_comparisons"]
+    assert (npz8["f_sums"][:, 1:, :, :].min(axis=(0, 1, 3)) > 0).all()  # sums of squares on both sides of 32
+    assert rec16["records"] != rec8["records"]
 
 
 def test_f_does_not_depend_on_the_order_of_the_seeds(base_runs, done_runs, tmp_path):
@@ -1931,6 +2149,10 @@ def test_stored_comparison_stands_only_for_the_inputs_that_are_there(done_runs, 
     write_json(paths.compare_json, {k: v for k, v in stored.items() if k not in ("f_comparisons", "rejected")})
     mtime = paths.compare_json.stat().st_mtime_ns
     refused("without the function comparison F.*force=True")
+    # a result of a version without the per-head sums and the split at query position 32
+    write_json(paths.compare_json, {k: v for k, v in stored.items() if k != "f_split_pos"})
+    mtime = paths.compare_json.stat().st_mtime_ns
+    refused("without the per-head sums of F.*split at query position 32.*force=True")
     write_json(paths.compare_json, stored)
     mtime = paths.compare_json.stat().st_mtime_ns
     assert sp.run_comparison(sess) == {**out, "skipped": True}

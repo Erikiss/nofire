@@ -16,7 +16,8 @@ its pre-activation has unit variance on the calibration tokens, a native Q/K bia
 has one, the models of the source do not) is folded into the pre-activation, and, after
 everything above, the encoder of every side without pinning is re-expressed to read
 ``x - c`` with ``c`` the mean of the calibration inputs (``QKSide.set_center``: the
-thresholds absorb ``W c``; see the docstring of ``neurons`` for why).
+thresholds absorb ``W c``; see the docstring of ``neurons`` for why) -- unless the arm turns
+the centring off (``ArmSpec.center_inputs`` false; then both sides keep a zero centre).
 """
 
 from __future__ import annotations
@@ -233,12 +234,15 @@ def build_student(spec: ArmSpec, adapter: AttentionAdapter, basis: Basis | None,
     """Create and initialise the neuron layer of one arm.  Arms of the same seed share the
     ICA basis; their random parts are drawn from a generator derived from (seed, arm name).
 
-    When both sides are initialised (thresholds, identity, gains, dense path), every side
-    without pinning is centred on the mean of the calibration inputs
-    (``QKSide.set_center(x_calib.mean(0))``), which leaves the initial function as it is up
-    to float32 rounding.  Diagnostics per side (``q_``/``k_`` prefix): those of
-    :func:`init_side` and ``center_norm``, the L2 norm of the centre the side's encoder
-    subtracts (0 for a pinned side)."""
+    When both sides are initialised (thresholds, identity, gains, dense path) and
+    ``spec.center_inputs`` is true (the default), every side without pinning is centred on the
+    mean of the calibration inputs (``QKSide.set_center(x_calib.mean(0))``), which leaves the
+    initial function as it is up to float32 rounding.  With ``spec.center_inputs`` false
+    ``set_center`` is not called: both sides keep the zero centre of a new side and read ``x``
+    itself, everything else is built in the same way (the same generator draws).
+    Diagnostics per side (``q_``/``k_`` prefix): those of :func:`init_side` and
+    ``center_norm``, the L2 norm of the centre the side's encoder subtracts (0 for a pinned
+    side and for an arm without centring)."""
     import zlib
 
     student = QKNeurons(adapter.geometry, spec, pin_momentum=pin_momentum).to(x_calib.device)
@@ -250,7 +254,8 @@ def build_student(spec: ArmSpec, adapter: AttentionAdapter, basis: Basis | None,
     center = x_calib.mean(0)
     for which in ("q", "k"):
         side = student.side(which)
-        side.set_center(center)  # a no-op on a pinned side
+        if spec.center_inputs:
+            side.set_center(center)  # a no-op on a pinned side
         diag[f"{which}_center_norm"] = float(side.x_center.norm())
     student.train()
     return student, diag

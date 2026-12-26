@@ -1,17 +1,19 @@
 """The report of one experiment, built on CPU from the result files alone.
 
-:func:`run_report` ``(cfg, out_root, force=False)`` collects the result files
+:func:`run_report` ``(cfg, out_root, force=False, seeds=None)`` collects the result files
 (:func:`dauerfeuer.collect.collect`), applies the decision rule (``endpoints.analyse`` with
 ``eval.bootstrap_reps``, ``eval.bootstrap_reps_median`` and ``eval.bootstrap_seed``) when the
 design names a cap and a budget arm (otherwise the experiment is only described), and writes
-into ``RunPaths.report_dir``:
+into ``RunPaths.report_dir`` (a report on a subset of the seeds, prereg section 13, into its
+subdirectory ``seeds_<s1>_<s2>_...``):
 
     summary.json      everything machine-readable: ``analysis`` (the result of
                       ``endpoints.analyse``; None without a bundle), ``seed_criteria``
                       (:func:`seed_criteria`), ``tables``, ``pilot``, ``calibration``,
                       ``problems``, ``n_problems``, ``inputs`` (SHA-256 of every file read),
-                      ``config_sha256``, ``code_sha256`` (:func:`code_sha256`) and
-                      ``bootstrap``; no time stamp, so the same inputs give the same file
+                      ``config_sha256``, ``code_sha256`` (:func:`code_sha256`), ``seeds`` (the
+                      seeds the report covers, config order) and ``bootstrap``; no time
+                      stamp, so the same inputs give the same file
     bericht.md        the German report (:func:`render`), sections 1 to 11
     calibration.json  only for an experiment with ``design.reference`` (the calibration run):
                       the calibration check of ``collect`` (``gates.calibration_check`` plus the
@@ -51,7 +53,8 @@ MEASURE_NAME = {"KN": "KN (nächstes Token)", "KA": "KA (Attention)"}
 RANK_NAME = {"0": "0 (statischer Bias)"}
 # what a test key of a family means (the key without the prefix of its reading)
 TEST_MEANING = (
-    (re.compile(r"^DC_(q|k)$"), "E1: Kreditanteil der dichten Neuronen an allen starken Links, {0}-Seite"),
+    (re.compile(r"^DC_(q|k)$"), "E1: Kreditanteil der dichten Neuronen an den starken Links mit positiver Masse, "
+                                "{0}-Seite"),
     (re.compile(r"^L_(KN|KA)$"), "E2: Lücke KL(Deckel) − KL(Budget), {0}"),
     (re.compile(r"^l_(KN|KA)$"), "E2: Lücke relativ zu KL(Deckel), {0}"),
     (re.compile(r"^S_(KN|KA)$"), "E4: Schaden durch Entfernen des dichten Blocks (KL ohne Block − KL unverändert), {0}"),
@@ -69,30 +72,59 @@ TEST_MEANING = (
 NOT_PER_SEED = re.compile(r"^E5:")
 # German for the English wordings of the rule code that the report shows: the reasons of the
 # subspace state and of the neighbour specificity, the note of the start variant, the items of
-# the completeness check.  Any other text is shown as it is, marked as the rule code's wording.
+# the completeness check and the cuts that section 12 does not allow (endpoints.cuts_not_allowed).
+# Any other text is shown as it is, marked as the rule code's wording.
+_SEEDS = r"(\[[^\]]*\])"            # a list of seeds as the rule code writes it, e.g. [0, 1, 2]
 RULE_TEXT = (
     (re.compile(r"^no subspace comparison$"), "kein Vergleich der Funktion über Seeds"),
     (re.compile(r"^no neighbour draws$"), "keine Nachbarziehungen"),
     (re.compile(r"^no seed has a dense block$"), "kein Seed hat einen dichten Block"),
     (re.compile(r"^c\(σ\) is not defined in a seed with a dense block$"),
      "c(σ) ist in einem Seed mit dichtem Block nicht definiert"),
-    (re.compile(r"^the neighbour draws are not in the planned form$"), "die Nachbarziehungen haben nicht die geplante Form"),
-    (re.compile(r"^the residual damage of the dense blocks is unknown in a seed$"),
-     "der Restschaden der dichten Blöcke ist in einem Seed unbekannt"),
-    (re.compile(r"^removing the dense blocks does not raise the attention KL in some seed$"),
-     "das Entfernen der dichten Blöcke erhöht die Attention-KL in einem Seed nicht"),
+    (re.compile(r"^the neighbour draws per query head are missing or not in the planned form \((.+)\)$"),
+     "die Nachbarziehungen je Query-Head fehlen oder haben nicht die geplante Form ({0})"),
     (re.compile(r"^the share of the dense credit without comparison set is missing$"),
      "der Anteil des dichten Kredits ohne Vergleichsmenge fehlt"),
+    (re.compile(r"^the share of the damage without comparison set is missing$"),
+     "der Anteil des Schadens S_KA(nichts) ohne Vergleichsmenge fehlt"),
     (re.compile(r"^fewer than half of the planned draws count$"), "weniger als die Hälfte der geplanten Ziehungen zählt"),
     (re.compile(r"^no draw counts in some seed$"), "in einem Seed zählt keine Ziehung"),
     (re.compile(r"^blocks with more than half of the dense credit have no comparison set$"),
      "Blöcke mit mehr als der Hälfte des dichten Kredits haben keine Vergleichsmenge"),
+    (re.compile(r"^blocks without comparison set carry more than half of the damage S_KA\(nichts\)$"),
+     "Blöcke ohne Vergleichsmenge tragen mehr als die Hälfte des Schadens S_KA(nichts)"),
     (re.compile(r"^(\S+) does not hold budget parity$"),
      "{0} hält die Budget-Parität nicht ein: die Variante gilt als gelaufen, ohne zu widersprechen"),
     (re.compile(r"^(\S+) did not run$"), "{0} ist nicht gelaufen"),
     (re.compile(r"^(\S+) ran with the seeds (\[.*\]), not (\[.*\])$"), "{0} lief mit den Seeds {1}, nicht mit {2}"),
     (re.compile(r"^(\S+): KL (KN|KA), reading (\S+)$"), "{0}: KL {1} der Lesart {2} fehlt"),
     (re.compile(r"^the design has (\d+) seeds, the bundle (\d+)$"), "das Design hat {0} Seeds, das Bündel {1}"),
+    (re.compile(r"^(\S+) has no arm in the configuration; section 12 never cuts it$"),
+     "{0} hat keinen Arm in der Konfiguration; Abschnitt 12 kürzt diese Rolle nie"),
+    (re.compile(r"^(\S+) \((\S+)\) is not in the plan; section 12 never cuts it$"),
+     "{0} ({1}) steht nicht im Plan; Abschnitt 12 kürzt diesen Arm nie"),
+    (re.compile(rf"^(\S+) \((\S+)\) is planned for the seeds {_SEEDS}, not for every seed {_SEEDS}; section 12 never "
+                r"cuts it$"),
+     "{0} ({1}) ist für die Seeds {2} geplant, nicht für jeden Seed {3}; Abschnitt 12 kürzt diesen Arm nie"),
+    (re.compile(r"^(\S+) has no arm in the configuration; section 12 cuts it only to one seed$"),
+     "{0} hat keinen Arm in der Konfiguration; Abschnitt 12 kürzt diese Rolle nur auf einen Seed"),
+    (re.compile(r"^(\S+) \((\S+)\) is not in the plan; section 12 cuts it only to one seed$"),
+     "{0} ({1}) steht nicht im Plan; Abschnitt 12 kürzt diesen Arm nur auf einen Seed"),
+    (re.compile(rf"^(\S+) and (\S+) are planned for the seeds {_SEEDS} and {_SEEDS}; section 12 plans both for every "
+                r"seed or cuts both to the same single seed$"),
+     "{0} und {1} sind für die Seeds {2} und {3} geplant; Abschnitt 12 plant beide für jeden Seed oder kürzt beide "
+     "auf denselben einen Seed"),
+    (re.compile(r"^the ranks 2 and 4 are cut in part: (\[.*\]) not in the plan, (\[.*\]) in it; section 12 cuts the "
+                r"four arms only together, so the ranks of the arms not in the plan did not run$"),
+     "die Ränge 2 und 4 sind zum Teil gekürzt: {0} nicht im Plan, {1} im Plan; Abschnitt 12 kürzt die vier Arme nur "
+     "zusammen, die Ränge der Arme außerhalb des Plans sind also nicht gelaufen"),
+    (re.compile(rf"^(\S+) is planned for the seeds {_SEEDS}, not for every seed {_SEEDS}; section 12 cuts no seed of "
+                r"it$"),
+     "{0} ist für die Seeds {1} geplant, nicht für jeden Seed {2}; Abschnitt 12 kürzt keinen Seed dieses Arms"),
+    (re.compile(r"^the ranks 2 and 4 are cut, but (.+) and (.+) are not cut to one seed; section 12 cuts in this "
+                r"order$"),
+     "die Ränge 2 und 4 sind gekürzt, {0} und {1} aber nicht auf einen Seed; Abschnitt 12 kürzt in dieser "
+     "Reihenfolge (zuerst das 5 %-Paar auf einen Seed)"),
 )
 
 
@@ -184,13 +216,20 @@ def interval(t: dict) -> str:
 
 
 def rule_text(text: str) -> str:
-    """German for an English wording of the rule code (:data:`RULE_TEXT`); any other text as it
-    is, in quotes and marked "(Wortlaut des Regelcodes)"."""
+    """German for an English wording of the rule code (:data:`RULE_TEXT`; a role without arm,
+    "(no arm)" in the rule code, as "(kein Arm)"); any other text as it is, in quotes and marked
+    "(Wortlaut des Regelcodes)"."""
     for pattern, german in RULE_TEXT:
         hit = pattern.match(text)
         if hit:
-            return german.format(*hit.groups())
+            return german.format(*[g.replace(" (no arm)", " (kein Arm)") for g in hit.groups()])
     return f"„{text}“ (Wortlaut des Regelcodes)"
+
+
+def cut_items(items: list[str]) -> list[str]:
+    """The cuts that section 12 does not allow (``plan["not_allowed"]``, the rule code's English
+    items) in German (:func:`rule_text`), each in quotes: an item may hold a "; " itself."""
+    return [t if t.startswith("„") else f"„{t}“" for t in map(rule_text, items)]
 
 
 def established(t: dict) -> str:
@@ -263,14 +302,21 @@ def seed_criteria(bundle: dict | None) -> list[dict]:
 
 
 # ============================================================================ sections
-def _head(cfg: ExperimentCfg, col: dict) -> list[str]:
+def _head(cfg: ExperimentCfg, col: dict, subset: list[int] | None = None) -> list[str]:
     prov = col["tables"]["provenance"]
     model = f"`{cfg.model.name}`" + (f", Revision `{cfg.model.revision}`" if cfg.model.revision else "")
+    every = ", ".join(str(s) for s in cfg.seeds)
+    seeds = (f"- Seeds: {every}" if subset is None else
+             f"- Seeds: **nur {', '.join(map(str, subset))} von {every}** (Teilmenge nach Abschnitt 13: die zuerst "
+             f"gelaufenen Seeds werden vorab ausgewertet, `dauerfeuer report --seeds {','.join(map(str, subset))}`; "
+             "jeder Arm gilt als für seine geplanten Seeds unter diesen geplant; ob eine Kürzung nach Abschnitt 12 "
+             "erlaubt ist, wird am Plan der ganzen Konfiguration geprüft; der vollständige Bericht steht in "
+             "`report/`)")
     lines = ["## 1. Kopf", "",
              f"- Experiment: `{cfg.name}`",
              f"- Konfiguration (SHA-256): `{collect.config_sha256(cfg)}`",
              f"- Modell: {model}, ersetzte Schicht {cfg.model.layer}",
-             f"- Seeds: {', '.join(str(s) for s in cfg.seeds)}"]
+             seeds]
     if prov["n_files"] == 0:
         lines.append("- Code und Datum: keine Ergebnisdatei mit Herkunftsangabe gelesen")
     else:
@@ -291,19 +337,45 @@ def _head(cfg: ExperimentCfg, col: dict) -> list[str]:
     return lines + [""]
 
 
+# the heading of section 2 and the sentence under it by ``design.kind`` (None: a design built in
+# code without a kind, which is not the main grid either)
+KIND_HEADING = {
+    "main_grid": ("", None),
+    "exploratory": (" (Explorativ (Abschnitt 9): kein Urteil im Sinn der Präregistrierung)",
+                    "Dieses Experiment ist explorativ (Abschnitt 9; design.kind exploratory): die Regel wird angewandt, "
+                    "ihr Ergebnis ist kein Urteil im Sinn der Präregistrierung."),
+    "smoke": (" (Funktionstest der Regel, kein Befund)",
+              "Dieses Experiment ist der Funktionstest (design.kind smoke): ein Urteil hier prüft nur, dass die Regel "
+              "läuft, und ist kein Befund."),
+    "calibration": (" (Funktionstest der Regel, kein Befund)",
+                    "Dieses Experiment ist die Kalibrierung (design.kind calibration), nicht das Hauptraster: ein Urteil "
+                    "hier prüft nur, dass die Regel läuft, und ist kein Befund."),
+    None: (" (Funktionstest der Regel, kein Befund)",
+           "Das Design nennt keine Art (design.kind) und ist damit nicht das Hauptraster: ein Urteil hier prüft nur, "
+           "dass die Regel läuft, und ist kein Befund."),
+}
+
+
 def _verdict(cfg: ExperimentCfg, res: dict | None) -> list[str]:
-    main_grid = cfg.design.calibration is not None
-    lines = ["## 2. Urteil" + ("" if main_grid else " (Funktionstest der Regel, kein Befund)"), ""]
-    if not main_grid:
-        lines += ["Dieses Experiment ist nicht das Hauptraster (das Design nennt kein Kalibrierungsexperiment): ein "
-                  "Urteil hier prüft nur, dass die Regel läuft, und ist kein Befund.", ""]
+    suffix, sentence = KIND_HEADING[cfg.design.kind]
+    lines = ["## 2. Urteil" + suffix, ""]
+    if sentence:
+        lines += [sentence, ""]
     if res is None:
         return lines + not_run("das Design nennt nicht Deckel- und Budget-Arm; das Experiment wird nur beschrieben")
     lines += [f"**Urteil: {res['verdict_label']}**", ""]
-    if res["reasons"]:
-        lines += ["Gründe:", "", *[f"- {r}" for r in res["reasons"]], ""]
+    reasons = list(res["reasons"])
+    not_allowed = (res.get("plan") or {}).get("not_allowed") or []
+    if not_allowed:
+        # the reason "Kürzung außerhalb von Abschnitt 12: ..." joins the rule code's items
+        # (endpoints.cut_not_allowed); they are shown in German
+        cut = endpoints.CUT_NOT_ALLOWED + "; ".join(not_allowed)
+        reasons = [endpoints.CUT_NOT_ALLOWED + "; ".join(cut_items(not_allowed)) if r == cut else r for r in reasons]
+    if reasons:
+        lines += ["Gründe:", "", *[f"- {r}" for r in reasons], ""]
     if res["rests_on"]:
         lines += ["Beruht auf: " + "; ".join(verdict.LABELS.get(c, c) for c in res["rests_on"]) + ".", ""]
+    lines += _refuted_without_weight(res)
     lines += _contradictions(res)
     if res["notes"]:
         lines += ["Ausgelöste vorab festgelegte Vorbehalte (sie ändern das Urteil nicht):", "",
@@ -317,12 +389,43 @@ def _verdict(cfg: ExperimentCfg, res: dict | None) -> list[str]:
               f"{fmt(b['reps_median'])}; Startwert {fmt(b['seed'])}.", ""]
     plan = res.get("plan") or {}
     if plan:
-        not_allowed = plan.get("not_allowed")
-        lines += [f"Kürzungen aus der Konfiguration gelesen: {fmt(plan.get('from_configuration'))}; gekürzte Ränge: "
-                  f"{fmt(plan.get('ranks_cut'))}; nicht erlaubte Kürzungen: "
-                  f"{fmt(not_allowed if not_allowed is None else [rule_text(x) for x in not_allowed])}; geplant, "
-                  f"aber ohne Ergebnis: {fmt(plan.get('without_results'))}.", ""]
+        without = f"geplant, aber ohne Ergebnis: {fmt(plan.get('without_results'))}."
+        if not plan.get("main_grid"):
+            lines += [f"Kürzungen: Abschnitt 12 gilt nicht (kein Hauptraster); {without}", ""]
+        else:
+            not_allowed = plan.get("not_allowed")
+            lines += [f"Kürzungen aus der Konfiguration gelesen: {fmt(plan.get('from_configuration'))}; 5 %-Paar mit "
+                      f"einem Seed: {fmt(plan.get('one_seed_pair'))}; gekürzte Ränge: {fmt(plan.get('ranks_cut'))}; "
+                      f"nicht erlaubte Kürzungen: "
+                      f"{fmt(not_allowed if not_allowed is None else cut_items(not_allowed))}; {without}", ""]
     return lines
+
+
+def _refuted_without_weight(res: dict) -> list[str]:
+    """Rule 7(c) of the report: when the verdict is "nicht entscheidbar" because a variant did not
+    run (rule 2 of section 7) or a cut outside section 12 stands in the configuration, the
+    conditions refuted in the main analysis are named as refuted, with the sentence that they do
+    not carry the verdict and why.  Not with a measuring chain that is not intact (a check of
+    ``res["chain"]`` not passed, rule 1 of section 7, which comes first): then nothing is
+    established, and the reasons say "Messkette: ..."."""
+    if res["verdict"] != verdict.UNDECIDED:
+        return []
+    if any(res["chain"].get(k) != stats.PASS for k in verdict.CHAIN):
+        return []
+    refuted = [verdict.LABELS.get(c, c) for c, st in res["conditions"].items() if st == stats.FAIL]
+    if not refuted:
+        return []
+    why = []
+    if any(r.startswith(endpoints.CUT_NOT_ALLOWED) for r in res["reasons"]):
+        why.append("eine Kürzung, die Abschnitt 12 nicht erlaubt, steht in der Konfiguration, und dann ist das Urteil "
+                   "nicht entscheidbar (Abschnitt 12)")
+    if any(r.startswith("Variante nicht gelaufen: ") for r in res["reasons"]):
+        why.append("eine Variante aus Abschnitt 6 ist nicht gelaufen, und dann ist das Urteil nicht entscheidbar "
+                   "(Abschnitt 7, Regel 2), auch wenn eine Bedingung widerlegt ist")
+    if not why:
+        return []
+    return [f"Widerlegt in der Hauptanalyse: {'; '.join(refuted)}. Diese Widerlegung trägt das Urteil nicht: "
+            + "; ".join(why) + ".", ""]
 
 
 def _contradictions(res: dict) -> list[str]:
@@ -373,9 +476,9 @@ def _chain(res: dict | None, col: dict) -> list[str]:
         rows += [[f"`{arm}`", seed, SIDE_NAME[side], credit[i, j], over[i, j]]
                  for i, seed in enumerate(seeds) for j, side in enumerate(collect.SIDES)]
     lines += [f"Zahlen hinter „der Deckel hält“ (Grenzen {fmt(endpoints.CHAIN_LIMITS['cap_dense_credit'])} und "
-              f"{fmt(endpoints.CHAIN_LIMITS['cap_frac_over'])}): Kreditanteil der dichten Neuronen an allen starken Links "
-              "und Anteil der Neuronen über dem 1,15-Fachen des Deckels auf dem zurückgehaltenen Strom, je Arm mit "
-              "Deckel, Seed und Seite:", ""]
+              f"{fmt(endpoints.CHAIN_LIMITS['cap_frac_over'])}): Kreditanteil der dichten Neuronen an den starken Links "
+              "mit positiver Masse der Seite und Anteil der Neuronen über dem 1,15-Fachen des Deckels auf dem "
+              "zurückgehaltenen Strom, je Arm mit Deckel, Seed und Seite:", ""]
     lines += table(["Arm", "Seed", "Seite", "Kreditanteil dicht", "Anteil über 1,15 × Deckel"], rows,
                    "kein Arm mit Deckel und allen Seeds gelesen")
     reasons = col["tables"]["data_check"]["reasons"]
@@ -458,8 +561,14 @@ def _endpoints(res: dict | None, crit: list[dict]) -> list[str]:
             elif isinstance(v, dict):
                 rows += [[f"`{part}`", f"Rang {key}, {pair}", w.get("value"), interval(w)]
                          for pair, w in v.items() if isinstance(w, dict)]
+    # per neighbour draw (in draw order) F of the neighbours and F of the block over the heads
+    # covered in that draw in both seeds; "–": the draw has no value
     for pair, v in (sub.get("neighbors") or {}).items():
-        rows.append(["`neighbors`", pair, v, "–"])
+        if v is None:
+            rows.append(["`neighbors`", pair, None, "–"])
+            continue
+        for part, label in (("nb", "Nachbarn"), ("block", "Block, dieselben Heads")):
+            rows.append([f"`neighbors` ({label})", pair, [None if d is None else d[part] for d in v], "–"])
     lines += table(["Vergleich", "Paar", "F", "Intervall"], rows, "kein F berechnet")
     flags = {k: sub.get(k) for k in ("block_same", "path_same", "block_above_neighbors", "block_other", "path_other")}
     return lines + ["Teilbefunde: " + "; ".join(f"`{k}` {fmt(v)}" for k, v in flags.items()), ""]
@@ -472,20 +581,27 @@ def _neighbors(res: dict | None, col: dict, bundle: dict | None) -> list[str]:
         lines += [f"Ist „ersetzbar“ eine Eigenschaft der dichten Neuronen? spezifisch: {fmt(nb.get('specific'))}; "
                   f"prüfbar: {fmt(nb.get('testable'))}" + (f", Grund: {rule_text(nb['reason'])}" if nb.get("reason") else "")
                   + f"; gezählte Ziehungen {fmt(nb.get('n_counting'))} von geplant {fmt(nb.get('n_draws'))} "
-                  f"(gespeichert {fmt(nb.get('n_draws_stored'))}); Anteil höchstens so gut wie der Block: gepoolt "
-                  f"{fmt(nb.get('pooled_share'))}, schlechtester Seed {fmt(nb.get('worst_seed_share'))}.", ""]
+                  f"(gespeichert {fmt(nb.get('n_draws_stored'))}); Anteil mit Restschaden ρ_KA höchstens so groß wie "
+                  f"der der dichten Blöcke in denselben Heads (Nachbarn mindestens so gut ersetzbar): gepoolt "
+                  f"{fmt(nb.get('pooled_share'))}, schlechtester Seed "
+                  f"{fmt(nb.get('worst_seed_share'))}; Anteil ohne Vergleichsmenge je Seed: am dichten Kredit "
+                  f"{fmt(nb.get('uncovered_share'))}, am Schaden S_KA(nichts) {fmt(nb.get('uncovered_damage_share'))}.",
+                  ""]
         seeds = (bundle or {}).get("arms", {}).get((bundle or {}).get("design", {}).get("budget"), {}).get("seeds")
         rows = [[p["seed_index"] if seeds is None else seeds[p["seed_index"]], p["counting"], p["at_most_block"],
-                 p["share"], p["rho_block"]] for p in nb.get("per_seed") or []]
-        lines += table(["Seed", "gezählte Ziehungen", "höchstens so gut wie der Block", "Anteil",
-                        "Restschaden des Blocks (relativ)"], rows, "keine Ziehung ausgewertet")
+                 p["share"], p["rho_dense_mean"]] for p in nb.get("per_seed") or []]
+        lines += table(["Seed", "gezählte Ziehungen", "mit Restschaden ρ_KA höchstens so groß wie der der dichten Blöcke",
+                        "Anteil", "ρ_D der dichten Blöcke (Mittel über die gezählten Ziehungen)"], rows,
+                       "keine Ziehung ausgewertet")
     elif res is not None:
         lines += not_run("die Regel hat die Nachbarn nicht ausgewertet")
     tab = col["tables"]["neighbors"]
-    keys = ("n_draws", "target_ratio", "uncovered_share", "matched_frac", "n_draws_fully_matched", "credit_ratio_mean",
-            "n_zero_credit_mean", "n_draws_logits")
-    lines += ["Aus der Zerlegung des Budget-Arms (`target_ratio`: Zielverhältnis der Vergleichsmengen, "
-              "`uncovered_share`: Anteil des dichten Kredits ohne Vergleichsmenge):", ""]
+    keys = ("n_draws", "target_ratio", "uncovered_share", "uncovered_damage_share", "uncovered_blocks", "matched_frac",
+            "n_draws_fully_matched", "credit_ratio_mean", "n_zero_credit_mean", "n_draws_logits")
+    lines += ["Aus der Zerlegung des Budget-Arms (`target_ratio`: Zielverhältnis der Vergleichsmengen; "
+              "`uncovered_share`, `uncovered_damage_share`: Anteil des dichten Kredits und des Schadens S_KA(nichts) "
+              "ohne Vergleichsmenge; `uncovered_blocks`: die Blöcke ohne Vergleichsmenge (Heads je Seite); "
+              "`credit_ratio_mean`: mittleres erreichtes Credit-Verhältnis je Block):", ""]
     return lines + table(["Seed", *[f"`{k}`" for k in keys]], [[s, *[v.get(k) for k in keys]] for s, v in tab.items()],
                          "keine Zerlegung des Budget-Arms gelesen")
 
@@ -531,16 +647,27 @@ def _controls(res: dict | None, col: dict, bundle: dict | None) -> list[str]:
     else:
         lines += ["Geglättete Lücke des Trainingsziels zwischen Deckel- und Budget-Arm (Mittel über die Seeds): "
                   f"bei 75 % der Schritte {fmt(gap.get('gap_75'))}, am Ende {fmt(gap.get('gap_end'))}.", ""]
-    lines += ["### Paar oder Gleichlauf", ""]
+    lines += ["### Paar oder Gleichlauf", "",
+              "Zufallswert gegeben die Query-Seite: Wahrscheinlichkeit des Urteils „gemeinsamer Kontext“, wenn das "
+              "Key-Neuron in den Kopien, in denen das Query-Neuron feuert, unabhängig mit seiner Rate feuerte; daneben "
+              "der Zufallswert bei Unabhängigkeit beider Neuronen (Mittel über die klassifizierten Links). Ohne Urteil "
+              "bleiben Links ohne Paar, Selbst-Links (s = t) und Links, deren Key-Neuron an s nicht feuert.", ""]
     rows = []
     for arm, per_seed in tab["paircheck"].items():
         for seed, v in per_seed.items():
             if "stale" in v:
-                rows.append([f"`{arm}`", seed, "veraltet: " + ", ".join(v["stale"]), "–", "–", "–"])
+                rows.append([f"`{arm}`", seed, "veraltet: " + ", ".join(v["stale"]), *["–"] * 9])
             else:
-                rows.append([f"`{arm}`", seed, v.get("n_classified"), v.get("frac_shared_context"), v.get("by_class"),
+                ex = v.get("excluded") or {}
+                rows.append([f"`{arm}`", seed, v.get("n_links"), v.get("n_classified"), v.get("mean_chance_given_query"),
+                             v.get("mean_chance"), v.get("frac_shared_context"),
+                             f"ohne Paar {fmt(ex.get('no_pair'))}; Selbst-Link {fmt(ex.get('self_link'))}; Key stumm "
+                             f"{fmt(ex.get('key_silent'))}",
+                             v.get("n_links_per_head"), v.get("n_classified_per_head"), v.get("by_class"),
                              v.get("known_answer")])
-    lines += table(["Arm", "Seed", "klassifiziert", "Anteil gemeinsamer Kontext", "nach Klasse", "bekannte Antwort"],
+    lines += table(["Arm", "Seed", "untersuchte Links", "klassifiziert", "Zufallswert gegeben die Query-Seite",
+                    "Zufallswert bei Unabhängigkeit", "Anteil gemeinsamer Kontext", "ohne Urteil",
+                    "Links je Head", "klassifiziert je Head", "nach Klasse", "bekannte Antwort"],
                    rows, "keine Datei dieser Kontrolle gelesen")
     lines += ["### Rauschboden", ""]
     noise = ((res or {}).get("chain_details") or {}).get("noise_floor") or {}
@@ -601,14 +728,16 @@ def _arms(cfg: ExperimentCfg, col: dict) -> list[str]:
                 continue
             cr, side = row["credit"], row["credit_side"]
             rows.append([f"`{name}`", seed, row["n_parameters"], cr.get("cancellation_median"), cr.get("n80_pos_median"),
-                         cr.get("pair_share_ratio"), side["q"]["dense_credit_all_links"],
-                         side["k"]["dense_credit_all_links"], side["q"].get("top10_share"), side["k"].get("top10_share"),
+                         cr.get("pair_share_ratio"), side["q"]["dense_credit_positive_mass"],
+                         side["k"]["dense_credit_positive_mass"], side["q"]["n_links_no_mass"],
+                         side["k"]["n_links_no_mass"], side["q"].get("top10_share"), side["k"].get("top10_share"),
                          {SIDE_NAME[s]: (row["heldout_rates"][s] or {}).get("n_dense") for s in collect.SIDES}])
-    lines += ["Credit je Seed (Mediane über die starken Links; Kreditanteil der dichten Neuronen an allen starken "
-              "Links; dichte Neuronen auf dem zurückgehaltenen Strom):", ""]
+    lines += ["Credit je Seed (Mediane über die starken Links; Kreditanteil der dichten Neuronen an den starken Links "
+              "mit positiver Masse der Seite; Links ohne positive Masse je Seite, die für den Kredit nicht mitzählen; "
+              "dichte Neuronen auf dem zurückgehaltenen Strom):", ""]
     lines += table(["Arm", "Seed", "Parameter", "Auslöschung", "n80", "Paaranteil", "dichter Kredit Query",
-                    "dichter Kredit Key", "Top-10 Query", "Top-10 Key", "dichte Neuronen"], rows,
-                   "kein Arm mit ReLU-Neuronen gelesen")
+                    "dichter Kredit Key", "Links ohne Masse Query", "Links ohne Masse Key", "Top-10 Query",
+                    "Top-10 Key", "dichte Neuronen"], rows, "kein Arm mit ReLU-Neuronen gelesen")
     rows = []
     for arm, per_def in tab["blocks"].items():
         for name, per_seed in per_def.items():
@@ -767,11 +896,12 @@ def _missing(col: dict, res: dict | None) -> list[str]:
     return lines + [""]
 
 
-def render(cfg: ExperimentCfg, col: dict, res: dict | None, crit: list[dict]) -> str:
+def render(cfg: ExperimentCfg, col: dict, res: dict | None, crit: list[dict], subset: list[int] | None = None) -> str:
     """bericht.md: sections 1 to 11 in the order of the specification; a section or table
-    without its inputs says "nicht gelaufen" and why."""
-    lines = [f"# Bericht: {cfg.name}", ""]
-    lines += _head(cfg, col)
+    without its inputs says "nicht gelaufen" and why.  ``subset``: the seeds of a report on a
+    subset of the config's seeds (None: the full report)."""
+    lines = [f"# Bericht: {cfg.name}" + ("" if subset is None else f" (Seeds {', '.join(map(str, subset))})"), ""]
+    lines += _head(cfg, col, subset)
     lines += _verdict(cfg, res)
     lines += _chain(res, col)
     lines += _conditions(res)
@@ -795,15 +925,24 @@ def code_sha256() -> str:
     return h.hexdigest()
 
 
-def run_report(cfg: ExperimentCfg, out_root: str | os.PathLike, force: bool = False) -> dict:
+def run_report(cfg: ExperimentCfg, out_root: str | os.PathLike, force: bool = False,
+               seeds: list[int] | None = None) -> dict:
     """Collect, analyse and write the report of ``cfg`` (module docstring).  Returns
     ``{"report_dir", "verdict", "verdict_label", "n_problems", "skipped", "files"}``; verdict and
     label are None without a bundle, ``n_problems`` counts the problems of ``collect`` and the
-    input problems of the rule."""
+    input problems of the rule.  ``seeds``: a subset of the config's seeds (prereg section 13,
+    the seeds that ran first): the report covers only these (``collect.collect(..., seeds=)``)
+    and is written to ``report/seeds_<s1>_<s2>_...`` (seeds in config order); the full report
+    stays in ``report/``.  ``seeds`` naming every seed of the config is the full report.
+    summary.json records the seeds the report covers under ``seeds``."""
+    chosen = collect.subset_seeds(cfg, seeds)
+    subset = None if chosen == collect.subset_seeds(cfg, None) else chosen
     rdir = RunPaths.make(out_root, cfg.name).report_dir
-    col = collect.collect(cfg, out_root)
+    if subset is not None:
+        rdir = rdir / ("seeds_" + "_".join(str(s) for s in subset))
+    col = collect.collect(cfg, out_root, seeds=subset)
     key = collect.jsonable({"config_sha256": collect.config_sha256(cfg), "code_sha256": code_sha256(),
-                            "inputs": col["inputs"]})
+                            "inputs": col["inputs"], "seeds": chosen})
     outputs = list(OUTPUTS) + (["calibration.json"] if cfg.design.reference else [])
     if not force and all((rdir / name).exists() for name in outputs):
         try:
@@ -824,7 +963,7 @@ def run_report(cfg: ExperimentCfg, out_root: str | os.PathLike, force: bool = Fa
     n_problems = len(col["problems"]) + len((res or {}).get("input_problems") or [])
     if cfg.design.reference:
         collect.write_json(rdir / "calibration.json", col["calibration"])
-    collect.write_text(rdir / "bericht.md", render(cfg, col, res, crit))
+    collect.write_text(rdir / "bericht.md", render(cfg, col, res, crit, subset=subset))
     collect.write_json(rdir / "summary.json", {
         **key, "experiment": cfg.name, "n_problems": n_problems,
         "bootstrap": {"reps": int(ev.bootstrap_reps), "reps_median": int(ev.bootstrap_reps_median),

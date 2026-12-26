@@ -16,6 +16,8 @@ The pilot trains short arms on a grid of settings (learning-rate factor x hinge 
     stage 2   one budget arm per setting, all with the budget of the cap arm chosen in stage 1,
               plus one path arm and one capacity control at the chosen setting
                                                                       -> rules 2, 4 and 5
+              (rule 2: budget parity, and the budget used: at least 95 % of the cap arm's
+              active neurons per token on each side)
     then      the chosen cap arm and the chosen linear arm are measured on the evaluation
               documents                                               -> rule 6
 """
@@ -34,6 +36,7 @@ EXTEND_COEF = {1.0: 0.1, 100.0: 1000.0}
 
 CAP_FRAC_OVER = 0.01          # at most 1 % of the neurons above 1.15 x cap on the held-out stream
 ACTIVE_RATIO_STREAM = 1.02    # budget arm: at most 102 % of the cap arm's active neurons per token, per side
+ACTIVE_RATIO_STREAM_MIN = 0.95  # ... and at least 95 % of them: it uses its budget (as in E2, endpoints.BUDGET_USED)
 HEAD_RATIO = 1.10             # budget arm: at most 110 % of its budget per head and side
 OBJECTIVE_SLACK = 1.05        # path arm / capacity control: at most 5 % above the cap arm's objective
 LINEAR_REL = 0.10             # the linear arm reaches at most 10 % of the cap arm's KL
@@ -80,11 +83,17 @@ def cap_holds(arm: dict) -> bool:
 
 
 def parity_holds(arm: dict) -> bool:
-    """Rule 2: the two stream criteria of budget parity against the chosen cap arm; holds only if
-    both are known (present, not empty, finite)."""
+    """Rule 2: the budget arm keeps budget parity against the chosen cap arm and uses its budget,
+    on the held-out stream.  ``active_ratio_stream`` (active neurons per token of the budget arm
+    over those of the cap arm, one number or one per side) lies in
+    [``ACTIVE_RATIO_STREAM_MIN``, ``ACTIVE_RATIO_STREAM``] = [0.95, 1.02] everywhere, and
+    ``head_ratio_max`` (the largest mean rate of a head over its budget, one number or one per
+    side) is at most ``HEAD_RATIO`` = 1.10 everywhere.  Holds only if both are known (present,
+    not empty, finite)."""
     stream, head = _values(arm.get("active_ratio_stream")), _values(arm.get("head_ratio_max"))
     return bool(stream is not None and head is not None
-                and np.all(stream <= ACTIVE_RATIO_STREAM) and np.all(head <= HEAD_RATIO))
+                and np.all(stream >= ACTIVE_RATIO_STREAM_MIN) and np.all(stream <= ACTIVE_RATIO_STREAM)
+                and np.all(head <= HEAD_RATIO))
 
 
 def _rank(a: dict) -> tuple:
