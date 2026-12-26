@@ -846,10 +846,10 @@ gelaufen, nicht gekürzt. Nach einer Kürzung
 meinen „jeder gelaufene Pfad-Arm“ und „jeder gelaufene Rang“ die übrigen. Reicht das auch
 dann nicht, entscheidet Erik. Jede spätere Kürzung ist eine Abweichung.
 
-Eine Kürzung, die diese Regeln nicht erlauben, nimmt der Code nicht an: ein Arm, der nie
-gekürzt wird, fehlt; von den Rängen 2 und 4 ist nur ein Teil gekürzt; Kürzung 2 ohne
-Kürzung 1; A1c5 und A2c5 auf zwei verschiedene Seeds. Steht sie trotzdem in der
-Konfiguration, ist das Urteil nicht entscheidbar.
+Eine Kürzung, die diese Regeln nicht erlauben, nimmt der Code nicht an, zum Beispiel: Ein
+Arm fehlt, der nie gekürzt wird; von den Rängen 2 und 4 ist nur ein Teil gekürzt; Kürzung 2
+kommt ohne Kürzung 1; A1c5 und A2c5 laufen nicht auf denselben Seeds. Steht eine solche
+Kürzung trotzdem in der Konfiguration, ist das Urteil nicht entscheidbar.
 
 Divergiert das Training eines Arms (Verlust oder Gradient nicht endlich), trainieren die
 übrigen Arme seiner Phase zu Ende, und der Lauf hält an; Erik entscheidet. Ein Arm ohne
@@ -862,7 +862,7 @@ Entscheidung gilt die Vorgabe.
 
 | Punkt | Vorgabe | Alternative |
 |---|---|---|
-| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. Die Konfiguration plant dann von Anfang an fünf Seeds; zuerst laufen 0 bis 2 (`dauerfeuer run-all --seeds 0,1,2`), ausgewertet mit `dauerfeuer report --seeds 0,1,2`. Die Kürzungen nach Abschnitt 12 gelten für alle fünf Seeds und richten sich nach der Hochrechnung für die ersten drei. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 6 % ohne und 5 % mit gemeinsamem Anteil der Arme eines Seeds; dieselben Experimente mit ihren ersten drei Seeds: 1 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. Bei wahrer Hypothese stieg die Ja-Rate bei τ = 5 % mit fünf Seeds von 20 auf 56 % ohne und von 9 auf 13 % mit gemeinsamem Anteil (Abschnitt 14). |
+| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. Die Konfiguration plant dann von Anfang an fünf Seeds; zuerst laufen 0 bis 2 (`dauerfeuer run-all --seeds 0,1,2`), ausgewertet mit `dauerfeuer report --seeds 0,1,2`. Ob gekürzt wird (Abschnitt 12), entscheidet die Hochrechnung für die Seeds 0 bis 2; eine Kürzung gilt für alle fünf Seeds. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 6 % ohne und 5 % mit gemeinsamem Anteil der Arme eines Seeds; dieselben Experimente mit ihren ersten drei Seeds: 1 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. Bei wahrer Hypothese stieg die Ja-Rate bei τ = 5 % mit fünf Seeds von 20 auf 56 % ohne und von 9 auf 13 % mit gemeinsamem Anteil (Abschnitt 14). |
 | Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken: Bei einer Seed-Streuung von 5 % von KL(A1) mit gemeinsamem Anteil kam die Simulation bei wahrer Hypothese mit fünf Seeds auf 56 statt 13 % Ja, mit drei Seeds auf 23 statt 9 %. Fällt A2 in einem von fünf Seeds aus, steigt das Risiko eines falschen Ja dafür von 5 auf 14 % (Abschnitt 14). |
 | Kleinster relevanter Effekt | Eine belegte Lücke unter 10 % ist ein Nein. | Wortlaut: Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10“ in der Zeile „erfüllt“, und „widerlegt“ verlangt zusätzlich, dass die Zeile „erfüllt“ nicht gilt. |
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor; ihr Anteil am dichten Credit und am Schaden S_KA(nichts) steht als Vorbehalt neben einem Ja. |
