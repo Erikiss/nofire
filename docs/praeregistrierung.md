@@ -113,8 +113,17 @@ Batchgröße oder den Koeffizienten des Deckels. Gesetzt sind hier (Annahmen, be
   Die Key-Neuronen der übrigen Arme zentriert schon das Pinning der Quelle. Das gilt für alle
   Arme. Die Zentrierung bremst auch die Budget-Arme: Die großen Verschiebungen, mit denen
   einzelne Neuronen dicht feuern, brauchen dann mehr Schritte (Sondierung 2: höchste
-  Query-Rate von A2 nach 240 Schritten 0,41 mit, 0,94 ohne Zentrierung). Ob A2 in der Länge
-  des Piloten aufholt, prüft Sondierung 3 (`checks/sondierung_deckel/README.md`).
+  Query-Rate von A2 nach 240 Schritten 0,41 mit, 0,94 ohne Zentrierung). In der Länge des
+  Piloten holt A2 zentriert nicht auf (Sondierung 3, `checks/sondierung_deckel/README.md`):
+  Es bildet ähnlich viele dichte Neuronen wie ohne Zentrierung (56 gegen 49), aber keines ab
+  50 % Feuerrate (ohne: 21), und sein Trainingsziel liegt am Ende 48 % höher; eine zehnfache
+  Lernrate der Schwellen ändert daran wenig. Das Risiko: Die Zentrierung kann Lücke und
+  Dauerfeuer von A2 kleiner machen, als sie ohne dieses Hindernis wären. Dagegen stehen
+  A2dense, das mit dicht feuernden Neuronen startet, die Regel „nicht austrainiert“ (erreicht
+  A2dense ein belegt kleineres Trainingsziel, kann A2 nichts widerlegen) und die Variante
+  Startpunkt (Abschnitte 4 und 6). Sie machen ein Nein, das nur an einem zu langsam
+  trainierten A2 läge, unwahrscheinlicher, ein „nicht entscheidbar“ wahrscheinlicher. Erik
+  entscheidet vor dem Start über die Zentrierung (Abschnitt 13).
 - 6 103 Schritte zu 16 × 1 024 Tokens. AdamW (Betas 0,9 und 0,99, kein Weight Decay,
   Gradienten-Clipping 1,0) mit Rückprojektion auf die Sphäre; Grundlernrate 1e-3;
   Lernratenplan der Quelle (2 % Aufwärmen, flach bis 75 %, danach Abfall). Die Quelle
@@ -837,6 +846,7 @@ Entscheidung gilt die Vorgabe.
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor; ihr Anteil am dichten Credit und am Schaden S_KA(nichts) steht als Vorbehalt neben einem Ja. |
 | Block und Pfad | F zwischen Block und Pfad ist ein Vorbehalt. | F zwischen Block und Pfad von mindestens 0,5 in jedem Seed wird Teil der Bedingung Unterraum. |
 | Budget | Kürzungen ab 48 A100-Stunden | anderer Wert |
+| Zentrierung | Jede Seite ohne Pinning liest x − c (Abschnitt 2), in allen Armen. | Ohne Zentrierung: A2 bildet seine stärksten dichten Neuronen schneller, aber mit AdamW verstummt die Mehrheit der Query-Neuronen von A1 (Sondierung 2), was den Preis des Deckels aufbläht. Oder vorher A2 in voller Länge mit und ohne Zentrierung (Seed 0; zwei Läufe, nach der Schätzung in Abschnitt 12 zusammen etwa 1 bis 1,5 A100-Stunden): Holt A2 zentriert dort auf (Kriterien von Sondierung 3), bleibt die Zentrierung ohne Vorbehalt. |
 
 ## 14. Grenzen, die vorab bekannt sind
 
@@ -844,7 +854,9 @@ Entscheidung gilt die Vorgabe.
 - Die Quelle nennt weder Lernrate noch Koeffizient, Batchgröße oder Trainingsdaten ihres
   Vergleichs, und der Optimierer ist AdamW statt NorMuonH; deshalb lesen die Query-Neuronen
   hier die zentrierte Eingabe. Die Kalibrierung prüft die Größenordnung, nicht die
-  Gleichheit.
+  Gleichheit. Mit Zentrierung bildet A2 in der Länge des Piloten keine Neuronen ab 50 %
+  Feuerrate (Sondierung 3); Lücke und Dauerfeuer können deshalb kleiner ausfallen als mit
+  dem Optimierer der Quelle.
 - Trainiert wird nur lokal (Muster und Output), nicht auf Next-Token-KL.
 - Die Auswertungsdokumente haben mindestens 2 048 Tokens und sind deshalb keine
   Zufallsstichprobe von The Pile. Ob Pythia oder Qwen3 die Texte im Training gesehen hat,

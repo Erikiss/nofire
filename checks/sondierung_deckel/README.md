@@ -158,3 +158,55 @@ Folgen, ebenfalls vor dem Lauf festgelegt:
 - Erfüllt keine Variante (a) und (b), entscheidet Erik. Bis dahin bleibt die Zentrierung, und
   die Präregistrierung nennt das Risiko. Ein nicht austrainiertes A2 widerlegt ohnehin nichts
   (Abschnitt 4).
+
+### Ergebnis von Lauf 3
+
+Gelaufen am 26.12.2026 auf der CPU, 4,8 Stunden (davon 52 Minuten für die Eingaben der
+Schicht). Die Zahlen stehen in `sondierung3_L10.jsonl`, je Zeile ein Arm und ein Messschritt.
+Ausgewertet mit `auswertung_lauf3.py`, geschrieben vor dem Ende des Laufs nach den vorab
+festgelegten Kriterien oben:
+`python checks/sondierung_deckel/auswertung_lauf3.py checks/sondierung_deckel/sondierung3_L10.jsonl`.
+
+Trainingsziel (Muster-Loss plus Output-Loss, Mittel über das letzte Protokollintervall):
+
+| Schritt | A2 ohne Zentrierung (Referenz) | A2 zentriert ×1 | A2 zentriert ×3 | A2 zentriert ×1, Schwellen ×10 | A1 zentriert ×1, Schwellen ×10 |
+|---|---|---|---|---|---|
+| 100 | 2,553 | 2,701 (+6 %) | 3,189 (+25 %) | 2,680 (+5 %) | 3,118 |
+| 200 | 1,858 | 2,195 (+18 %) | 3,004 (+62 %) | 2,168 (+17 %) | 2,423 |
+| 400 | 1,124 | 1,632 (+45 %) | 2,418 (+115 %) | 1,588 (+41 %) | 1,790 |
+| 600 | 0,864 | 1,337 (+55 %) | 2,066 (+139 %) | 1,316 (+52 %) | 1,539 |
+| 1 000 | 0,644 | 0,979 (+52 %) | 1,614 (+151 %) | 0,958 (+49 %) | 1,291 |
+| 1 220 | 0,530 | 0,783 (+48 %) | 1,131 (+113 %) | 0,757 (+43 %) | 1,044 |
+
+Query-Seite am Ende (Raten auf den 6 zurückgehaltenen Sequenzen):
+
+| Variante | mittlere Rate | dicht (≥ 20 %) | ab 50 % | höchste Rate | 99. Perzentil | unter 1 % | nie | (a) | (b) |
+|---|---|---|---|---|---|---|---|---|---|
+| A2 ohne Zentrierung | 7,3 % | 49 | 21 | 1,00 | 0,54 | 0,5 % | 0 | – | ja |
+| A2 zentriert ×1 | 7,7 % | 56 | 0 | 0,43 | 0,26 | 0,1 % | 0 | nein | nein |
+| A2 zentriert ×3 | 6,1 % | 66 | 0 | 0,49 | 0,33 | 0 | 0 | nein | ja |
+| A2 zentriert ×1, Schwellen ×10 | 7,3 % | 62 | 0 | 0,45 | 0,28 | 0,3 % | 0 | nein | ja |
+| A1 zentriert ×1, Schwellen ×10 | 3,7 % | 0 | 0 | 0,10 | 0,07 | 2,5 % | 0,3 % | – | ja |
+
+(b) verfehlt A2 zentriert ×1, weil die Zahl der dichten Query-Neuronen im letzten Viertel
+noch von 49 auf 56 stieg.
+
+Folge nach der vorab festgelegten Regel: Keine Variante erfüllt (a) und (b). Erik entscheidet;
+bis dahin bleibt die Zentrierung, und die Präregistrierung nennt das Risiko.
+
+Was die Zahlen zeigen, mit den Grenzen eines Seeds und eines kurzen Laufs:
+
+- Mit Zentrierung bildet A2 dichte Neuronen im Sinn der Quelle (ab 20 %) in derselben
+  Größenordnung wie ohne (56 bis 66 gegen 49), aber keine, die auf der Hälfte der Tokens oder
+  mehr feuern. Ohne Zentrierung sind es 21, das höchste feuert auf jedem Token.
+- Das Trainingsziel liegt zentriert am Ende 43 bis 48 % über der Referenz (Faktor 1). Der
+  relative Abstand war bei Schritt 600 am größten (+55 %) und nahm danach langsam ab; der
+  absolute fiel von 0,47 auf 0,25. Ob er im Hauptlauf mit fünfmal so vielen Schritten
+  verschwindet, zeigt dieser Lauf nicht.
+- Eine zehnfache Lernrate der Schwellen verkleinert den Abstand nur wenig (+43 statt +48 %).
+  Die Geschwindigkeit der Schwellen allein ist also nicht der Engpass. Mit ihr verstummt A1
+  nicht (2,5 % der Query-Neuronen unter 1 %, 0,3 % nie aktiv; Grenzen 10 % und 1 %).
+- A2 bleibt auch zentriert deutlich besser als A1: Mit derselben Einstellung (Faktor 1,
+  Schwellen ×10) liegt sein Trainingsziel bei 0,757 gegen 1,044, gut ein Viertel niedriger.
+  Die Lücke zwischen den Armen gibt es also auch mit Zentrierung; wie groß sie ohne
+  Zentrierung wäre, lässt sich nicht sagen, weil A1 dort verstummt (Lauf 2).
