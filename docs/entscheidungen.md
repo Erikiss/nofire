@@ -401,7 +401,8 @@ gelten nur unter diesen Annahmen.
     auf einen größeren Rang, und der Unterraum verglich einen anderen Pfad.
   - **Seed-Kriterium nach Wortlaut bleibt [Entscheidung]**: Die Simulation zeigt, dass
     Klausel (2) bei gemeinsam schwankenden Armen eines Seeds mit mehr Seeds kaum besser
-    wird (bei wahrer Hypothese und τ = 5 %: Ja in 9 % mit drei und 13 % mit fünf Seeds;
+    wird (bei wahrer Hypothese und τ = 5 %, in denselben Experimenten: Ja in 9 % mit drei
+    und 13 % mit fünf Seeds;
     ohne gemeinsamen Anteil 20 und 56 %; Präregistrierung, Abschnitt 14). Sie ist der Wortlaut des Auftrags; die
     Alternative steht in Abschnitt 13 zur Wahl.
 

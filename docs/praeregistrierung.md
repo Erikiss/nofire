@@ -501,7 +501,7 @@ entgegengesetzten Zustand hat (erfüllt gegen widerlegt). Für ein Ja genügt be
 Deckel 5 % nicht, dass sie nicht widerspricht: Dort müssen E1, E2 und E4 erfüllt sein
 (Abschnitt 7, Regel 4), weil der Auftrag die Kernaussagen mit Deckel 5 % wiederholt sehen
 will. Ohne diese Forderung endete eine Simulation, in der der Deckel 5 % nichts kostet, in 5
-bis 19 % der Fälle mit einem Ja (Abschnitt 14).
+bis 19 % der Fälle mit einem Ja, mit ihr in 1 von 3 240 (Abschnitt 14).
 
 Eine Variante ist **gelaufen**, wenn ihre eigenen Arme gelaufen sind (Deckel 5 %: A1c5 und
 A2c5, mit bestandenem „Deckel hält“ und „Budget-Parität“; Startpunkt: A2dense) und jede
@@ -846,6 +846,7 @@ Entscheidung gilt die Vorgabe.
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor; ihr Anteil am dichten Credit und am Schaden S_KA(nichts) steht als Vorbehalt neben einem Ja. |
 | Block und Pfad | F zwischen Block und Pfad ist ein Vorbehalt. | F zwischen Block und Pfad von mindestens 0,5 in jedem Seed wird Teil der Bedingung Unterraum. |
 | Budget | Kürzungen ab 48 A100-Stunden | anderer Wert |
+| Sperre „L_m < 0 belegt“ | E2 ist weder erfüllt noch widerlegt, solange für ein Maß L_m < 0 belegt ist (Abschnitt 5). | Die Sperre greift nur, wenn L_m < 0 zusätzlich in jedem Seed als Punktschätzung gilt. In der Kennlinie (Abschnitt 14) gab das 44 der 107 richtigen Nein zurück, die die Sperre dort verhinderte; kein Urteil wurde falsch. Wofür die Sperre da ist, ein A2, das wirklich schlechter abschneidet als A1, kommt in der Simulation nicht vor: Wie oft sie dann zu Recht greift und die Klausel das verhindert, ist nicht gemessen. |
 | Zentrierung | Jede Seite ohne Pinning liest x − c (Abschnitt 2), in allen Armen. | Ohne Zentrierung: A2 bildet seine stärksten dichten Neuronen schneller, aber mit AdamW verstummt die Mehrheit der Query-Neuronen von A1 (Sondierung 2), was den Preis des Deckels aufbläht. Oder vorher A2 in voller Länge mit und ohne Zentrierung, dazu A1, aus dem das Budget kommt (Seed 0; nach der Schätzung in Abschnitt 12 etwa 1 bis 2 A100-Stunden): Holt A2 zentriert dort auf (Kriterien von Sondierung 3), bleibt die Zentrierung ohne Vorbehalt. |
 
 ## 14. Grenzen, die vorab bekannt sind
@@ -903,34 +904,63 @@ Entscheidung gilt die Vorgabe.
 - „Paar oder Gleichlauf“ ist eine Lesart der Vorgabe (Auslöser = Token an der
   Key-Position).
 - **Kennlinie der Regel.** Die ganze Auswertung lief vorab auf erfundenen Ergebnisdateien
-  mit bekannter Wahrheit: drei Seeds, 200 Dokumente, lognormales Dokument-Rauschen, eine
-  Seed-Streuung τ von 1, 2 oder 5 % von KL(A1) je Arm, mit und ohne einen gemeinsamen Anteil
-  der Arme eines Seeds (3 τ), 100 Experimente je Zelle für die wichtigsten Welten, 15 für
-  die übrigen. Stimmt die Hypothese (Lücke 25 %, Rückgewinn bis 90 %, Kontrolle bis 8 %),
-  endet die Regel in 55 bis 79 % der Fälle mit Ja bei τ = 1 bis 2 % und in 11 bis 15 % bei
-  τ = 5 %, sonst mit „nicht entscheidbar“; ein Nein kam dort nicht vor. In Welten, in denen
-  eine Bedingung falsch ist, kam kein Ja vor, außer:
-  - Fällt A2 in einem von drei Seeds aus (dort keine Lücke), endet die Regel in 0 bis 3 %
-    der Fälle mit Ja; bei τ = 5 % ohne gemeinsamen Anteil mit fünf Seeds in 14 % statt
-    etwa 3 %.
-  - Kostet der Deckel 5 % nichts, war ohne die Forderung aus Regel 4 ein Ja in 3 bis 24 %
-    der Fälle möglich; mit ihr in keinem (nachträglich auf dieselben Experimente angewandt).
+  mit bekannter Wahrheit, mit dem Regelcode von Commit `2e1c46b`: drei Seeds, 200 Dokumente,
+  lognormales Dokument-Rauschen, eine Seed-Streuung τ von 1, 2 oder 5 % von KL(A1) je Arm, mit
+  und ohne einen gemeinsamen Anteil der Arme eines Seeds (3 τ), 540 Experimente je Zelle für
+  die Welten H1, A3 und A4, 108 für die übrigen, dazu je 108 Experimente mit fünf Seeds für H1,
+  A3 und A4 bei τ = 5 %; der Bootstrap zog 4 000 statt 100 000 Stichproben. Das armeigene
+  Dokument-Rauschen (log-Standardabweichung 0,05, 0,15 oder 0,3) verschiebt die Seed-Mittel
+  eines Arms zusätzlich, mit einer Standardabweichung von bis zu 0,7, 1,9 und 4,3 % von KL(A1);
+  etwa die Hälfte der Varianz davon wechselt von Seed zu Seed. Stimmt die Hypothese (Lücke
+  25 %, Rückgewinn bis 90 %, Kontrolle bis 8 %), endet die Regel in 55 bis 77 % der Fälle mit
+  Ja bei τ = 1 bis 2 % und in 7 bis 20 % bei τ = 5 %, sonst mit „nicht entscheidbar“; ein Nein
+  kam dort nicht vor. Stimmt sie nur knapp (Lücke 12 %, Rückgewinn bis 65 %, Kontrolle 10 %),
+  endet die Regel fast immer mit „nicht entscheidbar“: Ja in 0 bis 5 %, ein falsches Nein in 2
+  von 648 Fällen (beide bei τ = 5 %; Lücke und Rückgewinn liegen dort nahe an den Schwellen
+  10 % und 50 %). In Welten, in denen eine Bedingung falsch ist, kam kein Ja vor, außer:
+  - Fällt A2 in einem von drei Seeds aus (dort keine Lücke), endet die Regel in 0 bis 2 %
+    der Fälle mit Ja. Mit fünf Seeds, von denen einer ausfällt, sind es bei τ = 5 % 6 % ohne
+    und 5 % mit gemeinsamem Anteil (dieselben Experimente mit ihren ersten drei Seeds: 1 %),
+    mit „nur Vorzeichen und gepaarter t-Test“ 6 und 14 %.
+  - Kostet der Deckel 5 % nichts, war ohne die Forderung aus Regel 4 ein Ja in 5 bis 19 %
+    der Fälle möglich (nachträglich auf dieselben Experimente angewandt); mit ihr in 1 von
+    3 240. Dort (τ = 5 %, starkes armeigenes Dokument-Rauschen) war die Lücke mit Deckel 5 %
+    für ein Maß in jedem Seed über 10 % und belegt, obwohl sie wahr 0 ist.
 
   Weitere Eigenschaften:
   - Bei starkem armeigenem Dokument-Rauschen (log-Standardabweichung 0,3) fällt die Ja-Rate
-    bei wahrer Hypothese auf 24 bis 33 % (τ = 1 bis 2 %): Jedes Maß, dessen Lücke belegt
-    ist, muss auch alle späteren Tests bestehen, und das verrauschtere Maß besteht den
-    Rückgewinn dann selten.
+    bei wahrer Hypothese auf 26 bis 34 % (τ = 1 bis 2 %; bei 0,05 und 0,15: 74 bis 98 %):
+    Jedes Maß, dessen Lücke belegt ist, muss auch alle späteren Tests bestehen, und das
+    verrauschtere Maß besteht den Rückgewinn dann selten.
   - Bringen Pfad und Kontrolle gleich viel, endet die Regel in 0 bis 6 % der Fälle mit dem
-    richtigen Nein, sonst „nicht entscheidbar“: Dafür muss für jeden Rang und jedes Maß
-    belegt sein, dass der Vorsprung unter 10 % liegt.
-  - „Nicht austrainiert“ und die Sperre „L_m < 0 belegt“ greifen gelegentlich ohne Grund
-    (in einzelnen Zellen bis 3 von 15 Fällen) und nehmen dann ein richtiges Nein zurück.
-    Sie machen kein Urteil falsch, nur seltener.
-  - Unter dem Seed-Kriterium nach Wortlaut helfen mehr Seeds nicht, wenn die Arme eines
+    richtigen Nein, sonst „nicht entscheidbar“. Dafür muss für jeden gelaufenen Rang belegt
+    sein, dass er nicht tragen kann (für jedes Maß in M* ein Vorsprung unter 10 % oder für
+    jedes Maß in M* ein Rückgewinn unter der Hälfte), und in keinem Seed darf der Vorsprung
+    eines Rangs die halbe Lücke erreichen. Das Erste war in 0 bis 6 % der Fälle mit belegter
+    Lücke für jeden Rang belegt; das Zweite galt bei τ = 1 bis 2 % in 82 bis 94 % dieser
+    Fälle, bei τ = 5 % nur in 22 bis 38 %.
+  - Die Sperre „für kein Maß ist L_m < 0 belegt“ greift ohne Grund, vor allem bei großer
+    Seed-Streuung: Der Bootstrap zieht nur Dokumente und sieht die Seed-Streuung nicht, und
+    dieser Test hat keine Klausel „in jedem Seed“. Ist die wahre Lücke 0, galt L_m < 0 bei
+    τ = 5 % in 19 bis 23 % der Fälle als belegt, bei kleinem Dokument-Rauschen in 42 bis 47 %.
+    Die Sperre nahm so in einzelnen Zellen bis 19 von 108 richtigen Nein zurück, bei τ = 1 bis
+    2 % bis 8 von 108. „Nicht austrainiert“ greift seltener ohne Grund (in einzelnen Zellen
+    bis 5 von 108). Beide machen kein Urteil falsch, nur seltener. Für die Sperre nennt
+    Abschnitt 13 eine Alternative.
+  - Gilt ein Pfad- oder Kontroll-Arm eines kleineren Rangs zufällig als nicht austrainiert,
+    ist r* unbekannt und der Teil „Pfad“ der Bedingung Unterraum unklar. Das nahm bei wahrer
+    Hypothese in 16 von 3 240 Fällen (0,5 %) ein richtiges Ja zurück.
+  - Unter dem Seed-Kriterium nach Wortlaut helfen mehr Seeds kaum, wenn die Arme eines
     Seeds gemeinsam schwanken: Klausel (2) vergleicht die mittlere Differenz mit der
     Streuung innerhalb der Reihen, und diese enthält den gemeinsamen Anteil, der sich in
-    der Differenz aufhebt. Bei τ = 5 % mit gemeinsamem Anteil: Ja in 10 % (drei Seeds) und
-    5 % (fünf Seeds); mit „nur Vorzeichen und gepaarter t-Test“ in 14 und 47 %.
+    der Differenz aufhebt. Bei τ = 5 % mit gemeinsamem Anteil endeten 108 Experimente mit
+    fünf Seeds in 9 % der Fälle mit Ja, wenn nur ihre ersten drei Seeds zählten (über alle
+    540 Experimente mit drei Seeds: 7 %), und in 13 % mit allen fünf; der Unterschied ist
+    nicht belegt. Mit „nur Vorzeichen und gepaarter t-Test“ waren es 23 und 56 %. Ohne
+    gemeinsamen Anteil helfen fünf Seeds auch nach Wortlaut (20 und 56 %).
+  - Die Kennlinie beschreibt den Regelcode von `2e1c46b`. Was die Regel danach genauer fasst
+    (Nachbarn über gedeckte Heads, der Schaden von Blöcken ohne Vergleichsmenge, Credit über
+    Links mit positiver Masse, geplante Kürzungen), prüft ein gepaarter Vergleich derselben
+    Experimente mit dem Regelcode, der festgeschrieben wird (`checks/kennlinie/compare.py`).
 
-  Die Simulation und ihre Tabellen liegen in `checks/kennlinie/`.
+  Die Simulation, ihre Befehle und Tabellen liegen in `checks/kennlinie/`.
