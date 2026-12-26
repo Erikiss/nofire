@@ -17,7 +17,7 @@ name: pythia410m_characterize
 model:
   name: EleutherAI/pythia-410m  # VERIFIED: public, not gated; 24 layers, d_model 1024, 16 heads of dimension 64
   layer: 10  # irrelevant for this run (all layers are measured); kept equal to the core config
-  revision: null  # branch main, the final checkpoint
+  revision: 9879c9b5f8bea9051dcb0e68dff21493d67e9d4f  # VERIFIED: commit of branch main (the final checkpoint), as in the core config
 
 data:
   dataset: monology/pile-uncopyrighted  # ASSUMPTION: the source does not name its training data

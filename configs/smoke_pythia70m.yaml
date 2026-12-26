@@ -1,7 +1,10 @@
-# Smoke test of the whole chain on CPU: a tiny model, a tiny token pool read over HTTP, 8 training
-# steps. It shows that every stage runs and that the files fit together; its numbers mean nothing.
+# Smoke test of the whole chain on CPU: a tiny model, a tiny token pool read over HTTP, a pilot of
+# 4 steps per arm, 8 training steps. It shows that every stage runs and that the files fit
+# together; its numbers mean nothing (the pilot's gate may well have blockers).
 #
-#   dauerfeuer run-all --config configs/smoke_pythia70m.yaml --out <output root>
+#   dauerfeuer prepare-data --config configs/smoke_pythia70m.yaml --out <output root>
+#   dauerfeuer pilot        --config configs/smoke_pythia70m.yaml --out <output root>
+#   dauerfeuer run-all      --config configs/smoke_pythia70m.yaml --out <output root> --accept-pilot-blockers
 #
 # Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml.
 
@@ -10,7 +13,7 @@ name: smoke_pythia70m
 model:
   name: EleutherAI/pythia-70m  # VERIFIED: public, not gated; 6 layers, d_model 512, 8 heads of dimension 64
   layer: 3  # 0-indexed block
-  revision: null  # branch main, the final checkpoint
+  revision: a39f36b100fe8a5377810d56c3f4789b9c53ac42  # VERIFIED: commit of branch main (the final checkpoint)
 
 data:
   dataset: monology/pile-uncopyrighted  # ASSUMPTION: the source does not name its training data
@@ -29,15 +32,23 @@ data:
   eval_offsets: [0, 128, 256]
   tag: ""
 
-# One arm of every kind, defined as in configs/pythia410m_core.yaml. 128 neurons per head and
-# side; K2 covers the rank-2 path of this model as well (3 x 577 = 1731 >= 64 + 2 x 576 = 1216).
+# Every role of the main grid in miniature (ranks 1 and 2 instead of 1 to 8), the arms defined as in
+# configs/pythia410m_core.yaml. 128 neurons per head and side. Capacity arithmetic of this model
+# (d_model 512, d_head 64): one neuron has 512 + 1 + 64 = 577 parameters, the dense path of rank r
+# 64 + 576 r = 64 / 640 / 1216 for r = 0 / 1 / 2, so K0 / K1 / K2 get 1 / 2 / 3 neurons
+# (577 / 1154 / 1731 parameters), as in the main grid.
 arms:
   - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
   - {name: A3, rate_cap: 0.07, static_bias: true, role: "Arm 3: cap + static bias in q and k"}
+  - {name: A4r1, rate_cap: 0.07, static_bias: true, dense_rank: 1, role: "Arm 4: cap + bias + rank-1 path"}
   - {name: A4r2, rate_cap: 0.07, static_bias: true, dense_rank: 2, role: "Arm 4: rank 2"}
+  - {name: K0, rate_cap: 0.07, extra_neurons: 1, role: "capacity control for Arm 3 (+1 neuron >= 64 parameters)"}
+  - {name: K1, rate_cap: 0.07, extra_neurons: 2, role: "capacity control for rank 1 (+2 neurons)"}
   - {name: K2, rate_cap: 0.07, extra_neurons: 3, role: "capacity control for rank 2 (+3 neurons)"}
+  - {name: A1c5, rate_cap: 0.05, role: "threshold control: per-neuron cap 5 %"}
   - {name: LIN, activation: identity, init: random, rate_cap: null, role: "known answer: linear refit without ReLU"}
-  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side <= Arm 1)"}
+  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side held at Arm 1's)"}
+  - {name: A2c5, rate_cap: null, budget_from: A1c5, init_rate: 0.05, role: "threshold control: budget from the 5 % arm"}
   - {name: A2dense, rate_cap: null, budget_from: A1, init: ica_identity, budget_ramp_frac: 0.3, role: "hysteresis control: budget arm started dense"}
 
 seeds: [0, 1]
@@ -65,12 +76,19 @@ eval:
   bootstrap_reps: 500
   noise_batch_sizes: [4, 3]
 
-# The same roles as in the main grid, so that the report applies the decision rule here too.
+# The same roles as in the main grid, so that the pilot and the report apply their rules here too.
 design:
   cap: A1
   budget: A2
   budget_dense_start: A2dense
   bias: A3
-  path: {2: A4r2}
-  capacity: {2: K2}
+  path: {1: A4r1, 2: A4r2}
+  capacity: {0: K0, 1: K1, 2: K2}
   linear: LIN
+  alt_cap: A1c5
+  alt_budget: A2c5
+
+# The pilot of the main grid, with 4 steps per arm (seed 100 is not a seed of this config).
+pilot:
+  seed: 100
+  steps: 4

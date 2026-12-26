@@ -97,6 +97,10 @@ CAVEATS = (
 )
 (C_CALIBRATION, C_OTHER_WAY, C_MOSTLY_20_50, C_UNREADABLE, C_REPLACEMENT_COSTS, C_NOT_ONLY_DAUERFEUER,
  C_START, C_PATH_BEATS_A2, C_EVAL_BUDGET, C_GAP_SHRINKS, C_ONE_SEED) = CAVEATS
+# section 12: "Eine Kürzung steht in der Konfiguration des Hauptrasters ..., und die Auswertung liest sie
+# daraus."  A bundle without the plan of the configuration (design["planned"]; every bundle of this
+# factory) cannot show it: the cuts are inferred from the results, and the report says so
+C_CUTS_INFERRED = "Kürzungen erschlossen, nicht aus der Konfiguration gelesen."
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -2321,13 +2325,14 @@ def test_training_gap_caveat_trigger(gap, shrinks):
 
 
 def test_training_gap_caveat_end_to_end():
-    # the clear "Ja" carries a gap of 0.10 at 75 % and 0.09 at the end: no caveat, nothing unchecked;
-    # "caveat/gap_shrinks" has 0.04 at the end
-    assert run("ja")["notes"] == [] and run("ja")["caveats_not_checked"] == []
+    # the clear "Ja" carries a gap of 0.10 at 75 % and 0.09 at the end: no caveat, nothing unchecked but
+    # the cuts, which a bundle without a plan cannot show; "caveat/gap_shrinks" has 0.04 at the end
+    assert run("ja")["notes"] == [] and run("ja")["caveats_not_checked"] == [C_CUTS_INFERRED]
     assert run("caveat/gap_shrinks")["notes"] == [C_GAP_SHRINKS]
     res = analyse(make_bundle(mutate=lambda b: b.pop("training_gap")))
     assert res["notes"] == [] and res["verdict"] == JA, brief(res)
-    assert len(res["caveats_not_checked"]) == 1 and "Trainingsziel" in res["caveats_not_checked"][0]
+    unchecked = [c for c in res["caveats_not_checked"] if c != C_CUTS_INFERRED]
+    assert len(unchecked) == 1 and "Trainingsziel" in unchecked[0], res["caveats_not_checked"]
 
 
 def test_value_outside_a_factor_10_is_outside_a_factor_3_too():

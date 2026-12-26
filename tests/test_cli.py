@@ -97,3 +97,94 @@ def test_fan_out_runs_one_process_per_seed_and_gpu(cfg_file, tmp_path, monkeypat
         assert tail[0] == "train" and tail[-4:] == ["--seeds", str(seed), "--device", "cuda"]
         assert "--gpus" not in tail and not any(t.startswith("--seeds=") for t in tail)
         assert "--phases" in tail and "--force" in tail and tail.count("--seeds") == 1
+
+
+def test_pilot_command_and_the_accept_flag(cfg_file, tmp_path):
+    parser = cli.build_parser()
+    assert parser.parse_args(["pilot", "--config", str(cfg_file), "--out", "o"]).command == "pilot"
+    for command in ("train", "run-seeds", "run-all"):
+        args = parser.parse_args([command, "--config", str(cfg_file), "--out", "o", "--accept-pilot-blockers"])
+        assert args.accept_pilot_blockers is True
+        assert parser.parse_args([command, "--config", str(cfg_file), "--out", "o"]).accept_pilot_blockers is False
+    for command in ("pilot", "evaluate", "status"):  # only training goes ahead despite blockers
+        with pytest.raises(SystemExit):
+            parser.parse_args([command, "--config", str(cfg_file), "--out", "o", "--accept-pilot-blockers"])
+
+
+def test_a_config_without_pilot_needs_no_choice(cfg_file, tmp_path, capsys):
+    args = _args(cfg_file, tmp_path, command="run-all")
+    cfg = cli.resolve_config(args)
+    assert cfg.pilot is None
+    cli.check_pilot_choice(cfg, args)  # nothing to check: the arms carry their own settings
+    summary = cli.stage_status(cfg, _args(cfg_file, tmp_path))
+    out = capsys.readouterr().out
+    assert summary["pilot"] is None and "pilot choice" not in out
+    assert summary["pool"] == "missing" and "token pool" in out and ": missing" in out
+    assert summary["planned"] == {"A1": [0, 1, 2], "A2": [0, 1, 2]}
+
+
+def test_fan_out_passes_the_accept_flag_to_every_seed(cfg_file, tmp_path, monkeypatch):
+    started = []
+
+    class FakeProc:
+        def __init__(self, cmd, env, stdout, stderr):
+            started.append(cmd)
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    argv = ["run-seeds", "--config", str(cfg_file), "--out", str(tmp_path / "out"), "--gpus", "0,1",
+            "--accept-pilot-blockers"]
+    args = cli.build_parser().parse_args(argv)
+    cli.fan_out("run-seeds", cli.resolve_config(args), args, argv)
+    assert len(started) == 3 and all("--accept-pilot-blockers" in cmd for cmd in started)
+
+
+def test_pilot_runs_only_on_a_config_with_a_pilot_of_its_own(cfg_file, tmp_path):
+    """``dauerfeuer pilot`` stops with a message instead of a traceback on a config without a
+    pilot or with the pilot of another experiment, and refuses --seeds, --arms and --gpus
+    (it trains its own seed and arms in one process).  Nothing is written."""
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit, match=r"clitest_step10000 has no pilot section"):
+        cli.main(["pilot", "--config", str(cfg_file), "--out", str(out)])
+    source = tmp_path / "source.yaml"
+    source.write_text(YAML + "pilot: {source: clitest_core}\n")
+    with pytest.raises(SystemExit, match=r"settings come from the pilot of clitest_core; run that one: `dauerfeuer "
+                                         r"pilot --config <config of clitest_core> --out "):
+        cli.main(["pilot", "--config", str(source), "--out", str(out)])
+    own = tmp_path / "own.yaml"
+    own.write_text(YAML.replace("seeds: [0, 1, 2]", "seeds: [0, 1, 2]\ndesign: {cap: A1}") + "pilot: {seed: 100, steps: 5}\n")
+    for option in (["--seeds", "0"], ["--arms", "A1"], ["--gpus", "0,1"]):
+        with pytest.raises(SystemExit, match=rf"pilot: {option[0]} do not apply"):
+            cli.main(["pilot", "--config", str(own), "--out", str(out), *option])
+    assert not out.exists()
+
+
+def test_the_main_grid_stops_before_any_work_until_its_calibration_passed(cfg_file, tmp_path, monkeypatch):
+    """A config with ``design.calibration`` (the main grid) stops before any work -- before the
+    token pool is built, nothing written -- while the calibration's ``report/calibration.json``
+    is missing (or pending, or failed: tests/test_pilot.py); ``--accept-calibration`` lets it go
+    ahead and reaches every process of a fan-out over GPUs."""
+    main_cfg = tmp_path / "main.yaml"
+    main_cfg.write_text(YAML + "design: {cap: A1, budget: A2, calibration: clitest_cal}\n")
+    out = tmp_path / "out"
+    for command in ("train", "run-seeds", "run-all"):
+        with pytest.raises(SystemExit, match=r"clitest_step10000: the calibration \(clitest_cal\) has not passed: "
+                                             r"\['Die Kalibrierung \(clitest_cal\) fehlt.*--accept-calibration"):
+            cli.main([command, "--config", str(main_cfg), "--out", str(out)])
+    assert not out.exists()
+    started = []
+
+    class FakeProc:
+        def __init__(self, cmd, env, stdout, stderr):
+            started.append(cmd)
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    cli.main(["run-seeds", "--config", str(main_cfg), "--out", str(out), "--gpus", "0,1", "--accept-calibration"])
+    assert len(started) == 3 and all("--accept-calibration" in cmd for cmd in started)

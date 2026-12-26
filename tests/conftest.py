@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 
@@ -159,3 +161,15 @@ def make_arm_weights(sess, seed: int, spec, perturb: float = 0.05, save: bool = 
     if save:
         save_folded(str(sess.paths.weights(seed, spec.name)), folded, {"arm": spec.name, "seed": str(seed)})
     return folded
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip the tests marked ``network`` while ``HF_HUB_OFFLINE`` is set to a true value (as
+    huggingface_hub reads it: 1, ON, YES or TRUE): they ask the Hugging Face hub, which is then
+    switched off; the skip message says so."""
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().upper() not in ("1", "ON", "YES", "TRUE"):
+        return
+    skip = pytest.mark.skip(reason="needs the Hugging Face hub, but HF_HUB_OFFLINE is set")
+    for item in items:
+        if "network" in item.keywords:
+            item.add_marker(skip)

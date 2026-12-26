@@ -3,18 +3,24 @@ identity or a planted case.  Arms are built without training (``conftest.make_ar
 
 from __future__ import annotations
 
+import inspect
 import math
+import re
+import sys
 import types
 
 import numpy as np
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_flatten
 
-from conftest import make_arm_weights, make_session, make_tiny_gptneox, tiny_cfg
+from conftest import make_arm_weights, make_session, make_tiny_gptneox, make_tiny_qwen3, tiny_cfg
 from dauerfeuer import credit, evaluate, measure, precision
 from dauerfeuer.config import ArmSpec
 from dauerfeuer.neurons import load_folded, save_folded
-from dauerfeuer.utils import as_float, read_json, sha256_file, write_json
+from dauerfeuer.utils import as_float, atomic_save_npz, read_json, sha256_file, write_json
 
 ARCHS = ["neox", "qwen"]
 
@@ -22,7 +28,8 @@ ARCHS = ["neox", "qwen"]
 # ---------------------------------------------------------------------------- building blocks
 def _arms():
     return [
-        ArmSpec(name="IDENT", init="ica_identity", rate_cap=None, role="exact native map"),
+        # a ReLU arm must name a cap; the weights are built, not trained, so it binds nothing
+        ArmSpec(name="IDENT", init="ica_identity", rate_cap=0.2, role="exact native map"),
         ArmSpec(name="A1", rate_cap=0.2, role="perturbed cap arm"),
         ArmSpec(name="A4", rate_cap=0.2, static_bias=True, dense_rank=2, role="perturbed arm with a dense path"),
         ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None, role="linear control"),
@@ -102,6 +109,13 @@ def _cpu_matmul_error():
     return float((a @ b - (a.double() @ b.double()).float()).abs().max())
 
 
+def _bf16_cpu():
+    """Whether oneDNN has bfloat16 products on this CPU (torch's own report): only then does
+    "medium" change a float32 CPU product, and only then can a test tell the precisions apart."""
+    supported = getattr(torch.ops.mkldnn, "_is_mkldnn_bf16_supported", None)
+    return supported is None or bool(supported())
+
+
 @pytest.fixture()
 def precision_sandbox():
     """Lets a test change torch's process-wide float32 precision and puts everything back:
@@ -155,7 +169,11 @@ def _links_by_definition(sess, folded):
     vectors ``q_a(t)`` / ``k_b(p)`` (activation times decoder row, through the adapter's
     post-operations with the forward pass's denominators held fixed); ``dl`` is the centred
     score of the replacement's forward pass, ``max_score`` the largest |score| of the query row
-    up to t; the per-link counts and credit shares follow SPEC section 3."""
+    up to t; ``dl_n`` the centred score of the neuron part alone (the queries and keys without
+    the dense path, through the post-operations at the same denominators, float64: the float64
+    path of tests/test_credit.py) and ``dl_full`` that of the whole replacement (neurons plus
+    the float32 dense path, the same float64 path); the per-link counts and credit shares
+    follow SPEC section 3 (n80 -1 where the link has no positive pair mass)."""
     ad, ev, g = sess.adapter, sess.cfg.eval, sess.adapter.geometry
     ids = sess.pool.eval_windows(0)
     T = ids.shape[1]
@@ -165,6 +183,17 @@ def _links_by_definition(sess, folded):
         weight = ad.attend_native(x)["logp"].double().exp()
         att = folded.attend(ad, x)
         z = {"q": folded.q.acts(x).double(), "k": folded.k.acts(x).double()}  # [docs, T, heads, M]
+        neuron_tilde, full_tilde = {}, {}
+        for side in ("q", "k"):
+            den = att[f"{side}_denom"]
+            den = None if den is None else den.double()
+            neuron = torch.einsum("bthm,hmd->bthd", z[side], folded.side(side).dec.double())
+            path = folded.side(side).dense_path(x)  # float32 [docs, T, heads, d_head] or None
+            neuron_tilde[side] = ad.post(side, neuron, denom=den)[0]
+            full_tilde[side] = neuron_tilde[side] if path is None else ad.post(side, neuron + path.double(),
+                                                                               denom=den)[0]
+        scores_neuron = ad.scores(neuron_tilde["q"], neuron_tilde["k"])  # [docs, Hq, T, T] float64
+        scores_full = ad.scores(full_tilde["q"], full_tilde["k"])
 
     def write_vectors(side, b, head):  # [T, M, d]
         den = att[f"{side}_denom"]
@@ -185,11 +214,13 @@ def _links_by_definition(sess, folded):
         total, positive = float(C.sum()), float(C.clamp_min(0).sum())
         row, col = C.sum(1).clamp_min(0), C.sum(0).clamp_min(0)
         scores = att["scores"][b, h, t, : t + 1].double()
+        row_neuron, row_full = scores_neuron[b, h, t, : t + 1], scores_full[b, h, t, : t + 1]
         out.append(types.SimpleNamespace(
             doc=b, head=h, key_head=kh, t=t, s=s, C=C, weight=float(weight[b, h, t, s]),
             dl=float(scores[s] - scores.mean()), max_score=float(scores.abs().max()),
+            dl_n=float(row_neuron[s] - row_neuron.mean()), dl_full=float(row_full[s] - row_full.mean()),
             total=total, abs=float(C.abs().sum()), pos=positive,
-            n80=int(np.argmax(reached >= 0.8 * positive)) + 1 if positive > 0 else 0,
+            n80=int(np.argmax(reached >= 0.8 * positive)) + 1 if positive > 0 else -1,
             nsuff=int(np.argmax(reached >= 0.8 * total)) + 1 if total > 0 else -1,
             cq=(row / row.sum() if row.sum() > 0 else row).numpy(),
             ck=(col / col.sum() if col.sum() > 0 else col).numpy()))
@@ -215,7 +246,7 @@ def test_run_evaluation_reports_what_it_did(run):
     res, _ = _load(run.sess, "A1")
     for key in ("experiment", "config_sha256", "provenance", "seed", "arm", "arm_spec", "n_docs", "seq_len",
                 "offsets", "n_parameters", "fidelity", "rates", "credit", "shards", "noise_recheck", "timing_s",
-                "weights_sha256"):
+                "weights_sha256", "code_sha256", "npz_sha256", "links_sha256"):
         assert key in res, key
     assert res["seed"] == 0 and res["arm"] == "A1" and res["arm_spec"]["rate_cap"] == 0.2
     assert res["n_docs"] == 5 and res["seq_len"] == 32 and res["offsets"] == [0, 16, 32]
@@ -223,6 +254,35 @@ def test_run_evaluation_reports_what_it_did(run):
     # parameter count: from the arm's meta.json (A1), from the weights' metadata (A4), else unknown
     assert res["n_parameters"] == 777
     assert _load(run.sess, "A4")[0]["n_parameters"] == 4321 and _load(run.sess, "IDENT")[0]["n_parameters"] is None
+
+
+def test_result_files_record_their_npz_their_code_and_their_links(run):
+    """Every result file names what it was computed from: the SHA-256 of the NPZ written with
+    it, of the source of every module that computes it, and (arms that fire) of the strong-link
+    list it used, which is the one of the baselines."""
+    sess, paths = run.sess, run.sess.paths
+    modules = {"dauerfeuer.evaluate", "dauerfeuer.credit", "dauerfeuer.losses", "dauerfeuer.measure",
+               "dauerfeuer.neurons", "dauerfeuer.init_ica", "dauerfeuer.precision", "dauerfeuer.adapters.base",
+               type(sess.adapter).__module__}
+    assert type(sess.adapter).__module__.startswith("dauerfeuer.adapters.") and len(modules) == 9
+    code = {name: sha256_file(inspect.getsourcefile(sys.modules[name])) for name in modules}
+    base = read_json(paths.baselines_json)
+    assert base["code_sha256"] == code and base["npz_sha256"] == sha256_file(paths.baselines_npz)
+    with np.load(paths.baselines_npz) as f:
+        stored = {k: f[k] for k in evaluate.LINK_LIST_KEYS}
+    assert base["links_sha256"] == evaluate.links_sha256(stored) == evaluate.links_sha256(dict(stored))
+    for arm in ("IDENT", "A1", "A4", "LIN"):
+        res = _load(sess, arm)[0]
+        assert res["code_sha256"] == code and res["npz_sha256"] == sha256_file(paths.eval_npz(0, arm)), arm
+        if arm == "LIN":  # no firing, no credit pass: no links
+            assert "links_sha256" not in res and res["credit"] == {"skipped": "identity activation"}
+        else:
+            assert res["links_sha256"] == base["links_sha256"] and res["credit"]["links_from"] == "baselines", arm
+    # the hash of a list is that of its content: every array, its dtype and its length count
+    changed = [{**stored, "link_weight": stored["link_weight"] + np.float32(1e-3)},
+               {**stored, "link_t": stored["link_t"].astype(np.int32)},
+               {k: v[1:] for k, v in stored.items()}]
+    assert len({evaluate.links_sha256(c) for c in changed} | {base["links_sha256"]}) == 4
 
 
 def test_array_shapes_and_dtypes(run):
@@ -331,6 +391,13 @@ def test_fidelity_matches_direct_recomputation(run, arm):
         assert fid["ce_delta"] == pytest.approx(arr["ce_delta_doc"][oi].mean(dtype=np.float64), abs=1e-7)
         assert fid["kl_attn_by_stratum"][0] < fid["kl_attn"]  # position 0 has one key, its KL is 0
         assert np.abs(arr["kl_attn_tok"][oi][:, 0]).max() < 1e-12
+        if oi == 0:  # the float32 control of the next-token KL, on the same logits
+            with precision.measurement_mode():
+                one = evaluate._fidelity_batch(sess, folded, ids, precision_control=True)
+            lp32, lq32 = torch.log_softmax(base, -1), torch.log_softmax(new, -1)
+            assert one["kl_next_float32"].dtype == torch.float32
+            assert _close(one["kl_next_float32"], (lp32.exp() * (lp32 - lq32)).sum(-1), rtol=1e-5, atol=1e-8)
+            assert _close(one["kl_next"], kl_next, rtol=1e-6, atol=1e-12)
 
 
 def test_linear_control_has_fidelity_only(run):
@@ -383,7 +450,8 @@ def test_firing_rates_match_direct_recomputation(run, arm):
         assert r["n_dense"]["0.1"] >= r["n_dense"]["0.2"] >= r["n_dense"]["0.5"]
         assert r["mean"] == pytest.approx(r0.mean()) and r["max"] == pytest.approx(r0.max())
         assert r["median_nonzero"] == pytest.approx(np.median(r0[r0 > 0]))
-        assert r["n_dead"] == int((r0 == 0).sum()) and r["n_neurons"] == r0.size
+        assert r["n_dead_eval"] == int((r0 == 0).sum()) and r["n_neurons"] == r0.size
+        assert r["n_dead_stream"] == int((arr[f"rate_{name}_stream"] == 0).sum())
         assert r["active_per_token"] == pytest.approx(r0.sum() / r0.shape[0])
         assert _close(r["per_head"]["mean"], r0.mean(1), rtol=1e-9)
         assert r["per_head"]["n_dense"]["0.2"] == (r0 >= 0.2).sum(1).tolist()
@@ -458,10 +526,15 @@ def test_credit_matches_one_link_at_a_time(run, arm):
         arr["link_total"].sum(dtype=np.float64) / arr["link_dl"].sum(dtype=np.float64), rel=1e-5)
     t64, d64, a64 = (arr[k].astype(np.float64) for k in ("link_total", "link_dl", "link_abs"))
     assert c["pair_share_median"] == pytest.approx(np.median(t64 / d64))
+    # undefined per-link values are counted over all links and left out of the medians
+    cancels = t64 != 0
+    assert c["cancellation_undefined"] == int((~cancels).sum()) == sum(k.total == 0 for k in links) == 0
     assert c["cancellation_median"] == pytest.approx(np.median(a64 / np.abs(t64)))
     assert c["cancellation_median"] == pytest.approx(np.median([k.abs / abs(k.total) for k in links]), rel=1e-5)
     assert c["cancellation_median"] >= 1.0
-    assert c["n80_pos_median"] == np.median(arr["link_n80"])
+    has_n80 = arr["link_n80"] >= 0
+    assert c["n80_undefined"] == int((~has_n80).sum()) == sum(k.pos == 0 for k in links)
+    assert c["n80_pos_median"] == np.median(arr["link_n80"][has_n80])
     defined = arr["link_nsuff"] >= 0
     assert c["n_suff_undefined"] == int((~defined).sum()) == sum(k.total <= 0 for k in links)
     assert c["n_suff_net_median"] == np.median(arr["link_nsuff"][defined])
@@ -470,7 +543,7 @@ def test_credit_matches_one_link_at_a_time(run, arm):
         assert sel.sum() == c["n_links_head"][h] > 0
         ph = c["per_head"]
         assert ph["cancellation_median"][h] == pytest.approx(np.median(a64[sel] / np.abs(t64[sel])))
-        assert ph["n80_pos_median"][h] == np.median(arr["link_n80"][sel])
+        assert ph["n80_pos_median"][h] == np.median(arr["link_n80"][sel & has_n80])
         assert ph["n_suff_net_median"][h] == np.median(arr["link_nsuff"][sel & defined])
         assert ph["pair_share_ratio"][h] == pytest.approx(
             sum(k.total for k in links if k.head == h) / sum(k.dl for k in links if k.head == h), rel=1e-6)
@@ -521,6 +594,67 @@ def test_pairs_carry_the_whole_score_only_without_a_dense_path(run):
     assert np.median([abs(k.total - k.dl) for k in links]) > 1e-2
 
 
+@pytest.mark.parametrize("arm", ["IDENT", "A1", "A4"])
+def test_credit_arithmetic_check_against_the_definitions(run, arm):
+    """``arith_max_rel``: the pairs against the centred score of the neurons, relative to the
+    pairs' absolute sum, largest over ALL links; dense-path terms are not counted.  The known
+    answer link by link: ``dl_neurons`` is the stored float32 centred score ``dl`` minus the
+    dense path's part of it, ``dl_full - dl_n`` of the definitions (zero without a dense path)."""
+    c = _load(run.sess, arm)[0]["credit"]
+    links = _direct_links(run, arm)
+    total, dl, dl_n, dl_full, abs_sum, max_score = (np.array([getattr(k, a) for k in links])
+                                                    for a in ("total", "dl", "dl_n", "dl_full", "abs", "max_score"))
+    assert c["n_links"] == len(links) > 100 and c["arith_n_skipped"] == int((abs_sum == 0).sum()) == 0
+    # in float64 (the path of tests/test_credit.py) the pairs carry exactly the neuron part ...
+    assert (np.abs(total - dl_n) / abs_sum).max() < 1e-12
+    # ... and against the replacement's own float32 forward pass the check is at its rounding
+    assert 0 < c["arith_max_abs"] < 1e-5 * max_score.max() and 0 < c["arith_max_rel"] < 1e-4
+    gap = np.abs(total - (dl - (dl_full - dl_n)))  # |total - dl_neurons| from the definitions
+    assert c["arith_max_abs"] == pytest.approx(gap.max(), rel=1e-6)
+    assert c["arith_max_rel"] == pytest.approx((gap / abs_sum).max(), rel=1e-6)
+    if arm != "A4":  # without a dense path the neurons' centred score is the stored one: link by link
+        assert np.array_equal(dl_full, dl_n)
+        assert c["arith_max_abs"] == pytest.approx(np.abs(total - dl).max(), rel=1e-6)
+        assert c["arith_max_rel"] == pytest.approx((np.abs(total - dl) / abs_sum).max(), rel=1e-6)
+    else:  # the dense path carries much of the centred score: counted, it would fail the bound 1e-3
+        assert (np.abs(total - dl) / abs_sum).max() > 0.5 and (np.abs(dl - dl_n) / abs_sum).max() > 0.5
+        # the float64 whole replacement is the float32 forward pass up to its rounding
+        assert np.abs(dl_full - dl).max() < 1e-5 * max_score.max()
+
+
+@pytest.mark.parametrize("arch", ARCHS)
+def test_credit_arithmetic_check_sees_a_corrupted_pair_matrix(arch, tmp_path, tiny_neox, tiny_qwen, monkeypatch):
+    """Every pair matrix gets ``delta`` added to one entry: the check reports the deviation
+    ``delta`` (absolute) and, relative to the corrupted matrices' absolute sums, the largest
+    stored ``|total - dl| / abs`` (no dense path); with a dense path it sees it as well."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A4", rate_cap=0.2, static_bias=True, dense_rank=2)]
+    sess = _session(tmp_path, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=arms)
+    make_arm_weights(sess, 0, arms[0])
+    dense = make_arm_weights(sess, 0, arms[1], save=False)
+    gen = torch.Generator().manual_seed(5)
+    for side in (dense.q, dense.k):
+        side.dp_bias.copy_(0.5 * torch.randn(side.dp_bias.shape, generator=gen))
+        side.dp_B.copy_(0.5 * torch.randn(side.dp_B.shape, generator=gen))
+    _store(sess, "A4", dense)
+    delta = 0.25
+    real = credit.link_pair_matrix
+
+    def corrupted(*args, **kwargs):
+        C = real(*args, **kwargs).clone()
+        C[:, 0, 0] += delta
+        return C
+
+    monkeypatch.setattr(credit, "link_pair_matrix", corrupted)
+    for arm in ("A1", "A4"):
+        c = evaluate.evaluate_arm(sess, 0, arm)["credit"]
+        arr = _load(sess, arm)[1]
+        assert c["n_links"] > 100 and c["arith_n_skipped"] == 0
+        assert c["arith_max_abs"] == pytest.approx(delta, abs=1e-4) and c["arith_max_rel"] > 1e-3
+        if arm == "A1":
+            gap = np.abs(arr["link_total"].astype(np.float64) - arr["link_dl"]) / arr["link_abs"]
+            assert c["arith_max_rel"] == pytest.approx(gap.max(), rel=1e-4)
+
+
 # ---------------------------------------------------------------------------- baselines
 def test_baselines_match_direct_recomputation(run):
     sess = run.sess
@@ -529,11 +663,14 @@ def test_baselines_match_direct_recomputation(run):
     base = read_json(sess.paths.baselines_json)
     with np.load(sess.paths.baselines_npz) as f:
         arr = {k: f[k] for k in f.files}
+    L = int(arr["strong_links_doc_head"][0].sum())
     assert {k: (v.shape, v.dtype) for k, v in arr.items()} == {
         "surprisal": ((3, 5, 32), np.float32), "prior_entropy": ((3, 5, 32), np.float32),
         "strong_links_doc_head": ((3, 5, Hq), np.int32), "attn_entropy_doc_head": ((3, 5, Hq), np.float32),
         "kl_next_mean_abl_doc": ((5,), np.float32), "kl_next_uniform_doc": ((5,), np.float32),
-        "kl_attn_uniform_doc": ((5,), np.float32), "noise_kl_next_doc": ((5,), np.float32)}
+        "kl_attn_uniform_doc": ((5,), np.float32), "noise_kl_next_doc": ((5,), np.float32),
+        "link_doc": ((L,), np.int32), "link_head": ((L,), np.uint8), "link_t": ((L,), np.int16),
+        "link_s": ((L,), np.int16), "link_weight": ((L,), np.float32)}
     assert base["n_docs"] == 5 and base["offsets"] == [0, 16, 32] and base["seq_len"] == 32
     assert "config_sha256" in base and "provenance" in base
 
@@ -553,8 +690,15 @@ def test_baselines_match_direct_recomputation(run):
         assert ce == pytest.approx(float(measure.ce_from_logits(nat["logits"], ids).mean()), rel=1e-9)
         assert ce == pytest.approx(np.nanmean(arr["surprisal"][oi].astype(np.float64)), rel=1e-6)
 
-        counts = _strong_links_by_definition(nat["logp"].double().exp(), ev).sum((2, 3)).numpy()  # [docs, heads]
+        strong = _strong_links_by_definition(nat["logp"].double().exp(), ev)
+        counts = strong.sum((2, 3)).numpy()  # [docs, heads]
         assert counts.sum() > 0 and np.array_equal(arr["strong_links_doc_head"][oi], counts)
+        if oi == 0:  # the list of the strong links of the primary windows, in (document, head, t, s) order
+            where = strong.nonzero().numpy()
+            assert len(where) == L > 100
+            for i, key in enumerate(("link_doc", "link_head", "link_t", "link_s")):
+                assert arr[key].tolist() == where[:, i].tolist(), key
+            assert _close(arr["link_weight"], nat["logp"].double().exp()[strong].numpy(), rtol=1e-6, atol=0.0)
 
         p = nat["logp"].double().exp()
         entropy = -torch.where(p > 0, p * p.log(), torch.zeros_like(p)).sum(-1)  # [docs, heads, T]
@@ -576,6 +720,14 @@ def test_baselines_match_direct_recomputation(run):
         # each is the number its name says: nearer to its own direct value than to the other one
         assert kl32 != kl64 and abs(got32 - kl32) < abs(got32 - kl64) and abs(got64 - kl64) < abs(got64 - kl32)
         assert got32 == pytest.approx(got64, rel=1e-3)
+        # ... and at the scale of the known answer (exact identity), where float32 is rounding noise
+        known = base["identity_known_answer"]
+        ident = base["kl_dtype"]["identity"]
+        assert set(base["kl_dtype"]) == {"float32", "float64", "identity"} and set(ident) == {"float32", "float64",
+                                                                                           "n_docs"}
+        assert ident["float64"] == known["kl_next"] and ident["n_docs"] == known["n_docs"] == 5
+        assert abs(ident["float64"]) < 1e-12 and abs(ident["float32"]) < 1e-6
+        assert abs(ident["float32"] - ident["float64"]) > 100 * abs(ident["float64"])
 
         # uniform attention: KL(native || uniform over t+1 keys) = log(t+1) - entropy, exactly
         identity = (log_steps[None, None, :] - entropy).mean((1, 2)).numpy()
@@ -604,6 +756,8 @@ def test_baselines_match_direct_recomputation(run):
 
     known = base["identity_known_answer"]
     assert abs(known["kl_next"]) < 1e-6 and abs(known["kl_attn"]) < 1e-6
+    # the token pool of the tests has a manifest without the data facts: null, not an error
+    assert base["pool"] == {k: None for k in evaluate.POOL_KEYS} and len(evaluate.POOL_KEYS) == 6
     assert 0 <= known["identity_rel_err_q"] < 1e-4 and 0 <= known["identity_rel_err_k"] < 1e-4
     assert known["n_docs"] == 5 and known["n_calib_tokens"] == 6 * (32 - 4)  # stream positions >= calib_min_pos
 
@@ -626,11 +780,12 @@ def test_identity_known_answer_draws_a_fixed_subset_of_a_long_stream(tmp_path, t
     monkeypatch.setattr(evaluate, "fit_basis", spy)
     monkeypatch.setattr(evaluate, "IDENTITY_CALIB_TOKENS", 120)
     with precision.measurement_mode():
-        first = evaluate._identity_known_answer(sess)
-        second = evaluate._identity_known_answer(sess)
+        first, first_control = evaluate._identity_known_answer(sess)
+        second, second_control = evaluate._identity_known_answer(sess)
     assert first["n_calib_tokens"] == 120 and seen[0].shape == (120, ad.geometry.d_model)
-    assert first["n_docs"] == 4  # the first 2 * batch_docs of the five documents
-    assert torch.equal(seen[0], seen[1]) and first == second
+    assert first["n_docs"] == 4 == first_control["n_docs"]  # the first 2 * batch_docs of the five documents
+    assert torch.equal(seen[0], seen[1]) and first == second and first_control == second_control
+    assert first_control["float64"] == first["kl_next"]
     distance = (seen[0][:, None, :] - full[None, :, :]).abs().amax(-1)  # [kept, all rows]
     where = distance.argmin(1)
     assert distance.gather(1, where[:, None]).max() < 1e-5  # every kept row is a row of the stream ...
@@ -644,9 +799,31 @@ def test_identity_known_answer_draws_a_fixed_subset_of_a_long_stream(tmp_path, t
 
     monkeypatch.setattr(evaluate, "IDENTITY_CALIB_TOKENS", 168)  # exactly at the limit: every row
     with precision.measurement_mode():
-        assert evaluate._identity_known_answer(sess)["n_calib_tokens"] == 168
+        assert evaluate._identity_known_answer(sess)[0]["n_calib_tokens"] == 168
     assert (seen[2] - full).abs().max() < 1e-5
     assert seeds == [0, 0, 0]  # the basis of the specification: fit_basis(adapter, x, seed=0)
+
+
+@pytest.mark.parametrize("arch, planted_keys", [
+    ("neox", ("text_separation", "counts", "content_sha256", "format_version", "fingerprint", "eval_train_overlap")),
+    ("qwen", ("text_separation", "counts", "content_sha256")),  # a manifest of pool format 1
+])
+def test_baselines_carry_the_pool_facts(arch, planted_keys, tmp_path, tiny_neox, tiny_qwen):
+    sess = _session(tmp_path, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=[ArmSpec(name="A1", rate_cap=0.2)])
+    facts = {
+        "text_separation": {"n_eval_passed_over": 1, "passed_over": [{"index": 7, "reason": "copy"}]},
+        "counts": {"train": {"docs": 10, "tokens": 640}, "eval_docs": {"docs": 5, "tokens": 320}},
+        "content_sha256": {"train": "a" * 64, "eval_docs": "b" * 64},
+        "format_version": 2,
+        "fingerprint": "c" * 64,
+        "eval_train_overlap": {"ngram": 50, "n_docs": 5, "n_docs_with_shared_run": 1,
+                               "docs": [{"doc": 3, "longest_run": 61, "shared_starts": 12}]},
+    }
+    sess.pool.manifest.update({k: facts[k] for k in planted_keys})
+    base = evaluate.run_baselines(sess)
+    expected = {k: facts.get(k) if k in planted_keys else None for k in evaluate.POOL_KEYS}
+    assert base["pool"] == expected and read_json(sess.paths.baselines_json)["pool"] == expected
+    assert set(base["pool"]) == set(facts)
 
 
 def test_arm_evaluation_agrees_with_the_baselines(run):
@@ -971,19 +1148,29 @@ def test_links_without_any_pair_are_counted_not_hidden(tmp_path, tiny_neox):
     silent = arr["link_head"] == 2
     n_silent = int(silent.sum())
     assert n_silent == c["n_links_head"][2] > 0
-    assert (arr["rate_q"][:, 2] == 0).all() and res["rates"]["q"]["n_dead"] >= 32
+    assert (arr["rate_q"][:, 2] == 0).all() and (arr["rate_q_stream"][2] == 0).all()
+    rates = res["rates"]["q"]
+    assert rates["n_dead_eval"] == int((arr["rate_q"][0] == 0).sum()) >= 32
+    assert rates["n_dead_stream"] == int((arr["rate_q_stream"] == 0).sum()) >= 32
     assert res["rates"]["q"]["per_head"]["mean"][2] == 0.0
-    for name, value in (("link_total", 0), ("link_abs", 0), ("link_pos", 0), ("link_dl", 0), ("link_n80", 0),
+    for name, value in (("link_total", 0), ("link_abs", 0), ("link_pos", 0), ("link_dl", 0), ("link_n80", -1),
                         ("link_nsuff", -1), ("link_dd", 0), ("link_ds", 0), ("link_sd", 0)):
         assert (arr[name][silent] == value).all(), name  # zero queries: uniform attention, centred score 0
+    # undefined per-link values: marked, counted over all links, left out of the medians
+    assert (arr["link_n80"][~silent] > 0).all() and c["n80_undefined"] == n_silent
+    assert c["cancellation_undefined"] == int((arr["link_total"] == 0).sum()) >= n_silent
+    assert c["n80_pos_median"] == np.median(arr["link_n80"][~silent])
+    # the arithmetic check has no relative deviation on a link without pairs: skipped and counted
+    assert c["arith_n_skipped"] == n_silent and c["arith_max_rel"] < 1e-5
     assert c["q"]["n_links_no_credit"] == n_silent == c["k"]["n_links_no_credit"]
     assert arr["credit_q_doc"][:, 2].sum() == 0 and arr["credit_k_doc"][:, 2].sum() == 0
     L = c["n_links"]
     assert arr["credit_q_doc"].sum(dtype=np.float64) / L == pytest.approx(1.0 - n_silent / L, abs=1e-5)
     # undefined per-head quantities are NaN, never zero
     ph = c["per_head"]
-    assert all(math.isnan(as_float(ph[k][2])) for k in ("cancellation_median", "n_suff_net_median", "pair_share_ratio"))
-    assert ph["n80_pos_median"][2] == 0.0  # zero pairs reach 80 % of a zero positive mass (kernel definition)
+    assert all(math.isnan(as_float(ph[k][2])) for k in ("cancellation_median", "n_suff_net_median", "pair_share_ratio",
+                                                       "n80_pos_median"))
+    assert c["pair_share_ratio_heads_undefined"] == 1  # 0 / 0: a head with links and no centred score
     assert all(math.isnan(as_float(c[s]["per_head"]["dense_credit"]["0.2"][2])) for s in ("q", "k"))
     assert all(not math.isnan(as_float(ph["cancellation_median"][h])) for h in (0, 1, 3))
     # pooled summaries stay those of a distribution over the links that have credit
@@ -1049,11 +1236,20 @@ def test_identity_error_is_the_largest_relative_gap_over_links(tmp_path, tiny_ne
     assert c["n_links"] == len(gap) > 100 and _close(arr["link_dl"], dl, rtol=1e-6, atol=1e-5)
     assert as_float(c["identity_max_rel_err"]) == pytest.approx(gap.max(), rel=1e-6)
     assert gap.max() > 1.005 * np.median(gap)  # the largest gap, not a typical one
+    # the arithmetic check sees the same planted gap, relative to the pairs' absolute sum
+    abs_sum = np.array([k.abs for k in links])
+    assert c["arith_max_abs"] == pytest.approx(np.abs(total - dl).max(), rel=1e-6)
+    assert c["arith_max_rel"] == pytest.approx((np.abs(total - dl) / abs_sum).max(), rel=1e-6)
+    assert c["arith_max_rel"] > 1e-3 and c["arith_n_skipped"] == 0
     if shift is None:
         assert gap.max() == pytest.approx(np.abs(total).max() * 1e6, rel=1e-12)  # the floor of the denominator
-        assert math.isinf(as_float(c["pair_share_ratio"]))  # recorded, not hidden
+        # a ratio over a zero sum of centred scores is undefined: NaN, counted per head, not unbounded
+        assert math.isnan(as_float(c["pair_share_ratio"]))
+        assert all(math.isnan(as_float(v)) for v in c["per_head"]["pair_share_ratio"])
+        assert c["pair_share_ratio_heads_undefined"] == sum(n > 0 for n in c["n_links_head"]) == 4
     else:
         assert c["pair_share_ratio"] == pytest.approx(total.sum() / dl.sum(), rel=1e-6) and c["pair_share_ratio"] < 0.2
+        assert c["pair_share_ratio_heads_undefined"] == 0
 
 
 def test_arm_without_dense_neurons_has_no_block_shares(tmp_path, tiny_neox):
@@ -1089,7 +1285,8 @@ def test_link_cap_subsamples_the_records_but_not_the_aggregates(tmp_path, tiny_q
     assert (b["links_subsampled"], b["n_link_records"], b["medians_over"]) == (True, 60, "kept_subset")
     # everything that is not a median over links still uses all links
     for key in ("n_links_head", "links_per_doc", "pair_share_ratio", "identity_max_rel_err", "n_suff_undefined",
-                "block_share", "q", "k"):
+                "n80_undefined", "cancellation_undefined", "pair_share_ratio_heads_undefined", "arith_max_rel",
+                "arith_max_abs", "arith_n_skipped", "block_share", "q", "k"):
         assert a[key] == b[key], key
     assert a["per_head"]["pair_share_ratio"] == b["per_head"]["pair_share_ratio"]
     for key in ("credit_q_doc", "credit_k_doc", "n_links_doc_head", "rate_q"):
@@ -1105,7 +1302,7 @@ def test_link_cap_subsamples_the_records_but_not_the_aggregates(tmp_path, tiny_q
         assert np.array_equal(arr_a[key][where], arr_b[key], equal_nan=True), key
     assert len(set(arr_b["link_doc"].tolist())) == 5  # a uniform draw of 60 from ~500 reaches every document
     # medians are those of the kept records
-    assert b["n80_pos_median"] == np.median(arr_b["link_n80"])
+    assert b["n80_pos_median"] == np.median(arr_b["link_n80"][arr_b["link_n80"] >= 0])
     assert b["cancellation_median"] == pytest.approx(
         np.median(arr_b["link_abs"].astype(np.float64) / np.abs(arr_b["link_total"].astype(np.float64))))
     # and the draw is reproducible
@@ -1113,12 +1310,41 @@ def test_link_cap_subsamples_the_records_but_not_the_aggregates(tmp_path, tiny_q
     assert np.array_equal(_load(capped, "A1")[1]["link_t"], arr_b["link_t"])
 
 
+@pytest.mark.parametrize("arch", ARCHS)
+def test_link_records_are_the_same_for_every_arm_of_a_seed(arch, tmp_path, tiny_neox, tiny_qwen):
+    """The links are a property of the native model: two arms of a seed store the same links in
+    the same order, also when the cap of link records bites (the documented draw, seeded with
+    the seed alone); another seed draws another subset."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A4", rate_cap=0.2, static_bias=True, dense_rank=2)]
+    sess = _session(tmp_path, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=arms, seeds=(0, 1),
+                    max_link_records=60)
+    for seed in (0, 1):
+        for spec in arms:
+            make_arm_weights(sess, seed, spec, perturb=0.05 * (seed + 1))
+    every = np.array([(k.doc, k.head, k.t, k.s) for k in _links_by_definition(sess, _folded(sess, "A1"))])
+    n = len(every)
+    assert n > 100  # the cap of 60 records bites
+    kept = {}
+    for seed in (0, 1):
+        records = {}
+        for spec in arms:
+            c = evaluate.evaluate_arm(sess, seed, spec.name)["credit"]
+            assert c["n_links"] == n and c["links_subsampled"] and c["n_link_records"] == 60
+            arr = _load(sess, spec.name, seed)[1]
+            records[spec.name] = np.stack([arr[k].astype(np.int64) for k in ("link_doc", "link_head", "link_t",
+                                                                              "link_s")], 1)
+        assert np.array_equal(records["A1"], records["A4"])
+        drawn = np.sort(np.random.default_rng(seed).choice(n, size=60, replace=False))
+        assert np.array_equal(records["A1"], every[drawn])
+        kept[seed] = records["A1"]
+    assert not np.array_equal(kept[0], kept[1])
+
+
 def test_credit_pass_keeps_one_rotary_table(tmp_path, tiny_qwen, monkeypatch):
     """The credit kernels rotate every chunk of links at its own query positions.  No float64
-    rotary table per distinct length may be built, nor left in the session's adapter (up to
-    seq_len of them, about 1 GB for Qwen3-1.7B): one table of seq_len positions, sliced, gives
-    the very same numbers, whether the kernels get ``_credit_adapter``'s copy or the session's
-    adapter itself (which keeps one table per dtype and device)."""
+    rotary table per distinct length may be built or kept (up to seq_len of them, about 1 GB for
+    Qwen3-1.7B): the session's adapter keeps one table of seq_len positions per dtype and
+    slices it, and a second evaluation builds none."""
     spec = ArmSpec(name="A1", rate_cap=0.2)
     sess = _session(tmp_path, "qwen", tiny_qwen, arms=[spec], link_chunk=5)  # chunks end at many positions
     make_arm_weights(sess, 0, spec)
@@ -1133,16 +1359,13 @@ def test_credit_pass_keeps_one_rotary_table(tmp_path, tiny_qwen, monkeypatch):
     monkeypatch.setattr(type(ad), "_build_rope_tables", spy)
     first = evaluate.evaluate_arm(sess, 0, "A1")
     assert first["credit"]["n_links"] > 100
-    assert [(T, own) for T, dtype, own in built if dtype == torch.float64] == [(32, False)]
-    assert all(cos.dtype != torch.float64 for cos, _ in ad._rope_cache.values())
-    stored = _load(sess, "A1")[1]
-
-    # the session's adapter itself (what the kernels see without ``_credit_adapter``): one table as well
-    built.clear()
-    monkeypatch.setattr(evaluate, "_credit_adapter", lambda adapter, T: adapter)
-    again = evaluate.evaluate_arm(sess, 0, "A1", force=True)
     assert [(T, own) for T, dtype, own in built if dtype == torch.float64] == [(32, True)]
     assert [tuple(cos.shape) for cos, _ in ad._rope_cache.values() if cos.dtype == torch.float64] == [(32, 16)]
+    stored = _load(sess, "A1")[1]
+
+    built.clear()
+    again = evaluate.evaluate_arm(sess, 0, "A1", force=True)
+    assert [T for T, dtype, _ in built if dtype == torch.float64] == []  # the table is reused, not rebuilt
     assert again["credit"] == first["credit"]
     for key in [*evaluate.LINK_DTYPES, "credit_q_doc", "credit_k_doc"]:
         assert np.array_equal(_load(sess, "A1")[1][key], stored[key], equal_nan=True), key
@@ -1173,6 +1396,8 @@ def test_second_run_skips_and_force_recomputes(tmp_path, tiny_neox, monkeypatch,
     torch.backends.cudnn.allow_tf32 = True
     before = (_precision_view(), _backend_precision())
     assert before[0] == (True, True, "medium")
+    # precondition: outside the measurement a plain float32 product is not exact now
+    assert _cpu_matmul_error() > 1e-3 or not _bf16_cpu()
     first = evaluate.run_evaluation(sess)
     assert (_precision_view(), _backend_precision()) == before
     ieee = ("ieee", "ieee") if _backend_precision()[0] is not None else (None, None)
@@ -1201,6 +1426,221 @@ def test_second_run_skips_and_force_recomputes(tmp_path, tiny_neox, monkeypatch,
         assert again[key] == stored[key], key  # and the measurement is deterministic
     with pytest.raises(ValueError, match="unknown arms"):
         evaluate.run_evaluation(sess, arms=["A9"])
+
+
+def test_pairs_that_are_not_planned_are_left_out(tmp_path, tiny_neox):
+    """``cfg.planned(seed, arm)`` (contract 1.1), from the config itself: an arm whose ``seeds``
+    leave a seed out is neither evaluated nor listed for that seed, even where its weights exist
+    and even when asked for by name; a planned pair without weights is listed as missing."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2, seeds=[0]), ArmSpec(name="B", rate_cap=0.2)]
+    sess = _session(tmp_path, "neox", tiny_neox, arms=arms, seeds=(0, 1))
+    assert [sess.cfg.planned(s, a) for s in (0, 1) for a in ("A1", "B")] == [True, True, False, True]
+    for seed in (0, 1):
+        make_arm_weights(sess, seed, arms[0])  # weights of the unplanned pair (1, A1) exist as well
+    assert evaluate.run_evaluation(sess) == {"evaluated": [[0, "A1"]], "skipped": [],
+                                             "missing_weights": [[0, "B"], [1, "B"]]}
+    assert not sess.paths.eval_json(1, "A1").exists() and not sess.paths.eval_npz(1, "A1").exists()
+    assert evaluate.run_evaluation(sess, seeds=[1], arms=["A1"]) == {"evaluated": [], "skipped": [],
+                                                                     "missing_weights": []}
+    assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"]],
+                                             "missing_weights": [[0, "B"], [1, "B"]]}
+    assert not sess.paths.eval_json(1, "A1").exists()
+
+
+def test_seeds_that_are_not_in_the_config_are_refused(tmp_path, tiny_neox):
+    """A seed the config does not have is an error, not an empty result: nothing runs."""
+    spec = ArmSpec(name="A1", rate_cap=0.2)
+    sess = _session(tmp_path, "neox", tiny_neox, arms=[spec], seeds=(0, 1))
+    make_arm_weights(sess, 0, spec)
+    for seeds, unknown in (([7], [7]), ([0, 2], [2]), ([1, 0, 3, 4], [3, 4])):
+        message = f"seeds {unknown} are not in the config (config seeds: [0, 1])"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            evaluate.run_evaluation(sess, seeds=seeds)
+    assert not sess.paths.baselines_json.exists() and not sess.paths.eval_json(0, "A1").exists()
+    assert evaluate.run_evaluation(sess, seeds=[0])["evaluated"] == [[0, "A1"]]
+
+
+def test_a_result_is_tied_to_its_npz_and_to_the_code_that_computed_it(tmp_path, tiny_neox, monkeypatch):
+    """An NPZ that is not the one its JSON records (an interrupted run, a file copied in, a result
+    of a version that did not record it) is not returned: both files are computed again.  A result
+    of other code is refused until ``force=True`` -- the baselines, an arm, and an arm whose code
+    is unchanged but whose baselines are of other code."""
+    spec = ArmSpec(name="A1", rate_cap=0.2)
+    sess = _session(tmp_path, "neox", tiny_neox, arms=[spec])
+    make_arm_weights(sess, 0, spec)
+    paths = sess.paths
+    evaluate.run_evaluation(sess)
+    res, arr = _load(sess, "A1")
+    base = read_json(paths.baselines_json)
+    with np.load(paths.baselines_npz) as f:
+        base_arrays = {k: f[k] for k in f.files}
+    stable = ("fidelity", "rates", "credit", "shards", "noise_recheck", "weights_sha256", "links_sha256")
+
+    # an evaluation NPZ of other content next to the JSON
+    np.savez_compressed(paths.eval_npz(0, "A1"), **{**arr, "link_n80": np.full_like(arr["link_n80"], 99)})
+    assert sha256_file(paths.eval_npz(0, "A1")) != res["npz_sha256"]
+    again = evaluate.evaluate_arm(sess, 0, "A1")
+    assert again["npz_sha256"] == sha256_file(paths.eval_npz(0, "A1"))
+    assert np.array_equal(_load(sess, "A1")[1]["link_n80"], arr["link_n80"])
+    assert all(again[k] == res[k] for k in stable)
+    # a result without the record (an older version of this stage) is computed again as well
+    write_json(paths.eval_json(0, "A1"), {k: v for k, v in again.items() if k != "npz_sha256"})
+    assert "npz_sha256" in evaluate.evaluate_arm(sess, 0, "A1")
+    # the same for the baselines: a foreign NPZ (here one link fewer) is replaced by a recomputation
+    np.savez_compressed(paths.baselines_npz, **{k: (v[1:] if k in evaluate.LINK_LIST_KEYS else v)
+                                                for k, v in base_arrays.items()})
+    assert sha256_file(paths.baselines_npz) != base["npz_sha256"]
+    rebuilt = evaluate.run_baselines(sess)
+    with np.load(paths.baselines_npz) as f:
+        assert all(np.array_equal(f[k], v, equal_nan=True) for k, v in base_arrays.items())
+    assert rebuilt["links_sha256"] == base["links_sha256"] and rebuilt["native"] == base["native"]
+
+    # results of other code
+    tampered = read_json(paths.eval_json(0, "A1"))
+    tampered["code_sha256"] = {**tampered["code_sha256"], "dauerfeuer.credit": "0" * 64}
+    write_json(paths.eval_json(0, "A1"), tampered)
+    with pytest.raises(RuntimeError, match=r"seed 0, arm A1 .*\(code_sha256 differ\); rerun with force=True"):
+        evaluate.evaluate_arm(sess, 0, "A1")
+    with pytest.raises(RuntimeError, match="code_sha256 differ.*force=True"):
+        evaluate.run_evaluation(sess)
+    assert read_json(paths.eval_json(0, "A1")) == tampered  # nothing was overwritten
+    fresh = evaluate.evaluate_arm(sess, 0, "A1", force=True)
+    assert fresh["code_sha256"] == res["code_sha256"] and all(fresh[k] == res[k] for k in stable)
+
+    real = evaluate._code_sha256  # the code changes (here: the measurement helpers)
+    monkeypatch.setattr(evaluate, "_code_sha256", lambda s: {**real(s), "dauerfeuer.measure": "1" * 64})
+    with pytest.raises(RuntimeError, match=r"the baselines in .*\(code_sha256 differ\); rerun with force=True"):
+        evaluate.run_baselines(sess)
+    with pytest.raises(RuntimeError, match=r"the baselines in .*code_sha256 differ"):
+        evaluate.evaluate_arm(sess, 0, "A1")  # its links come from those baselines
+    assert evaluate.run_baselines(sess, force=True)["code_sha256"]["dauerfeuer.measure"] == "1" * 64
+    with pytest.raises(RuntimeError, match=r"seed 0, arm A1 .*\(code_sha256 differ\); rerun with force=True"):
+        evaluate.evaluate_arm(sess, 0, "A1")
+    assert evaluate.run_evaluation(sess, force=True)["evaluated"] == [[0, "A1"]]
+    assert read_json(paths.eval_json(0, "A1"))["code_sha256"]["dauerfeuer.measure"] == "1" * 64
+
+
+@pytest.mark.parametrize("arch", ARCHS)
+def test_every_arm_takes_its_links_from_the_baselines(arch, tmp_path, tiny_neox, tiny_qwen, monkeypatch):
+    """The strong links are found once, by the baselines, and stored; every arm's credit pass
+    uses that list.  Planted: a native pass that loses links (as a weight within rounding of
+    ``eval.link_min_weight`` can on another device) while one arm is evaluated after the
+    baselines: that arm still has every link, the same records (cap 60 bites) and link counts
+    equal to the baselines'.  Without baselines (a pilot round) the list comes from a native pass
+    of the evaluation itself, with the same links; baselines that appear later with the same list
+    leave the result valid, with another list they make it stale."""
+    model = tiny_neox if arch == "neox" else tiny_qwen
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="B", rate_cap=0.2)]
+    sess = _session(tmp_path / "main", arch, model, arms=arms, max_link_records=60)
+    for spec in arms:
+        make_arm_weights(sess, 0, spec, perturb=0.05)
+    base = evaluate.run_baselines(sess)
+    with np.load(sess.paths.baselines_npz) as f:
+        listed = {k: f[k] for k in evaluate.LINK_LIST_KEYS}
+        per_doc_head = f["strong_links_doc_head"][0]
+    # the stored list is the definition's: native weights of all documents in one batch
+    with torch.no_grad():
+        weight = sess.adapter.attend_native(sess.adapter.capture_x(sess.model, sess.pool.eval_windows(0)))["logp"]
+    mask = _strong_links_by_definition(weight.double().exp(), sess.cfg.eval)
+    where = mask.nonzero().numpy()
+    n = len(where)
+    assert n > 100 and per_doc_head.sum() == n and base["links_sha256"] == evaluate.links_sha256(listed)
+    for i, key in enumerate(("link_doc", "link_head", "link_t", "link_s")):
+        assert listed[key].tolist() == where[:, i].tolist(), key
+        assert listed[key].dtype == evaluate.LINK_DTYPES[key]
+    assert _close(listed["link_weight"], weight.double().exp()[mask].numpy(), rtol=1e-6, atol=0.0)
+    assert evaluate.strong_link_list(sess)[1] == "baselines"
+
+    first = evaluate.evaluate_arm(sess, 0, "A1")["credit"]
+    real = measure.strong_links
+    lost = []
+
+    def lossy(logp, *settings):  # the first link of every batch is not found
+        links = real(logp, *settings)
+        lost.append(len(links) > 0)
+        return links[1:]
+
+    monkeypatch.setattr(measure, "strong_links", lossy)
+    second = evaluate.evaluate_arm(sess, 0, "B")["credit"]
+    monkeypatch.setattr(measure, "strong_links", real)
+    for c in (first, second):
+        assert c["n_links"] == n and c["n_link_records"] == 60 and c["links_from"] == "baselines"
+    ident = ("link_doc", "link_head", "link_t", "link_s", "link_weight")
+    rec = {arm: _load(sess, arm)[1] for arm in ("A1", "B")}
+    drawn = np.sort(np.random.default_rng(0).choice(n, size=60, replace=False))
+    for key in ident:
+        assert np.array_equal(rec["A1"][key], rec["B"][key]) and np.array_equal(rec["A1"][key], listed[key][drawn])
+    for arm in ("A1", "B"):
+        assert np.array_equal(rec[arm]["n_links_doc_head"], per_doc_head), arm
+    assert read_json(sess.paths.eval_json(0, "B"))["links_sha256"] == base["links_sha256"]
+
+    # without baselines: the same links from a native pass of the evaluation
+    pilot = _session(tmp_path / "pilot", arch, model, arms=arms, name="pilot", max_link_records=60)
+    _store(pilot, "A1", _folded(sess, "A1"))
+    alone = evaluate.evaluate_arm(pilot, 0, "A1")
+    assert not pilot.paths.baselines_json.exists() and not pilot.paths.baselines_npz.exists()
+    assert alone["credit"]["links_from"] == "native_pass" and alone["links_sha256"] == base["links_sha256"]
+    for key in ("fidelity", "rates", "shards"):
+        assert alone[key] == read_json(sess.paths.eval_json(0, "A1"))[key], key
+    assert {k: v for k, v in alone["credit"].items() if k != "links_from"} == {
+        k: v for k, v in first.items() if k != "links_from"}
+    assert all(np.array_equal(_load(pilot, "A1")[1][k], v, equal_nan=True) for k, v in rec["A1"].items())
+    evaluate.run_baselines(pilot)  # the same list: the result stands
+    assert evaluate.evaluate_arm(pilot, 0, "A1") == alone
+    monkeypatch.setattr(measure, "strong_links", lossy)
+    evaluate.run_baselines(pilot, force=True)  # baselines with another list: the result is stale
+    monkeypatch.setattr(measure, "strong_links", real)
+    assert read_json(pilot.paths.baselines_json)["links_sha256"] != base["links_sha256"]
+    with pytest.raises(RuntimeError, match=r"seed 0, arm A1 .*\(links_sha256 differ\); rerun with force=True"):
+        evaluate.evaluate_arm(pilot, 0, "A1")
+    assert evaluate.evaluate_arm(pilot, 0, "A1", force=True)["credit"]["n_links"] < n
+
+    # a stored list that disagrees with the stored link counts or with the hash in the JSON is refused
+    with np.load(sess.paths.baselines_npz) as f:
+        arrays = {k: f[k] for k in f.files}
+    for changed in ({**arrays, **{k: arrays[k][1:] for k in evaluate.LINK_LIST_KEYS}},  # one link fewer
+                    {**arrays, "link_weight": arrays["link_weight"] * np.float32(0.5)}):  # other weights
+        atomic_save_npz(sess.paths.baselines_npz, **changed)
+        write_json(sess.paths.baselines_json, {**base, "npz_sha256": sha256_file(sess.paths.baselines_npz)})
+        with pytest.raises(ValueError, match="does not agree with the link counts and the hash"):
+            evaluate.evaluate_arm(sess, 0, "A1", force=True)
+    # and so is one out of order
+    swapped = {k: v.copy() for k, v in arrays.items()}
+    for key in evaluate.LINK_LIST_KEYS:
+        swapped[key][[0, 1]] = swapped[key][[1, 0]]
+    atomic_save_npz(sess.paths.baselines_npz, **swapped)
+    write_json(sess.paths.baselines_json, {**base, "npz_sha256": sha256_file(sess.paths.baselines_npz)})
+    with pytest.raises(ValueError, match="not strictly ordered"):
+        evaluate.evaluate_arm(sess, 0, "A1", force=True)
+
+
+def test_no_link_records_when_the_cap_is_zero(tmp_path, tiny_neox):
+    """``eval.max_link_records = 0``: no per-link record is stored and every median over links
+    is NaN (not 0), while the counts and every aggregate over all links are those of the
+    uncapped run."""
+    spec = ArmSpec(name="A1", rate_cap=0.2)
+    full = _session(tmp_path / "full", "neox", tiny_neox, arms=[spec], name="full")
+    none = _session(tmp_path / "none", "neox", tiny_neox, arms=[spec], name="none", max_link_records=0)
+    _store(none, "A1", make_arm_weights(full, 0, spec))
+    a, b = evaluate.evaluate_arm(full, 0, "A1")["credit"], evaluate.evaluate_arm(none, 0, "A1")["credit"]
+    arr_a, arr_b = _load(full, "A1")[1], _load(none, "A1")[1]
+    assert a["n_links"] == b["n_links"] > 100 and len(arr_a["link_doc"]) == a["n_links"]
+    assert (b["links_subsampled"], b["n_link_records"], b["medians_over"]) == (True, 0, "kept_subset")
+    for name, dtype in evaluate.LINK_DTYPES.items():
+        assert arr_b[name].shape == (0,) and arr_b[name].dtype == dtype, name
+    medians = ("pair_share_median", "cancellation_median", "n80_pos_median", "n_suff_net_median")
+    assert not any(math.isnan(as_float(a[k])) for k in medians)
+    assert all(math.isnan(as_float(b[k])) for k in medians)
+    for key in ("cancellation_median", "n80_pos_median", "n_suff_net_median"):
+        assert not any(math.isnan(as_float(v)) for v in a["per_head"][key]), key
+        assert all(math.isnan(as_float(v)) for v in b["per_head"][key]) and len(b["per_head"][key]) == 4, key
+    for key in ("n_links_head", "links_per_doc", "pair_share_ratio", "identity_max_rel_err", "n_suff_undefined",
+                "n80_undefined", "cancellation_undefined", "pair_share_ratio_heads_undefined", "arith_max_rel",
+                "arith_max_abs", "arith_n_skipped", "block_share", "q", "k", "links_from"):
+        assert a[key] == b[key], key
+    assert a["per_head"]["pair_share_ratio"] == b["per_head"]["pair_share_ratio"]
+    for key in ("credit_q_doc", "credit_k_doc", "n_links_doc_head", "rate_q", "rate_k"):
+        assert np.array_equal(arr_a[key], arr_b[key]), key
 
 
 def test_result_computed_from_other_inputs_is_refused(tmp_path, tiny_neox):
@@ -1432,24 +1872,48 @@ def test_measurements_do_not_follow_a_reduced_float32_precision(arch, tmp_path, 
     """A process that set the float32 matmul precision "medium" (oneDNN then multiplies float32
     matrices in bfloat16 on CPU, cuBLAS in TF32): the known answers stay at float32 rounding
     (in bfloat16 they are 1e-7 to 1e-4) and every number equals that of a process that left the
-    precision at "highest"."""
-    spec = ArmSpec(name="IDENT", init="ica_identity", rate_cap=None)
+    precision at "highest": the baselines, the identity arm and an arm with a dense path, their
+    summaries and every stored array."""
+    specs = [next(a for a in _arms() if a.name == name) for name in ("IDENT", "A4")]
     results = {}
     for matmul_precision in ("highest", "medium"):
         torch.set_float32_matmul_precision("highest")
-        sess = _session(tmp_path / matmul_precision, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=[spec])
-        make_arm_weights(sess, 0, spec, perturb=0.0)  # the same weights in both runs
+        sess = _session(tmp_path / matmul_precision, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=specs)
+        make_arm_weights(sess, 0, specs[0], perturb=0.0)  # the same weights in both runs
+        dense = make_arm_weights(sess, 0, specs[1], save=False)
+        gen = torch.Generator().manual_seed(5)
+        for side in (dense.q, dense.k):  # an untrained dense path is exactly zero: give it content
+            side.dp_bias.copy_(0.5 * torch.randn(side.dp_bias.shape, generator=gen))
+            side.dp_B.copy_(0.5 * torch.randn(side.dp_B.shape, generator=gen))
+        _store(sess, "A4", dense)
         torch.set_float32_matmul_precision(matmul_precision)
-        results[matmul_precision] = (evaluate.run_baselines(sess), evaluate.evaluate_arm(sess, 0, "IDENT"))
+        if matmul_precision == "medium":  # precondition: the setting reduces a plain float32 product
+            if not _bf16_cpu():
+                pytest.skip('oneDNN has no bfloat16 on this CPU: "medium" leaves float32 products exact')
+            assert _cpu_matmul_error() > 1e-3
+        results[matmul_precision] = (evaluate.run_baselines(sess),
+                                     {name: evaluate.evaluate_arm(sess, 0, name) for name in ("IDENT", "A4")})
         assert torch.get_float32_matmul_precision() == matmul_precision
-    (base, arm), (base_m, arm_m) = results["highest"], results["medium"]
+        with np.load(sess.paths.baselines_npz) as f:
+            arrays = {"baselines": {k: f[k] for k in f.files}}
+        arrays.update({name: _load(sess, name)[1] for name in ("IDENT", "A4")})
+        results[matmul_precision] += (arrays,)
+    (base, arms, arrays), (base_m, arms_m, arrays_m) = results["highest"], results["medium"]
     known = base_m["identity_known_answer"]
     assert abs(known["kl_next"]) < 1e-10 and abs(known["kl_attn"]) < 1e-10
-    assert abs(arm_m["fidelity"]["0"]["kl_next"]) < 1e-10 and abs(arm_m["fidelity"]["0"]["kl_attn"]) < 1e-10
-    for key in ("native", "identity_known_answer", "mean_ablation", "uniform_attention", "kl_dtype", "noise_floor"):
+    ident = arms_m["IDENT"]["fidelity"]["0"]
+    assert abs(ident["kl_next"]) < 1e-10 and abs(ident["kl_attn"]) < 1e-10
+    assert arms_m["A4"]["credit"]["arith_max_rel"] < 1e-4  # float32 rounding, not bfloat16
+    for key in ("native", "identity_known_answer", "mean_ablation", "uniform_attention", "kl_dtype", "noise_floor",
+                "pool"):
         assert base_m[key] == base[key], key
-    for key in ("fidelity", "rates", "credit", "shards", "noise_recheck"):
-        assert arm_m[key] == arm[key], key
+    for name in ("IDENT", "A4"):
+        for key in ("fidelity", "rates", "credit", "shards", "noise_recheck", "weights_sha256"):
+            assert arms_m[name][key] == arms[name][key], (name, key)
+    for name, stored in arrays.items():
+        assert set(arrays_m[name]) == set(stored), name
+        for key, value in stored.items():
+            assert np.array_equal(arrays_m[name][key], value, equal_nan=True), (name, key)
 
 
 def test_small_helpers():
@@ -1479,5 +1943,284 @@ def test_small_helpers():
     b = torch.randn(2, 4, 11, generator=torch.Generator().manual_seed(2))
     kl32 = evaluate._kl_float32(a, b)
     assert kl32.dtype == torch.float32 and torch.allclose(kl32.double(), measure.kl_from_logits(a, b), atol=1e-5)
-    # one document at a time gives the same as the whole batch
-    assert torch.allclose(evaluate._per_doc(measure.kl_from_logits, a, b), measure.kl_from_logits(a, b), atol=1e-15)
+
+
+def _causal_log_pattern(gen, *shape):
+    T = shape[-1]
+    mask = torch.ones(T, T, dtype=torch.bool).tril()
+    return torch.log_softmax(torch.randn(*shape, generator=gen).masked_fill(~mask, float("-inf")), -1)
+
+
+class _LargestFloat64(TorchDispatchMode):
+    """Records the largest float64 tensor (elements, operation, shape) any aten operation returns."""
+
+    def __init__(self):
+        super().__init__()
+        self.largest = (0, "", ())
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        for t in tree_flatten(out)[0]:
+            if isinstance(t, torch.Tensor) and t.dtype == torch.float64 and t.numel() > self.largest[0]:
+                self.largest = (t.numel(), func.__name__, tuple(t.shape))
+        return out
+
+
+@pytest.mark.parametrize("arch", ARCHS)
+def test_no_float64_copy_of_a_document_or_a_batch(tmp_path, arch, monkeypatch):
+    """Memory (module docstring): no pass makes a float64 copy of a batch's or a document's
+    patterns or logits.  The largest float64 tensors are the documented ones: spans of at most
+    ``F64_CHUNK_ELEMENTS`` elements, the credit pass's key tensors ``[T, Mk, d_head]`` per
+    (document, key head) and pair matrices ``[link_chunk, Mq, Mk]`` per chunk, a document's
+    attention output ``[T, d_model]`` and a (document, head)'s scores ``[T, T]``; at these sizes
+    all of them are smaller than one document's patterns ``[Hq, T, T]`` or logits ``[T, V]``."""
+    B, T, heads, vocab = 3, 128, 8, 2048
+    monkeypatch.setattr(evaluate, "F64_CHUNK_ELEMENTS", 4096)
+    spec = next(a for a in _arms() if a.name == "A4")  # with a dense path
+    cfg = tiny_cfg(name="f64", arms=[spec], seeds=(0,))
+    cfg.data.seq_len = cfg.data.eval_min_tokens = T
+    cfg.data.eval_offsets = [0]
+    cfg.data.eval_docs = cfg.data.stream_val_seqs = cfg.eval.batch_docs = B
+    cfg.data.train_tokens = 4 * T
+    cfg.eval.early_pos_edges = [8, 16]
+    model = (make_tiny_gptneox(heads=heads, d_model=16 * heads, vocab=vocab) if arch == "neox"
+             else make_tiny_qwen3(heads=heads, kv_heads=heads // 2, d_model=16 * heads, vocab=vocab))
+    sess = make_session(tmp_path, arch=arch, cfg=cfg, model=model)
+    folded = make_arm_weights(sess, 0, spec, save=False)
+    gen = torch.Generator().manual_seed(5)
+    for side in (folded.q, folded.k):  # an untrained dense path is exactly zero: give it content
+        side.dp_bias.copy_(0.5 * torch.randn(side.dp_bias.shape, generator=gen))
+        side.dp_B.copy_(0.5 * torch.randn(side.dp_B.shape, generator=gen))
+    _store(sess, "A4", folded)
+    g, ad = sess.adapter.geometry, sess.adapter
+    Mq, Mk = folded.q.n_neurons, folded.k.n_neurons
+    documented = max(4096, T * Mk * g.d_head, cfg.eval.link_chunk * Mq * Mk, T * g.d_model, T * T)
+    assert documented < min(g.n_q_heads * T * T, T * vocab)  # the test tells them apart
+    ids = sess.pool.eval_windows(0)
+    assert tuple(ids.shape) == (B, T)
+    uniform = ad.log_pattern(torch.zeros(1, 1, T, T))
+    links = evaluate.strong_link_list(sess)[0]
+    assert len(links["link_doc"]) > 100
+    passes = {
+        "fidelity": lambda: evaluate._fidelity_batch(sess, folded, ids, precision_control=True),
+        "native": lambda: evaluate._native_batch(sess, ids, torch.zeros(g.d_model), uniform, True, True),
+        "noise floor": lambda: evaluate._noise_floor(sess, ids, 2, 3),
+        "credit": lambda: evaluate._credit_pass(sess, folded, torch.zeros(g.n_q_heads, Mq, dtype=torch.bool),
+                                                torch.zeros(g.n_k_heads, Mk, dtype=torch.bool), links),
+    }
+    with precision.measurement_mode():
+        for name, run_pass in passes.items():
+            tracker = _LargestFloat64()
+            with tracker:
+                run_pass()
+            assert 0 < tracker.largest[0] <= documented, (name, tracker.largest, documented)
+        tracker = _LargestFloat64()  # the strong links without stored baselines: no float64 at all
+        with tracker:
+            assert evaluate.links_sha256(evaluate._native_link_list(sess)) == evaluate.links_sha256(links)
+        assert tracker.largest == (0, "", ())
+
+
+class _LiveBatches(TorchDispatchMode):
+    """Weak references to the storage of every float32 tensor an aten operation returns that is
+    a batch of attention patterns ``[b, n_heads, T, T]`` or of logits ``[b, T, V]`` (the storage
+    exactly that size: no view of another tensor), so that the live ones can be counted at any
+    moment (``live``: ``{"pattern": {b: n}, "logits": {b: n}}``)."""
+
+    def __init__(self, n_heads, T, V):
+        super().__init__()
+        self.shapes = {4: (n_heads, T, T), 3: (T, V)}
+        self.refs = {}  # storage address -> (kind, b, weak reference)
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        for t in tree_flatten(out)[0]:
+            if (isinstance(t, torch.Tensor) and t.dtype == torch.float32 and t.dim() in self.shapes
+                    and tuple(t.shape[1:]) == self.shapes[t.dim()]
+                    and t.untyped_storage().nbytes() == 4 * t.numel()):
+                storage = t.untyped_storage()
+                self.refs[storage.data_ptr()] = ("pattern" if t.dim() == 4 else "logits", t.shape[0],
+                                                 StorageWeakRef(storage))
+        return out
+
+    def live(self):
+        found = {"pattern": {}, "logits": {}}
+        for kind, b, ref in self.refs.values():
+            if not ref.expired():
+                found[kind][b] = found[kind].get(b, 0) + 1
+        return found
+
+
+@pytest.mark.parametrize("arch", ARCHS)
+def test_live_patterns_and_logits_stay_within_the_documented_memory(arch, tmp_path, tiny_neox, tiny_qwen,
+                                                                     monkeypatch):
+    """Memory (module docstring), counted: the float32 attention patterns ``[B, Hq, T, T]`` and
+    logits ``[B, T, V]`` alive while an arm is evaluated (no baselines on file).  While an
+    attention output is mixed: at most 4 patterns and 1 logits tensor in the fidelity pass
+    (Lg + 4 Pt), at most 3 patterns and no logits in the credit pass and in the native pass that
+    finds the strong links (3 Pt), all of the batch at hand; while the credit pass takes the
+    centred scores of the links: the scores alone (1 Pt); while pair matrices are computed: no
+    pattern and no logits at all."""
+    model = tiny_neox if arch == "neox" else tiny_qwen
+    spec = next(a for a in _arms() if a.name == "A4")  # with a dense path
+    sess = _session(tmp_path, arch, model, arms=[spec])
+    folded = make_arm_weights(sess, 0, spec, save=False)
+    gen = torch.Generator().manual_seed(5)
+    for side in (folded.q, folded.k):
+        side.dp_bias.copy_(0.5 * torch.randn(side.dp_bias.shape, generator=gen))
+        side.dp_B.copy_(0.5 * torch.randn(side.dp_B.shape, generator=gen))
+    _store(sess, "A4", folded)
+    Hq, T, V = sess.adapter.geometry.n_q_heads, sess.pool.seq_len, model.config.vocab_size
+    tracker = _LiveBatches(Hq, T, V)
+    stage, worst, calls = ["other"], {}, {}
+
+    def note(where, batch):
+        found = tracker.live()
+        key = (stage[0], where)
+        calls[key] = calls.get(key, 0) + 1
+        counts = (sum(found["pattern"].values()), sum(found["logits"].values()),
+                  found["pattern"].get(batch, 0), found["logits"].get(batch, 0))
+        worst[key] = tuple(max(a, b) for a, b in zip(worst.get(key, (0, 0, 0, 0)), counts))
+
+    real_mix, real_pair, real_centred = type(sess.adapter).mix, credit.link_pair_matrix, credit.centred_logit
+    real_fidelity, real_credit, real_links = evaluate._fidelity_batch, evaluate._credit_batch, evaluate._native_link_list
+
+    def mix(self, pattern, v):
+        note("mix", pattern.shape[0])
+        return real_mix(self, pattern, v)
+
+    def pair(*args, **kwargs):
+        note("pair matrix", None)
+        return real_pair(*args, **kwargs)
+
+    def centred(*args, **kwargs):
+        note("centred logit", None)
+        return real_centred(*args, **kwargs)
+
+    def staged(name, fn):
+        def run(*args, **kwargs):
+            stage[0] = name
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                stage[0] = "other"
+        return run
+
+    monkeypatch.setattr(type(sess.adapter), "mix", mix)
+    monkeypatch.setattr(credit, "link_pair_matrix", pair)
+    monkeypatch.setattr(credit, "centred_logit", centred)
+    monkeypatch.setattr(evaluate, "_fidelity_batch", staged("fidelity", real_fidelity))
+    monkeypatch.setattr(evaluate, "_credit_batch", staged("credit", real_credit))
+    monkeypatch.setattr(evaluate, "_native_link_list", staged("strong links", real_links))
+    with tracker:
+        res = evaluate.evaluate_arm(sess, 0, "A4")
+    assert res["credit"]["n_links"] > 100 and res["credit"]["links_from"] == "native_pass"
+    assert calls[("credit", "pair matrix")] > 20 and calls[("fidelity", "mix")] > 12
+    assert calls[("credit", "mix")] == calls[("strong links", "mix")] == 2  # batches of 3 and 2 documents
+    # (patterns of any batch, logits of any batch, patterns of this batch, logits of this batch)
+    assert worst[("credit", "pair matrix")] == (0, 0, 0, 0)
+    assert worst[("credit", "centred logit")][:2] == (1, 0) and calls[("credit", "centred logit")] >= 10
+    for stage_name in ("credit", "strong links"):
+        assert 1 <= worst[(stage_name, "mix")][2] <= 3 and worst[(stage_name, "mix")][3] == 0, stage_name
+    assert 1 <= worst[("fidelity", "mix")][2] <= 4 and worst[("fidelity", "mix")][3] <= 1
+    for stage_name in ("credit", "strong links", "fidelity"):  # nothing of another batch is alive
+        assert worst[(stage_name, "mix")][:2] == worst[(stage_name, "mix")][2:], stage_name
+
+
+def test_float64_temporaries_are_cut_into_spans(monkeypatch):
+    """The per-token KL, cross-entropy and entropy functions run on one document and one span of
+    rows at a time: whatever the span, the numbers are those of the whole batch, and no call
+    sees more than ``F64_CHUNK_ELEMENTS`` elements of a tensor (at least one row)."""
+    gen = torch.Generator().manual_seed(3)
+    B, T, V, H = 3, 9, 13, 2
+    lp, lq = torch.randn(B, T, V, generator=gen), torch.randn(B, T, V, generator=gen)
+    ids = torch.randint(0, V, (B, T), generator=gen)
+    pa, pb = _causal_log_pattern(gen, B, H, T, T), _causal_log_pattern(gen, B, H, T, T)
+    whole = {
+        "kl": measure.kl_from_logits(lp, lq), "kl32": evaluate._kl_float32(lp, lq),
+        "ce": measure.ce_from_logits(lp, ids), "sp": measure.surprisal_and_prior_entropy(lp, ids),
+        "pkl": measure.pattern_kl64(pa, pb), "ent": evaluate._pattern_entropy(pa),
+    }
+    real_kl = measure.kl_from_logits
+    seen = []
+
+    def spy(p, q):
+        seen.append(p.numel())
+        return real_kl(p, q)
+
+    for limit, rows in ((1, 1), (2 * V + 1, 2), (4 * V, 4), (1 << 24, T)):
+        monkeypatch.setattr(evaluate, "F64_CHUNK_ELEMENTS", limit)
+        seen.clear()
+        assert torch.equal(evaluate._by_rows(spy, lp, lq, axis=1), whole["kl"])
+        assert len(seen) == B * math.ceil(T / rows) and max(seen) == rows * V
+        assert torch.equal(evaluate._by_rows(evaluate._kl_float32, lp, lq, axis=1), whole["kl32"])
+        assert torch.equal(evaluate._cross_entropy(lp, ids), whole["ce"])
+        sur, ent = evaluate._surprisal_and_prior_entropy(lp, ids)
+        assert sur.shape == ent.shape == (B, T) and sur.dtype == ent.dtype == torch.float64
+        assert np.array_equal(sur.numpy(), whole["sp"][0].numpy(), equal_nan=True)
+        assert np.array_equal(ent.numpy(), whole["sp"][1].numpy(), equal_nan=True)
+        assert torch.equal(evaluate._by_rows(measure.pattern_kl64, pa, pb, axis=2), whole["pkl"])
+        assert torch.equal(evaluate._by_rows(evaluate._pattern_entropy, pa, axis=2), whole["ent"])
+    assert evaluate._spans(10, 3) == [(0, 10)]
+    monkeypatch.setattr(evaluate, "F64_CHUNK_ELEMENTS", 7)
+    assert evaluate._spans(10, 3) == [(0, 2), (2, 4), (4, 6), (6, 8), (8, 10)]
+    assert evaluate._spans(3, 100) == [(0, 1), (1, 2), (2, 3)]  # a row larger than the limit: one row
+    with pytest.raises(ValueError, match="cannot be cut"):
+        evaluate._by_rows(measure.kl_from_logits, lp, lq[:, :5], axis=1)
+
+
+def test_ratios_of_signed_sums_are_guarded():
+    """Planted aggregates: a ratio whose denominator is below 1e-6 of the sum of its terms'
+    absolute values is NaN (counted per head), at the bound it is defined; undefined per-link
+    values are counted over ALL links and left out of the medians of the kept records."""
+    Hq, M, L = 3, 2, 8
+    zero_side = np.zeros((1, Hq, M))
+    agg = {
+        "n_links": np.array([[4, 4, 0]]),
+        # rows: total, dl, dd, ds, sd per head; head 1 has a sum of dl at the bound, head 2 no link
+        "sums": np.array([[2.0, 1.0, 0.0], [4.0, 2e-6, 0.0], [0.5, 0.0, 0.0], [0.25, 0.0, 0.0], [0.25, 0.0, 0.0]]),
+        "abs_sums": np.array([[2.0, 3.0, 0.0], [4.0, 2.0, 0.0], [0.5, 0.0, 0.0], [0.25, 0.0, 0.0], [0.25, 0.0, 0.0]]),
+        "max_rel_err": np.float64(0.0), "arith_max_rel": np.float64(3e-7), "arith_max_abs": np.float64(1e-6),
+        "arith_n_skipped": np.int64(0), "credit_q": zero_side, "credit_k": zero_side, "no_credit": np.array([L, L]),
+    }
+    per_link = {k: np.zeros(L, dtype=dt) for k, dt in evaluate.LINK_DTYPES.items()}
+    per_link["link_head"][:] = [0, 0, 0, 0, 1, 1, 1, 1]
+    per_link["link_t"][:] = np.arange(L) + 8
+    per_link["link_n80"][:] = [-1, 3, 5, 7, -1, 2, 4, 6]
+    per_link["link_nsuff"][:] = [1, -1, 2, 3, 4, 5, -1, 6]
+    per_link["link_total"][:] = [0.0, 1.0, 2.0, 4.0, 0.0, -1.0, 1.0, 2.0]
+    per_link["link_abs"][:] = [1.0, 2.0, 3.0, 4.0, 0.0, 2.0, 2.0, 2.0]
+    per_link["link_dl"][:] = 1.0
+    rates = {"q": np.zeros((Hq, M), np.float32), "k": np.zeros((Hq, M), np.float32)}
+
+    def summary(cap=100):
+        return evaluate._credit_summary(agg, per_link, rates, any_dense=True, has_dense_path=False, n_docs=1,
+                                        cap=cap, seed=0, thresholds=[0.2])
+
+    out, kept = summary()
+    assert out["pair_share_ratio"] == pytest.approx(3.0 / (4.0 + 2e-6), rel=1e-12)
+    ph = out["per_head"]["pair_share_ratio"]
+    assert ph[0] == 0.5 and ph[1] == pytest.approx(1.0 / 2e-6) and math.isnan(ph[2])
+    assert out["pair_share_ratio_heads_undefined"] == 0  # head 2 has no link: NaN, but not counted
+    assert out["block_share"] == pytest.approx({"dd": 0.5 / 3, "ds": 0.25 / 3, "sd": 0.25 / 3, "ss": 2.0 / 3})
+    assert out["arith_max_rel"] == 3e-7 and out["arith_max_abs"] == 1e-6 and out["arith_n_skipped"] == 0
+    assert (out["n80_undefined"], out["n_suff_undefined"], out["cancellation_undefined"]) == (2, 2, 2)
+    assert out["n80_pos_median"] == 4.5 and out["n_suff_net_median"] == 3.5
+    assert out["cancellation_median"] == pytest.approx(np.median([2.0, 1.5, 1.0, 2.0, 2.0, 1.0]))
+    assert out["per_head"]["n80_pos_median"] == [5.0, 4.0, out["per_head"]["n80_pos_median"][2]]
+
+    agg["sums"][1, 1] = 1.9e-6  # just below the bound: undefined, and counted
+    agg["sums"][0] = [1e-7, -1e-7 + 4e-12, 0.0]  # pooled total 4e-12 of an absolute sum of 5: no block share
+    out, _ = summary()
+    ph = out["per_head"]["pair_share_ratio"]
+    assert ph[0] == pytest.approx(2.5e-8) and math.isnan(ph[1]) and out["pair_share_ratio_heads_undefined"] == 1
+    assert all(math.isnan(v) for v in out["block_share"].values())
+    agg["sums"][1] = [1.0, -1.0, 0.0]  # centred scores that cancel over the heads: no pooled ratio
+    assert math.isnan(summary()[0]["pair_share_ratio"])
+
+    # a cap that bites: counts over all links, medians over the kept records
+    out, kept = summary(cap=4)
+    keep = np.sort(np.random.default_rng(0).choice(L, size=4, replace=False))
+    assert keep.tolist() == [2, 3, 4, 6]  # the documented draw: generator seeded with the seed
+    assert np.array_equal(kept["link_t"], per_link["link_t"][keep]) and out["n_link_records"] == 4
+    assert (out["n80_undefined"], out["n_suff_undefined"], out["cancellation_undefined"]) == (2, 2, 2)
+    assert out["n80_pos_median"] == 5.0  # of 5, 7, 4: the kept record without n80 is left out

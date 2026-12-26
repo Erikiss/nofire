@@ -14,6 +14,9 @@
 # in all of them, and the token pool does not depend on the revision: every checkpoint uses the
 # pool of configs/pythia410m_core.yaml (same model name and data section).
 #
+# Learning-rate factor and hinge coefficient are those the pilot of configs/pythia410m_core.yaml
+# chose (section pilot below): run that pilot first; training reads its pilot_choice.json.
+#
 # Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml,
 # which also holds the details behind the short comments below.
 
@@ -41,11 +44,10 @@ data:
   eval_offsets: [0, 512, 1024]
   tag: ""
 
-# Arm 1 and Arm 2 as in configs/pythia410m_core.yaml; give them the lr_scale and cap_coef the pilot
-# chooses for the main grid.
+# Arm 1 and Arm 2 as in configs/pythia410m_core.yaml.
 arms:
   - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
-  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side <= Arm 1)"}
+  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side held at Arm 1's)"}
 
 seeds: [0]
 
@@ -59,3 +61,7 @@ train:
 design:
   cap: A1
   budget: A2
+
+# The settings of the main grid: those chosen by the pilot of pythia410m_core.
+pilot:
+  source: pythia410m_core

@@ -69,10 +69,14 @@ print("GPU:", gpu.stdout.strip() if gpu.returncode == 0 else "keine")
 '''
 
 PREREG_GUARD = '''# @title Präregistrierung prüfen
-# Das Hauptraster läuft nur, wenn die Präregistrierung unverändert ist und gelesen wurde.
+# Das Hauptraster läuft nur, wenn die Präregistrierung festgeschrieben, unverändert und gelesen ist.
 import hashlib, pathlib
 
-recorded = pathlib.Path("docs/praeregistrierung.sha256").read_text().split()[0]
+hash_file = pathlib.Path("docs/praeregistrierung.sha256")
+if not hash_file.exists():
+    raise SystemExit(f"{hash_file} fehlt: Die Präregistrierung ist in diesem Code-Stand (REF) nicht festgeschrieben. "
+                     "Das Hauptraster startet erst von einem Stand, der ihren Hash enthält.")
+recorded = hash_file.read_text().split()[0]
 actual = hashlib.sha256(pathlib.Path("docs/praeregistrierung.md").read_bytes()).hexdigest()
 print("SHA-256 der Präregistrierung:", actual)
 if actual != recorded:
@@ -90,6 +94,51 @@ display(Markdown(open(os.path.join(run_dir, "bericht.md"), encoding="utf-8").rea
 for png in sorted(glob.glob(os.path.join(run_dir, "figures", "*.png"))):
     display(Image(png))
 '''
+
+SHOW_CHOICE = '''# @title Wahl des Piloten anzeigen
+import json, os
+from dauerfeuer.pilot import format_table
+
+choice = json.load(open(os.path.join(OUT, "runs", "%(experiment)s", "pilot_choice.json"), encoding="utf-8"))
+print(format_table(choice))
+'''
+
+PILOT_GUARD = '''# @title Wahl des Piloten prüfen
+# Trainiert wird mit der Wahl des Piloten von %(experiment)s (%(notebook)s). Ohne sie startet nichts; hat
+# ihr Gate Blocker, nur nach einer Entscheidung darüber (oben PILOT_BLOCKER_AKZEPTIERT setzen).
+import json, os
+from dauerfeuer.pilot import format_table
+
+path = os.path.join(OUT, "runs", "%(experiment)s", "pilot_choice.json")
+if not os.path.exists(path):
+    raise SystemExit(f"Keine Wahl des Piloten in {path}: zuerst %(notebook)s laufen lassen.")
+choice = json.load(open(path, encoding="utf-8"))
+print(format_table(choice))
+if not choice["gate"]["clear"] and not PILOT_BLOCKER_AKZEPTIERT:
+    raise SystemExit("Das Gate des Piloten hat Blocker (siehe oben). Ohne Entscheidung darüber startet das Training "
+                     "nicht; nach der Entscheidung oben PILOT_BLOCKER_AKZEPTIERT setzen.")
+ACCEPT = "" if choice["gate"]["clear"] else "--accept-pilot-blockers"
+'''
+
+ACCEPT_PARAM = "PILOT_BLOCKER_AKZEPTIERT = False  # @param {type:\"boolean\"}\n"
+
+CALIBRATION_GUARD = '''# @title Kalibrierung prüfen
+# Das Hauptraster startet erst, wenn die Kalibrierung (Notebook 02, selber OUT) bestanden ist. Fehlt sie, steht
+# sie aus oder ist sie verfehlt, nur nach einer Entscheidung darüber (oben KALIBRIERUNG_AKZEPTIERT setzen);
+# dieselbe Prüfung macht das Training selbst (--accept-calibration).
+from dauerfeuer.config import load_config
+from dauerfeuer.train import calibration_blockers
+
+blockers = calibration_blockers(load_config("%(config)s"), OUT)
+print("Kalibrierung:", " ".join(blockers) if blockers else "bestanden")
+if blockers and not KALIBRIERUNG_AKZEPTIERT:
+    raise SystemExit("Ohne Entscheidung über die Kalibrierung startet das Hauptraster nicht; nach der Entscheidung "
+                     "oben KALIBRIERUNG_AKZEPTIERT setzen.")
+if blockers:
+    ACCEPT = (ACCEPT + " --accept-calibration").strip()
+'''
+
+CALIBRATION_PARAM = "KALIBRIERUNG_AKZEPTIERT = False  # @param {type:\"boolean\"}\n"
 
 
 def run_cell(title: str, *commands: str) -> str:
@@ -124,10 +173,14 @@ NOTEBOOKS: dict[str, nbformat.NotebookNode] = {}
 
 NOTEBOOKS["00_rauchtest.ipynb"] = notebook(
     "Rauchtest (CPU, pythia-70m)",
-    "Läuft die ganze Kette einmal durch: Daten, Training aller Arm-Typen, Auswertung, Zerlegung, "
+    "Läuft die ganze Kette einmal durch: Daten, Pilot, Training aller Arm-Typen, Auswertung, Zerlegung, "
     "Kontrollen, Bericht. Wenige tausend Tokens, keine GPU nötig. Die Zahlen sind inhaltlich wertlos; "
-    "geprüft wird, dass jeder Schritt läuft und die Ergebnisdateien entstehen.\n\n" + RESUME,
-    [("code", run_cell("Ganze Kette", "run-all --config configs/smoke_pythia70m.yaml")),
+    "geprüft wird, dass jeder Schritt läuft und die Ergebnisdateien entstehen. Der Pilot hat hier nur "
+    "4 Schritte pro Arm, sein Gate hat deshalb in der Regel Blocker; die Kette läuft trotzdem "
+    "(`--accept-pilot-blockers`).\n\n" + RESUME,
+    [("code", run_cell("Token-Pool und Pilot", "prepare-data --config configs/smoke_pythia70m.yaml",
+                       "pilot --config configs/smoke_pythia70m.yaml")),
+     ("code", run_cell("Ganze Kette", "run-all --config configs/smoke_pythia70m.yaml --accept-pilot-blockers")),
      ("code", run_cell("Was ist da?", "status --config configs/smoke_pythia70m.yaml")),
      ("code", SHOW_REPORT % {"experiment": "smoke_pythia70m"})])
 
@@ -148,41 +201,56 @@ NOTEBOOKS["01_charakterisierung.ipynb"] = notebook(
 NOTEBOOKS["02_kalibrierung_qwen.ipynb"] = notebook(
     "Kalibrierung an Qwen3-1.7B, Schicht 12",
     "Arm 1 nach dem Rezept der Quelle auf deren eigenem Vergleichsaufbau, gegen Tabelle 7 "
-    "(Next-Token-KL 0,0062, Attention-KL 0,200, Cancellation 1,60×, n80 = 322). Dazu Arm 2 als die Zeile, "
-    "die in der Tabelle fehlt. Braucht eine GPU (A100). Die erste Zelle misst den Durchsatz und rechnet "
-    "die GPU-Stunden hoch, bevor der lange Lauf startet.\n\n" + RESUME,
+    "(Next-Token-KL 0,0062, Attention-KL 0,200, Cancellation 1,60×, n80 = 322); docs/praeregistrierung.md, "
+    "Abschnitt 10 („Pilot und Kalibrierung“). Zuerst ein eigener Pilot mit den neun Deckel-Armen des "
+    "Rasters (Seed 100, 1 220 Schritte), gewählt nach den Regeln 1 und 4; hält der Deckel bei keiner "
+    "Einstellung, ist die Kalibrierung verfehlt: der Lauf startet nicht, und `dauerfeuer report --config "
+    "configs/qwen3_calibration.yaml` hält das fest. Sonst ein Lauf von Arm 1 mit der gewählten "
+    "Einstellung (Seed 0, 100 M Tokens). Braucht eine GPU (A100). Die erste Zelle misst den Durchsatz und "
+    "rechnet die GPU-Stunden hoch, bevor der lange Lauf startet.\n\n" + RESUME,
     [("code", run_cell("Token-Pool und Durchsatz", "prepare-data --config configs/qwen3_calibration.yaml",
                        "bench --config configs/qwen3_calibration.yaml")),
+     ("code", run_cell("Pilot der Kalibrierung", "pilot --config configs/qwen3_calibration.yaml")),
+     ("code", SHOW_CHOICE % {"experiment": "qwen3_calibration"}),
      ("code", run_cell("Kalibrierlauf", "run-all --config configs/qwen3_calibration.yaml")),
+     ("code", run_cell("Bericht bauen (hält auch eine verfehlte Kalibrierung fest)",
+                       "report --config configs/qwen3_calibration.yaml")),
      ("code", SHOW_REPORT % {"experiment": "qwen3_calibration"})])
 
 NOTEBOOKS["03_pilot_pythia.ipynb"] = notebook(
     "Pilot: Lernrate und Deckel-Koeffizient (Pythia-410m)",
     "Die Quelle nennt weder Lernrate noch Koeffizient der Deckel-Loss. Der Pilot wählt beide nach der "
-    "vorab festgelegten Regel (docs/praeregistrierung.md, Abschnitt 9) bei 20 % des Trainingsumfangs. "
-    "Der Bericht nennt die gewählten Werte; sie kommen in `configs/pythia410m_core.yaml` und in den "
-    "Nachtrag.\n\n" + RESUME,
-    [("code", run_cell("Token-Pool und Durchsatz", "prepare-data --config configs/pythia410m_pilot.yaml",
-                       "bench --config configs/pythia410m_pilot.yaml")),
-     ("code", run_cell("Pilotlauf", "run-all --config configs/pythia410m_pilot.yaml")),
-     ("code", SHOW_REPORT % {"experiment": "pythia410m_pilot"})])
+    "vorab festgelegten Regel (docs/praeregistrierung.md, Abschnitt 10, „Pilot und Kalibrierung“) bei "
+    "20 % des Trainingsumfangs, aus der Config des Hauptrasters: Seed 100, zwei Stufen, Erweiterung am "
+    "Rand des Rasters, Gate nach den Regeln 5 und 6. Das Ergebnis steht in "
+    "`OUT/runs/pythia410m_core/pilot_choice.json`; das Training des Hauptrasters liest es von dort, die "
+    "Config-Dateien bleiben unverändert. Die gewählten Werte kommen in den Nachtrag.\n\n" + RESUME,
+    [("code", run_cell("Token-Pool und Durchsatz", "prepare-data --config configs/pythia410m_core.yaml",
+                       "bench --config configs/pythia410m_core.yaml")),
+     ("code", run_cell("Pilot", "pilot --config configs/pythia410m_core.yaml")),
+     ("code", SHOW_CHOICE % {"experiment": "pythia410m_core"})])
 
 NOTEBOOKS["04_hauptraster_pythia.ipynb"] = notebook(
     "Hauptraster (Pythia-410m)",
-    "Alle Arme für die gewählten Seeds: Training, Auswertung, Zerlegung, Kontrollen. Ein Seed pro "
-    "Laufzeit; mehrere Laufzeiten mit verschiedenen `SEEDS` und demselben `OUT` laufen nebeneinander. "
-    "Auf einer Maschine mit mehreren GPUs verteilt `GPUS` die Seeds. Vergleich über Seeds und Bericht "
-    "entstehen im Notebook Auswertung.\n\n" + RESUME,
+    "Alle Arme für die gewählten Seeds: Training, Auswertung, Zerlegung, Kontrollen, mit Lernrate und "
+    "Koeffizient aus dem Piloten (Notebook 03, selber `OUT`). Es startet erst nach bestandener Kalibrierung "
+    "(Notebook 02, selber `OUT`), sonst nur nach einer Entscheidung darüber. Ein Seed pro Laufzeit; mehrere Laufzeiten "
+    "mit verschiedenen `SEEDS` und demselben `OUT` laufen nebeneinander. Auf einer Maschine mit mehreren "
+    "GPUs verteilt `GPUS` die Seeds. Vergleich über Seeds und Bericht entstehen im Notebook "
+    "Auswertung.\n\n" + RESUME,
     [("code", PREREG_GUARD),
+     ("code", PILOT_GUARD % {"experiment": "pythia410m_core", "notebook": "Notebook 03 (Pilot)"}),
+     ("code", CALIBRATION_GUARD % {"config": "configs/pythia410m_core.yaml"}),
      ("code", run_cell("Token-Pool und Durchsatz", "prepare-data --config configs/pythia410m_core.yaml",
                        "bench --config configs/pythia410m_core.yaml")),
      ("code", "# @title Seeds rechnen\n"
               "gpus = f'--gpus {GPUS}' if GPUS else ''\n"
               '!dauerfeuer run-seeds --config configs/pythia410m_core.yaml --out "$OUT" '
-              '--data-root "$DATA_ROOT" --seeds "$SEEDS" $gpus\n'),
+              '--data-root "$DATA_ROOT" --seeds "$SEEDS" $gpus $ACCEPT\n'),
      ("code", run_cell("Was ist da?", "status --config configs/pythia410m_core.yaml"))],
     extra_params='SEEDS = "0"  # @param {type:"string"}\nGPUS = ""  # @param {type:"string"}\n'
-                 "PRAEREGISTRIERUNG_GELESEN = False  # @param {type:\"boolean\"}\n")
+                 "PRAEREGISTRIERUNG_GELESEN = False  # @param {type:\"boolean\"}\n" + ACCEPT_PARAM
+                 + CALIBRATION_PARAM)
 
 NOTEBOOKS["05_auswertung.ipynb"] = notebook(
     "Auswertung (CPU)",
@@ -202,13 +270,31 @@ NOTEBOOKS["05_auswertung.ipynb"] = notebook(
 
 NOTEBOOKS["06_checkpoints.ipynb"] = notebook(
     "Explorativ: Arm 1 und Arm 2 an Trainings-Checkpoints (Pythia-410m)",
-    "Ab wann im Training entsteht Dauerfeuer? Arm 1 und Arm 2 an wenigen Checkpoints, je ein Seed. "
-    "Explorativ, nicht Teil der Entscheidungsregel.\n\n" + RESUME,
-    [("code", "# @title Checkpoints rechnen\n"
+    "Ab wann im Training entsteht Dauerfeuer? Arm 1 und Arm 2 an wenigen Checkpoints, je ein Seed, mit "
+    "Lernrate und Koeffizient aus dem Piloten des Hauptrasters (Notebook 03, selber `OUT`). Explorativ, "
+    "nicht Teil der Entscheidungsregel.\n\n" + RESUME,
+    [("code", PILOT_GUARD % {"experiment": "pythia410m_core", "notebook": "Notebook 03 (Pilot)"}),
+     ("code", "# @title Checkpoints rechnen\n"
               "for rev in [r.strip() for r in REVISIONS.split(',') if r.strip()]:\n"
               '    !dauerfeuer run-all --config configs/pythia410m_checkpoints.yaml --revision "$rev" '
-              '--out "$OUT" --data-root "$DATA_ROOT"\n')],
-    extra_params='REVISIONS = "step4000,step16000,step64000"  # @param {type:"string"}\n')
+              '--out "$OUT" --data-root "$DATA_ROOT" $ACCEPT\n'
+              "    if _exit_code != 0:  # a failed checkpoint stops the cell; the ones after it do not run\n"
+              '        raise SystemExit(f"Checkpoint {rev}: dauerfeuer ist mit Code {_exit_code} abgebrochen (siehe '
+              'oben); die übrigen Checkpoints laufen nicht.")\n')],
+    extra_params='REVISIONS = "step4000,step16000,step64000"  # @param {type:"string"}\n' + ACCEPT_PARAM)
+
+NOTEBOOKS["07_qwen_arm2.ipynb"] = notebook(
+    "Explorativ: Arm 2 und Deckel 5 % an Qwen3-1.7B",
+    "Arm 2 mit dem Budget von Arm 1 der Kalibrierung, dazu der Deckel 5 % und sein Budget-Arm; ein Seed "
+    "(docs/praeregistrierung.md, Abschnitt 9, „Explorativ“). Braucht die Kalibrierung (Notebook 02) im "
+    "selben `OUT`: die Wahl ihres Piloten und den trainierten Arm 1 von Seed 0. Die Budget-Arme nehmen die "
+    "Einstellung des Deckel-Arms, weil der Pilot der Kalibrierung nur diese wählt. Braucht eine GPU "
+    "(A100).\n\n" + RESUME,
+    [("code", PILOT_GUARD % {"experiment": "qwen3_calibration", "notebook": "Notebook 02 (Kalibrierung)"}),
+     ("code", "# @title Arme rechnen\n"
+              '!dauerfeuer run-all --config configs/qwen3_arm2.yaml --out "$OUT" --data-root "$DATA_ROOT" $ACCEPT\n'),
+     ("code", SHOW_REPORT % {"experiment": "qwen3_arm2"})],
+    extra_params=ACCEPT_PARAM)
 
 
 def colab_url(name: str, ref: str = DEFAULT_REF) -> str:

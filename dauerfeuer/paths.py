@@ -7,6 +7,7 @@ One output root holds prepared data and all runs::
     <out>/runs/<experiment>/             everything of one experiment config
         config.json                      resolved config + its hash
         selfcheck.json                   adapter self-check against the library forward pass
+        pilot_choice.json                settings chosen by the pilot of this experiment (pilot.py)
         baselines.json / baselines.npz   native-model quantities (noise floor, scales, surprisal)
         stats/xstats.npz                 mean and covariance of the layer input on held-out stream
         characterize/                    native head characterisation
@@ -61,6 +62,10 @@ class RunPaths:
     @property
     def selfcheck_json(self) -> Path:
         return self.root / "selfcheck.json"
+
+    @property
+    def pilot_choice_json(self) -> Path:
+        return self.root / "pilot_choice.json"
 
     @property
     def baselines_json(self) -> Path:

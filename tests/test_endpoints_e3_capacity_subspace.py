@@ -928,11 +928,19 @@ def test_tests_of_an_arm_that_counts_as_not_run_cannot_be_computed(name, rank):
         assert np.isnan(table[key]["p"]) and table[key]["reject"] is False, key
     assert res["readability"][rank] == E5_OPEN
     assert all(np.isfinite(table[f"main:R_{m}_r{r}"]["p"]) for m in MEASURES for r in RANKS if r != rank)
-    # the same in the variant "Fenster", whose family keeps its 38 planned tests
-    windows = res["tests"]["windows"]
-    assert res["family_sizes"]["windows"] == 38
-    for key in [f"windows_shifted:{t}_{m}_r{rank}" for t in ("R", "D", "d") for m in MEASURES]:
-        assert np.isnan(windows[key]["p"]), key
+    if name == "e3_refuted_A4r8_two_seeds":
+        # 6, Varianten: the variant "Fenster" reads every path arm and control of the plan and "ist deshalb nur
+        # gelaufen, wenn ... jeder dieser Arme für jeden geplanten Seed KN und KA im primären Fenster hat".
+        # A4r8 lacks seed 2: the variant did not run and has no tests
+        assert res["variants"]["windows"]["ran"] is False and "windows" not in res["tests"], res["variants"]["windows"]
+    else:
+        # the same in the variant "Fenster", whose family keeps its 38 planned tests (a known failure of the
+        # arm leaves it running: "Ein Arm, der den Deckel verfehlt oder nicht austrainiert ist, zählt dort wie
+        # in der Hauptanalyse für seinen Rang als nicht gelaufen; die Variante ist trotzdem gelaufen.")
+        windows = res["tests"]["windows"]
+        assert res["family_sizes"]["windows"] == 38
+        for key in [f"windows_shifted:{t}_{m}_r{rank}" for t in ("R", "D", "d") for m in MEASURES]:
+            assert np.isnan(windows[key]["p"]), key
 
 
 def test_e3_refuted_when_the_objective_is_higher_without_the_seed_criterion():

@@ -3,8 +3,17 @@
 The brief: "Before a query-key pair counts as a mechanism, check the same context without the
 trigger.  If both fire anyway, it was shared context."
 
+Preregistration, section 6, "Paar oder Gleichlauf": for 200 strong links per arm (the cap and
+the budget arm, ``design.cap`` and ``design.budget``) and their strongest neuron pair, the token
+at the key position is replaced by 8 other tokens, the rest of the context stays; if both
+neurons fire anyway in at least half of the replacements, the link counts as shared context.
+Next to it, per link, the value expected if both neurons fired independently with their firing
+rates, and the shares split by dense x dense, dense x sparse and sparse x sparse.  The defaults
+``eval.paircheck_links`` = 200 and ``eval.paircheck_resamples`` = 8 are these numbers.
+
 For a sample of strong links (document, query head ``h``, query position ``t``, key position
-``s``) of the evaluation documents (offset 0), per link:
+``s``) of the evaluation documents (offset 0; the list of :func:`dauerfeuer.evaluate.strong_link_list`,
+which every arm's evaluation uses as well), per link:
 
 1. the pair matrix ``C`` of the credit kernel and its top pair ``(a, b) = argmax C``;
 2. a known answer for the credit arithmetic: with the normalisation denominators held fixed,
@@ -12,12 +21,19 @@ For a sample of strong links (document, query head ``h``, query position ``t``, 
    by ``-sum_b C[a, b]``, and silencing key neuron ``b`` at position ``s`` only by
    ``-(1 - 1/(t+1)) * scaling * sum_a <qt_a(t), kt_b(s)>``; both are compared with the change
    of the recomputed scores (float64);
-3. the same context without the trigger: copies of the document in which only the token at
-   the key position (or only the token at the query position) is replaced by a random token;
-   does ``a`` still fire at ``t``, does ``b`` still fire at ``s``, and what happens to the
-   attention weight ``t -> s`` of the native head and of the replacement;
+3. the same context without the trigger: ``R`` copies of the document in which only the token
+   at the key position is replaced, by ``R`` distinct tokens other than the original (drawn one
+   after another from the unigram distribution of the evaluation documents without the
+   original and the tokens drawn before); does ``a`` still fire at ``t``, does ``b`` still fire
+   at ``s``, and what happens to the attention weight ``t -> s`` of the native head and of the
+   replacement.  The same for ``R`` copies with the token at the QUERY position replaced (an
+   extra the preregistration does not ask for, reported next to it);
 4. the verdict ``shared_context`` if in at least half of the copies with a replaced KEY token
-   both neurons fire anyway, else ``mechanism_candidate``.
+   both neurons fire anyway (``both_fire_keysub >= 0.5``, i.e. at least ``ceil(R / 2)`` of
+   ``R`` copies), else ``mechanism_candidate``;
+5. the chance value under independence: with the firing rates ``r_a``, ``r_b`` of the two
+   neurons (the evaluation's rates of the arm, primary window) and ``p = r_a * r_b`` per copy,
+   ``chance = P(Binomial(R, p) >= ceil(R / 2))``.
 
 Three kinds of links get no verdict; they keep every record of steps 1 to 3, carry their own
 label and are left out of the summary fractions (labels in this order of precedence):
@@ -40,11 +56,13 @@ float32 like every other measurement.
 
 Result file ``sess.paths.paircheck_json(seed, arm)``: the session stamp, ``weights_sha256``,
 ``eval_npz_sha256`` (null without an evaluation file), ``code_sha256`` (see
-:func:`dauerfeuer.decompose.code_sha256`) and
+:func:`dauerfeuer.decompose.code_sha256`), ``links_sha256`` (of the strong-link list the links
+are drawn from, :func:`dauerfeuer.evaluate.links_sha256`) and
 
     seed, arm, n_docs, seq_len, n_strong_links, n_links, n_no_pair, n_self_link, n_key_silent,
     n_resamples (``R``), primary_tau, shared_context_min, rate_guard_max_abs_diff (NaN without
-    an evaluation file)
+    an evaluation file), links_from ("baselines": the list stored with the baselines;
+    "native_pass": no baselines on file, the list computed in the same way)
     links     lists with one entry per probed link, in the order drawn:
               doc, head, key_head, t, s, w_native       the link and its native attention weight
               a, b, c_top, c_top_share                  top pair, ``C[a, b]`` and its share of the
@@ -66,25 +84,30 @@ Result file ``sess.paths.paircheck_json(seed, arm)``: the session stamp, ``weigh
                                                         [R] per copy with the QUERY token replaced
               both_fire_keysub, a_fire_keysub, b_fire_keysub, both_fire_querysub,
               a_fire_querysub, b_fire_querysub          fractions of the R copies (NaN: no_pair)
+              chance                                    step 5 (NaN without a pair or without an
+                                                        evaluation file)
               w_native_keysub, w_repl_keysub, w_native_querysub, w_repl_querysub
                                                         mean attention weight over the R copies
               label                                     shared_context | mechanism_candidate |
                                                         no_pair | self_link | key_silent
     summary   n_classified (links labelled shared_context or mechanism_candidate),
-              frac_shared_context (over the classified links);
-              by_density: cells dense_dense, dense_sparse, sparse_dense, sparse_sparse (a first)
-              with n_links (classified links; -1: rates unknown) and frac_shared_context;
+              frac_shared_context and mean_chance (over the classified links);
+              by_class: the pair's class dense_dense, dense_sparse (either order), sparse_sparse
+              ("dense": rate >= eval.dense_primary) with n_links (classified links; -1: rates
+              unknown), frac_shared_context and mean_chance; the counts add up to n_classified;
+              by_density: the same with the order kept, cells dense_dense, dense_sparse,
+              sparse_dense, sparse_sparse (a first);
               known_answer: median_rel_err_q/k, max_rel_err_q/k, n_checked_q/k, rtol, passed
               (true / false, null if nothing could be checked);
               attention: means over links of w_native, w_before, w_after_q, w_after_k and of the
               per-link means over the copies
-    skipped   {what: why}: "links" (eval.paircheck_links is 0, or no strong link), "rates" (no
-              evaluation file)
+    skipped   {what: why}: "links" (no strong link), "rates" (no evaluation file)
     timing_s
 """
 
 from __future__ import annotations
 
+import math
 import sys
 import time
 from typing import Sequence
@@ -92,12 +115,11 @@ from typing import Sequence
 import numpy as np
 import torch
 
-from . import credit, decompose, measure, neurons
+from . import credit, decompose, evaluate, measure, neurons, precision
 from .adapters import base as adapter_base
 from .adapters.base import AttentionAdapter
 from .config import ExperimentCfg
-from .decompose import (check_session, check_stored_rates, check_weights, code_sha256, measurement_mode,
-                        stale_inputs)
+from .decompose import check_session, check_stored_rates, check_weights, code_sha256, stale_inputs
 from .neurons import FoldedQK, load_folded
 from .session import Session
 from .utils import log, read_json, sha256_file, write_json
@@ -118,17 +140,37 @@ ZERO_CHANGE_ATOL = 1e-9
 # ---------------------------------------------------------------------------- small helpers
 def _code_modules(sess: Session) -> list:
     """The modules whose code computes a pair check: this module, the credit kernel, the guards
-    of the decomposition module, the measurement helpers, the replacement neurons, the adapter
-    base class and the module of the session's adapter."""
-    return [sys.modules[__name__], credit, decompose, measure, neurons, adapter_base,
+    of the decomposition module, the strong-link list of the evaluation module, the measurement
+    helpers, the replacement neurons, the precision mode, the adapter base class and the module
+    of the session's adapter."""
+    return [sys.modules[__name__], credit, decompose, evaluate, measure, neurons, precision, adapter_base,
             sys.modules[type(sess.adapter).__module__]]
 
 
 def default_arms(cfg: ExperimentCfg) -> list[str]:
-    """The first arm with a per-neuron cap and no dense path, and the first arm with a budget."""
+    """The arms the preregistration checks: the cap arm and the budget arm of the design
+    (``design.cap``, ``design.budget``).  A config without these roles (pilot, tests): the first
+    arm with a per-neuron cap and no dense path, and the first arm with a budget."""
+    design = [name for name in (cfg.design.cap, cfg.design.budget) if name is not None]
+    if design:
+        return design
     cap = next((a.name for a in cfg.arms if a.rate_cap is not None and not a.has_dense_path), None)
     budget = next((a.name for a in cfg.arms if a.budget_from is not None), None)
     return [name for name in (cap, budget) if name is not None]
+
+
+def chance_both_fire(rate_a: np.ndarray, rate_b: np.ndarray, n_copies: int) -> np.ndarray:
+    """``P(Binomial(n_copies, rate_a * rate_b) >= ceil(n_copies / 2))`` per link (float64): the
+    probability that both neurons fire in at least half of ``n_copies`` copies if each fired in
+    every copy independently, with its firing rate.  NaN where a rate is NaN."""
+    rate_a, rate_b = np.asarray(rate_a, dtype=np.float64), np.asarray(rate_b, dtype=np.float64)
+    if rate_a.ndim != 1 or rate_a.shape != rate_b.shape or n_copies < 1:
+        raise ValueError(f"the rates must be vectors of equal length and n_copies positive, got shapes "
+                         f"{rate_a.shape}, {rate_b.shape} and n_copies {n_copies}")
+    p = rate_a * rate_b
+    k = np.arange((n_copies + 1) // 2, n_copies + 1)
+    coef = np.array([math.comb(n_copies, int(i)) for i in k], dtype=np.float64)
+    return (coef[None, :] * p[:, None] ** k[None, :] * (1.0 - p[:, None]) ** (n_copies - k)[None, :]).sum(1)
 
 
 def _log_pattern(ad: AttentionAdapter, q_raw: torch.Tensor, k_raw: torch.Tensor) -> torch.Tensor:
@@ -142,25 +184,6 @@ def _raw(folded: FoldedQK, which: str, x: torch.Tensor) -> tuple[torch.Tensor, t
     dense path) of one side of the replacement."""
     z, neuron, path = folded.side(which).forward_parts(x)
     return z, neuron if path is None else neuron + path
-
-
-@torch.no_grad()
-def collect_strong_links(sess: Session) -> tuple[np.ndarray, np.ndarray]:
-    """All strong links of the evaluation documents at offset 0.
-
-    Returns ``links`` int64 ``[L, 4]`` = (document, query head, query position t, key position
-    s) in lexicographic order and the native attention weights ``[L]`` (float64)."""
-    ad, ev, dev = sess.adapter, sess.cfg.eval, sess.device
-    links, weights = [], []
-    for sl, ids in measure.batches(sess.pool.eval_windows(0), ev.batch_docs, dev):
-        x = ad.capture_x(sess.model, ids)
-        logp = _log_pattern(ad, ad.native_q(x), ad.native_k(x))
-        found = measure.strong_links(logp, ev.link_min_weight, ev.link_min_query_pos, ev.link_exclude_key0)
-        weights.append(logp[found[:, 0], found[:, 1], found[:, 2], found[:, 3]].double().exp().cpu().numpy())
-        found = found.cpu().numpy().astype(np.int64)
-        found[:, 0] += sl.start
-        links.append(found)
-    return np.concatenate(links), np.concatenate(weights)
 
 
 def sample_links(links: np.ndarray, n_heads: int, n: int, rng: np.random.Generator) -> np.ndarray:
@@ -182,24 +205,24 @@ def sample_links(links: np.ndarray, n_heads: int, n: int, rng: np.random.Generat
 
 def sample_other_tokens(eval_docs: np.ndarray, original: np.ndarray, n_per: int, rng: np.random.Generator
                         ) -> np.ndarray:
-    """``[len(original), n_per]`` tokens drawn from the empirical unigram distribution of
-    ``eval_docs`` (all tokens of all stored documents), never equal to the row's original token
-    (a draw that hits it is redrawn)."""
+    """``[len(original), n_per]`` tokens: row ``i`` holds ``n_per`` distinct tokens other than
+    ``original[i]``, drawn one after another from the empirical unigram distribution of
+    ``eval_docs`` (all tokens of all stored documents) restricted to the tokens not drawn yet
+    and not ``original[i]`` (successive sampling without replacement, proportional to the
+    counts)."""
     tokens, counts = np.unique(np.asarray(eval_docs), return_counts=True)
     if len(tokens) < 2:
         raise ValueError("the evaluation documents hold a single distinct token: no other token to substitute")
-    cdf = np.cumsum(counts) / counts.sum()
     original = np.asarray(original)
-
-    def draw(size) -> np.ndarray:
-        return tokens[np.minimum(np.searchsorted(cdf, rng.random(size), side="right"), len(tokens) - 1)]
-
-    out = draw((len(original), n_per))
-    while True:
-        clash = out == original[:, None]
-        if not clash.any():
-            return out.astype(np.int64)
-        out[clash] = draw(int(clash.sum()))
+    out = np.zeros((len(original), n_per), dtype=np.int64)
+    for i, token in enumerate(original):
+        others = tokens != token
+        if int(others.sum()) < n_per:
+            raise ValueError(f"the evaluation documents hold {int(others.sum())} tokens other than {int(token)}, "
+                             f"fewer than the {n_per} distinct substitutes asked for")
+        weight = counts[others].astype(np.float64)
+        out[i] = rng.choice(tokens[others], size=n_per, replace=False, p=weight / weight.sum())
+    return out
 
 
 def make_copies(window: np.ndarray, position: int, tokens: Sequence[int]) -> np.ndarray:
@@ -327,7 +350,9 @@ def _relative_error(pred: np.ndarray, actual: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------- one arm
-def _paircheck(sess: Session, seed: int, arm: str) -> dict:
+def _paircheck(sess: Session, seed: int, arm: str, link_list: dict[str, np.ndarray], links_from: str) -> dict:
+    """One arm (``paircheck_arm``); ``link_list`` / ``links_from`` from
+    :func:`dauerfeuer.evaluate.strong_link_list`."""
     t0 = time.time()
     cfg, ev, ad, dev, pool = sess.cfg, sess.cfg.eval, sess.adapter, sess.device, sess.pool
     g = ad.geometry
@@ -336,8 +361,8 @@ def _paircheck(sess: Session, seed: int, arm: str) -> dict:
     windows = pool.eval_windows(0)  # [n_docs, T] int64 (CPU)
     T = windows.shape[1]
     R = int(ev.paircheck_resamples)
-    if R < 1 or ev.paircheck_links < 0:
-        raise ValueError(f"eval.paircheck_resamples must be at least 1 and eval.paircheck_links non-negative, "
+    if R < 1 or ev.paircheck_links < 1:  # the rule of config.EvalCfg, for a config changed after its check
+        raise ValueError(f"eval.paircheck_resamples and eval.paircheck_links must be at least 1, "
                          f"got {ev.paircheck_resamples} and {ev.paircheck_links}")
 
     # ---- firing rates of the evaluation stage, if it has run for this arm (offset 0 = index 0)
@@ -353,7 +378,8 @@ def _paircheck(sess: Session, seed: int, arm: str) -> dict:
 
     # ---- the links: all strong links, then the sample (same links for every arm of a seed)
     rng = np.random.default_rng(int(seed))
-    all_links, all_weights = collect_strong_links(sess)
+    all_links = np.stack([link_list[k].astype(np.int64) for k in ("link_doc", "link_head", "link_t", "link_s")], 1)
+    all_weights = link_list["link_weight"].astype(np.float64)
     chosen = sample_links(all_links, g.n_q_heads, int(ev.paircheck_links), rng)
     links, w_native = all_links[chosen], all_weights[chosen]
     n = len(links)
@@ -455,17 +481,21 @@ def _paircheck(sess: Session, seed: int, arm: str) -> dict:
         rate_b[has_pair] = rate["k"][key_head[has_pair], top_b[has_pair]]
         dense_a[has_pair] = rate_a[has_pair] >= float(ev.dense_primary)
         dense_b[has_pair] = rate_b[has_pair] >= float(ev.dense_primary)
+    chance = chance_both_fire(rate_a, rate_b, R)  # NaN without a pair or without rates
 
     def verdicts(cell: np.ndarray) -> dict:
-        """Number of links in ``cell`` ``[n]`` bool and the fraction of them labelled shared_context."""
-        return {"n_links": int(cell.sum()), "frac_shared_context": float(shared[cell].mean()) if cell.any() else NAN}
+        """Number of links in ``cell`` ``[n]`` bool (-1: rates unknown), the fraction of them
+        labelled shared_context and their mean chance value."""
+        return {"n_links": int(cell.sum()) if rate is not None else -1,
+                "frac_shared_context": float(shared[cell].mean()) if cell.any() else NAN,
+                "mean_chance": float(chance[cell].mean()) if cell.any() else NAN}
 
-    by_density = {}
-    for name_a, flag_a in (("dense", 1), ("sparse", 0)):
-        for name_b, flag_b in (("dense", 1), ("sparse", 0)):
-            by_density[f"{name_a}_{name_b}"] = verdicts(classified & (dense_a == flag_a) & (dense_b == flag_b))
-            if rate is None:
-                by_density[f"{name_a}_{name_b}"]["n_links"] = -1  # unknown, not zero
+    by_density = {f"{name_a}_{name_b}": verdicts(classified & (dense_a == flag_a) & (dense_b == flag_b))
+                  for name_a, flag_a in (("dense", 1), ("sparse", 0)) for name_b, flag_b in (("dense", 1), ("sparse", 0))}
+    n_dense = (dense_a == 1).astype(np.int64) + (dense_b == 1).astype(np.int64)  # dense neurons of the pair
+    rates_known = (dense_a >= 0) & (dense_b >= 0)
+    by_class = {name: verdicts(classified & rates_known & (n_dense == count))
+                for name, count in (("dense_dense", 2), ("dense_sparse", 1), ("sparse_sparse", 0))}
 
     err_q = _relative_error(f64["pred_q"], f64["actual_q"])
     err_k = _relative_error(f64["pred_k"], f64["actual_k"])
@@ -480,9 +510,7 @@ def _paircheck(sess: Session, seed: int, arm: str) -> dict:
     known_answer_passed = bool(checked.max() <= KNOWN_ANSWER_RTOL) if len(checked) else None
 
     skipped = {}
-    if ev.paircheck_links == 0:
-        skipped["links"] = "eval.paircheck_links is 0"
-    elif n == 0:
+    if n == 0:
         skipped["links"] = "no strong link on the evaluation documents"
     if rate is None:
         skipped["rates"] = "no evaluation file for this arm: firing rates and the dense / sparse split are unknown"
@@ -491,7 +519,7 @@ def _paircheck(sess: Session, seed: int, arm: str) -> dict:
         "n_strong_links": int(len(all_links)), "n_links": int(n), "n_no_pair": int((~has_pair).sum()),
         "n_self_link": int(self_link.sum()), "n_key_silent": int(key_silent.sum()), "n_resamples": R,
         "primary_tau": float(ev.dense_primary), "shared_context_min": SHARED_CONTEXT_MIN,
-        "rate_guard_max_abs_diff": rate_gap,
+        "rate_guard_max_abs_diff": rate_gap, "links_from": links_from,
         "links": {
             "doc": doc, "head": head, "key_head": key_head, "t": t_pos, "s": s_pos, "w_native": w_native,
             "a": top_a, "b": top_b, "c_top": f64["c_top"], "c_top_share": f64["c_top_share"],
@@ -509,7 +537,7 @@ def _paircheck(sess: Session, seed: int, arm: str) -> dict:
             "w_native_querysub_copies": w_nat_cf[:, 1], "w_repl_querysub_copies": w_rep_cf[:, 1],
             "both_fire_keysub": both_keysub, "a_fire_keysub": frac(fire_a, 0), "b_fire_keysub": frac(fire_b, 0),
             "both_fire_querysub": frac(both, 1), "a_fire_querysub": frac(fire_a, 1),
-            "b_fire_querysub": frac(fire_b, 1),
+            "b_fire_querysub": frac(fire_b, 1), "chance": chance,
             "w_native_keysub": frac(w_nat_cf, 0, False), "w_repl_keysub": frac(w_rep_cf, 0, False),
             "w_native_querysub": frac(w_nat_cf, 1, False), "w_repl_querysub": frac(w_rep_cf, 1, False),
             "label": label,
@@ -517,6 +545,8 @@ def _paircheck(sess: Session, seed: int, arm: str) -> dict:
         "summary": {
             "n_classified": int(classified.sum()),
             "frac_shared_context": float(shared[classified].mean()) if classified.any() else NAN,
+            "mean_chance": float(chance[classified].mean()) if classified.any() else NAN,
+            "by_class": by_class,
             "by_density": by_density,
             "known_answer": {
                 "median_rel_err_q": stat(np.median, err_q), "median_rel_err_k": stat(np.median, err_k),
@@ -544,16 +574,19 @@ def paircheck_arm(sess: Session, seed: int, arm: str, force: bool = False) -> di
     Writes ``sess.paths.paircheck_json(seed, arm)`` and returns its content.  An existing
     result is returned unchanged unless ``force`` -- but only if it was computed under this
     session's config and token pool, by the code at hand, from the weights (and the evaluation
-    file, which supplies the firing rates) that are there now
-    (:func:`dauerfeuer.decompose.stale_inputs`); otherwise a ``RuntimeError`` asks for
-    ``force=True``."""
+    file, which supplies the firing rates) that are there now and from the strong-link list at
+    hand (:func:`dauerfeuer.decompose.stale_inputs`); otherwise a ``RuntimeError`` asks for
+    ``force=True``.  The links come from :func:`dauerfeuer.evaluate.strong_link_list` (the
+    stored baselines' list when there are baselines; a stale one raises its ``RuntimeError``)."""
     paths = sess.paths
     weights, eval_npz = paths.weights(seed, arm), paths.eval_npz(seed, arm)
     if not weights.exists():
         raise FileNotFoundError(f"no weights for seed {seed}, arm {arm}: {weights}")
+    check_session(sess)
+    link_list, links_from = evaluate.strong_link_list(sess)
     inputs = {"weights_sha256": sha256_file(weights),
               "eval_npz_sha256": sha256_file(eval_npz) if eval_npz.exists() else None,
-              "code_sha256": code_sha256(_code_modules(sess))}
+              "code_sha256": code_sha256(_code_modules(sess)), "links_sha256": evaluate.links_sha256(link_list)}
     json_path = paths.paircheck_json(seed, arm)
     if not force and json_path.exists():
         stored = read_json(json_path)
@@ -563,9 +596,8 @@ def paircheck_arm(sess: Session, seed: int, arm: str, force: bool = False) -> di
                 f"the pair check of seed {seed}, arm {arm} in {json_path} was computed from other inputs than "
                 f"are there now ({', '.join(stale)} differ); rerun with force=True")
         return stored
-    check_session(sess)
-    with measurement_mode():
-        result = _paircheck(sess, seed, arm)
+    with precision.measurement_mode():
+        result = _paircheck(sess, seed, arm, link_list, links_from)
     write_json(json_path, {**sess.stamp(), **inputs, **result})
     summary = result["summary"]
     known = summary["known_answer"]
@@ -578,12 +610,15 @@ def paircheck_arm(sess: Session, seed: int, arm: str, force: bool = False) -> di
 
 
 def run_paircheck(sess: Session, seeds=None, arms=None, force: bool = False) -> dict:
-    """``paircheck_arm`` for every requested (seed, arm) whose weights exist.
+    """``paircheck_arm`` for every requested and planned (seed, arm) whose weights exist.
 
     ``seeds`` defaults to all seeds of the config, ``arms`` (arm names) to
-    :func:`default_arms`.  Returns ``{"checked": [...], "skipped": [...], "missing_weights":
-    [...]}`` with ``[seed, arm]`` entries: ``skipped`` are the pairs whose result file already
-    existed (and ``force`` was not set)."""
+    :func:`default_arms`; a seed or arm the config does not have raises ``ValueError`` before
+    anything runs.  A pair that the config does not plan (``cfg.planned(seed, arm)`` is False:
+    the arm's ``seeds`` leave the seed out) is left out without a trace.  Returns
+    ``{"checked": [...], "skipped": [...], "missing_weights": [...]}`` with ``[seed, arm]``
+    entries: ``skipped`` are the pairs whose result file already existed (and ``force`` was not
+    set), ``missing_weights`` the planned pairs without a weights file."""
     cfg, paths = sess.cfg, sess.paths
     seeds = list(cfg.seeds) if seeds is None else list(seeds)
     known = [a.name for a in cfg.arms]
@@ -591,9 +626,14 @@ def run_paircheck(sess: Session, seeds=None, arms=None, force: bool = False) -> 
     unknown = [a for a in arms if a not in known]
     if unknown:
         raise ValueError(f"unknown arms {unknown} (the config has {known})")
+    unknown_seeds = [s for s in seeds if s not in cfg.seeds]
+    if unknown_seeds:
+        raise ValueError(f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
     summary: dict[str, list] = {"checked": [], "skipped": [], "missing_weights": []}
     for seed in seeds:
         for arm in arms:
+            if not cfg.planned(seed, arm):
+                continue
             if not paths.weights(seed, arm).exists():
                 summary["missing_weights"].append([seed, arm])
                 continue

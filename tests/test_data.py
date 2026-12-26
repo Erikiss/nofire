@@ -923,6 +923,8 @@ def test_open_session_refuses_a_pool_of_other_data_settings(source, tmp_path, mo
         pytest.fail("run-all went on to the stages with a stored pool of another fingerprint")
 
     cfg_file = tmp_path / "cfg.yaml"
+    # the stored config must pass load_config: positions inside the tiny sequence length
+    cfg.eval.early_pos_edges, cfg.eval.link_min_query_pos, cfg.train.calib_min_pos = [2, 4], 2, 2
     cfg_file.write_text(yaml.safe_dump(config_to_dict(cfg)))
     monkeypatch.setattr(session, "open_session", no_session)  # the first stage of run-all opens a session
     with pytest.raises(RuntimeError, match=refused):

@@ -1,21 +1,18 @@
 # Calibration against the setup of the source's own method comparison: its recipe (Arm 1) on
-# Qwen3-1.7B, layer 12, one seed, 100 M tokens, to be compared with Table 7 of the source. The
-# learning rate is not given by the source: three factors are run and one is chosen by the pilot
-# rule, not by its distance to Table 7.
+# Qwen3-1.7B, layer 12, one seed, 100 M tokens, compared with Table 7 of the source
+# (docs/praeregistrierung.md, section "Pilot und Kalibrierung"):
 #
-#   dauerfeuer run-all --config configs/qwen3_calibration.yaml --out <output root>
+#   dauerfeuer prepare-data --config configs/qwen3_calibration.yaml --out <output root>
+#   dauerfeuer pilot        --config configs/qwen3_calibration.yaml --out <output root>
+#   dauerfeuer run-all      --config configs/qwen3_calibration.yaml --out <output root>
 #
-# NOT THE PREREGISTERED CALIBRATION. docs/praeregistrierung.md, section "Pilot und Kalibrierung",
-# defines it as a pilot of its own (the 9 cap arms of the grid of learning-rate factor x hinge
-# coefficient, seed 100, 1220 steps, choice by rules 1 and 4) followed by one run of Arm 1 with
-# the chosen setting (seed 0, 100 M tokens). This file differs from it:
-#   - 3 runs of Arm 1 of full length that differ only in the learning-rate factor, instead of the
-#     pilot and one run; the hinge coefficient is not varied (train.cap_coef 10 for all);
-#   - A1c5, LIN and A2 are not part of the calibration (Arm 2 and the 5 % cap on Qwen3-1.7B are
-#     exploratory, docs/praeregistrierung.md, section "Explorativ"); A2 takes its budget from
-#     A1_lr1 whichever learning rate is chosen;
-#   - design.reference is not set (the numbers of Table 7 are in dauerfeuer/gates.py, TABLE7).
-# Bring the file in line with that section before the calibration runs.
+# The pilot of this config is the calibration's own pilot: the cap arm A1 on the grid of
+# learning-rate factor x hinge coefficient (stage 1 without the linear arm; seed 100, 1220 steps),
+# chosen by rules 1 and 4 and not by the distance to Table 7. The design has the cap role only, so
+# the pilot has no stage 2 and no rule 6. If the cap holds at no setting, the pilot's gate names
+# that blocker and the calibration has failed; run-all refuses to train without the pilot's choice.
+# Then one run of A1 with the chosen setting (seed 0, 100 M tokens). The report checks it against
+# design.reference (dauerfeuer/gates.py, calibration_check).
 #
 # Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml.
 
@@ -27,7 +24,7 @@ model:
   name: Qwen/Qwen3-1.7B
   # SOURCE: "layer 12". The source does not state the indexing.
   layer: 12  # ASSUMPTION: 0-indexed
-  revision: null  # branch main (VERIFIED: commit 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e)
+  revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e  # VERIFIED: commit of branch main
 
 data:
   # ASSUMPTION: the source does not name the training data of its method comparison; we use the
@@ -59,14 +56,10 @@ data:
   eval_offsets: [0, 512, 1024]
   tag: ""
 
-# rate_cap 0.07 is the cap of the source (SOURCE). lr_scale multiplies train.lr.
+# rate_cap 0.07 is the cap of the source (SOURCE). Learning-rate factor and hinge coefficient come from
+# the pilot (section pilot below).
 arms:
-  - {name: A1_lr0.3, rate_cap: 0.07, lr_scale: 0.3, role: "Arm 1 (source recipe), learning rate x 0.3"}
-  - {name: A1_lr1, rate_cap: 0.07, lr_scale: 1.0, role: "Arm 1 (source recipe), learning rate x 1"}
-  - {name: A1_lr3, rate_cap: 0.07, lr_scale: 3.0, role: "Arm 1 (source recipe), learning rate x 3"}
-  - {name: A1c5, rate_cap: 0.05, role: "second point of comparison: per-neuron cap 5 %"}
-  - {name: LIN, activation: identity, init: random, rate_cap: null, role: "known answer: linear refit without ReLU"}
-  - {name: A2, rate_cap: null, budget_from: A1_lr1, role: "Arm 2: budget cap (mean rate per head and side <= A1_lr1)"}
+  - {name: A1, rate_cap: 0.07, role: "Arm 1 (source recipe): per-neuron cap 7 %"}
 
 seeds: [0]
 
@@ -80,9 +73,15 @@ train:
   # (docs/entscheidungen.md, section "Messung"). Every measurement runs in float32.
   prefix_autocast: bfloat16
 
-# The three A1 arms differ only in the learning rate. No code reads design.pilot_groups yet: the
-# choice by the pilot rule (implemented in dauerfeuer/gates.py) is not wired into any stage. No arm
-# has a role in the confirmatory analysis.
+# The cap role only: the pilot applies rules 1 and 4, the report the calibration check.
 design:
-  pilot_groups:
-    cap: [A1_lr0.3, A1_lr1, A1_lr3]
+  cap: A1
+  # SOURCE: Table 7, row "Ours (7% cap)": next-token KL, attention KL, n80 and cancellation
+  # (equal to dauerfeuer/gates.py, TABLE7).
+  reference: {KN: 0.0062, KA: 0.200, n80: 322, cancellation: 1.60}
+
+# docs/praeregistrierung.md, section "Pilot und Kalibrierung": seed 100, 1220 steps (20 % of one
+# pass of 6103 steps of 16 x 1024 tokens).
+pilot:
+  seed: 100
+  steps: 1220

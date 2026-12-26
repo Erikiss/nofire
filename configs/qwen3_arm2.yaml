@@ -1,0 +1,58 @@
+# Exploratory (docs/praeregistrierung.md, section "Explorativ"): Arm 2 and the 5 % cap on
+# Qwen3-1.7B, layer 12, one seed. No arm has a role in the confirmatory analysis.
+#
+#   dauerfeuer run-all --config configs/qwen3_arm2.yaml --out <output root>
+#
+# Run it after the calibration (configs/qwen3_calibration.yaml) under the same output root:
+#   * learning-rate factor and hinge coefficient are those chosen by the calibration's pilot
+#     (section pilot below). That pilot chooses the setting of the cap arm only; the budget arms
+#     take the cap setting (training records this in each meta.json, settings.entry "cap");
+#   * A2 takes its budget from the trained A1 of the calibration (seed 0): budget_from
+#     "qwen3_calibration:A1". Training refuses to start before that arm exists, and trains A2 again
+#     when those weights change.
+# Model, layer and data section are those of configs/qwen3_calibration.yaml (same token pool).
+#
+# Marks (VERIFIED, SOURCE, ASSUMPTION:) as explained at the top of configs/pythia410m_core.yaml;
+# configs/qwen3_calibration.yaml holds the details behind the short comments below.
+
+name: qwen3_arm2
+
+model:
+  name: Qwen/Qwen3-1.7B  # VERIFIED: public, not gated; 28 layers, hidden size 2048, 16 query heads, 8 key heads
+  layer: 12  # ASSUMPTION: 0-indexed (SOURCE: "layer 12"; the source does not state the indexing)
+  revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e  # VERIFIED: commit of branch main
+
+data:
+  dataset: monology/pile-uncopyrighted  # ASSUMPTION: the source does not name its training data
+  revision: 3be90335b66f24456a5d6659d9c8d208c0357119  # VERIFIED: commit of branch main
+  train_files: [val.jsonl.zst]  # VERIFIED: 338,045,152 bytes, 179,996 documents
+  eval_files: [test.jsonl.zst]  # VERIFIED: 337,771,483 bytes, 180,378 documents
+  text_column: text
+  separator_token: "<|endoftext|>"  # VERIFIED: one token of the Qwen3 tokenizer (id 151643)
+  streaming: false
+  allow_short: false
+  seq_len: 1024
+  train_tokens: 100000000  # SOURCE: 100 M training tokens
+  stream_val_seqs: 256
+  eval_docs: 200
+  eval_min_tokens: 2048
+  eval_offsets: [0, 512, 1024]
+  tag: ""
+
+# As in configs/pythia410m_core.yaml: 2 x d_head = 256 neurons per head and side.
+arms:
+  - {name: A2, rate_cap: null, budget_from: "qwen3_calibration:A1", role: "Arm 2: budget cap held at the calibration's Arm 1"}
+  - {name: A1c5, rate_cap: 0.05, role: "per-neuron cap 5 %"}
+  - {name: A2c5, rate_cap: null, budget_from: A1c5, init_rate: 0.05, role: "budget cap held at the 5 % arm"}
+
+seeds: [0]
+
+# As in configs/qwen3_calibration.yaml; everything not listed is the dataclass default.
+train:
+  ckpt_every: 500  # steps between checkpoints (one holds all arms of a phase: several hundred MB)
+  log_every: 50
+  prefix_autocast: bfloat16  # frozen prefix on GPU while training (docs/entscheidungen.md, section "Messung")
+
+# The settings chosen by the calibration's pilot.
+pilot:
+  source: qwen3_calibration

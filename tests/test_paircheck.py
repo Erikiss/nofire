@@ -3,8 +3,12 @@ arithmetic on tiny models (both architectures), plus constructed neurons with a 
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
+import itertools
+import math
 import os
+import re
 import sys
 import types
 
@@ -13,8 +17,9 @@ import pytest
 import torch
 
 from conftest import make_arm_weights, make_session, tiny_cfg
-from dauerfeuer import measure
+from dauerfeuer import evaluate, measure
 from dauerfeuer import paircheck as pc
+from dauerfeuer.config import ConfigError, EvalCfg
 from dauerfeuer.neurons import save_folded
 from dauerfeuer.utils import as_float, atomic_save_npz, read_json, sha256_file, write_json
 
@@ -52,6 +57,21 @@ def write_rates(sess, seed, arm, folded):
         rates[s] = np.stack(per_offset).astype(np.float32)
     atomic_save_npz(sess.paths.eval_npz(seed, arm), rate_q=rates["q"], rate_k=rates["k"])
     return rates
+
+
+def cpu_matmul_error():
+    """Largest deviation of a float32 CPU matrix product from the float64 product: about 4e-5
+    in IEEE float32 arithmetic, about 0.2 when oneDNN multiplies in bfloat16."""
+    gen = torch.Generator().manual_seed(0)
+    a, b = torch.randn(256, 256, generator=gen), torch.randn(256, 256, generator=gen)
+    return float((a @ b - (a.double() @ b.double()).float()).abs().max())
+
+
+def bf16_cpu():
+    """Whether oneDNN has bfloat16 products on this CPU (torch's own report): only then does
+    "medium" change a float32 CPU product, and only then can a test tell the precisions apart."""
+    supported = getattr(torch.ops.mkldnn, "_is_mkldnn_bf16_supported", None)
+    return supported is None or bool(supported())
 
 
 def numbers(values):
@@ -174,6 +194,11 @@ def brute_force_link(sess, folded, x, head, t, s):
 # --------------------------------------------------------------------------- files
 def test_default_arms_and_run_summary(run):
     assert pc.default_arms(run.sess.cfg) == ["A1", "A2"]  # first cap arm without dense path, first budget arm
+    roles = small_cfg()  # with design roles: the cap arm and the budget arm of the design, as preregistered
+    roles.design.cap, roles.design.budget = "A1", "A2dense"
+    assert pc.default_arms(roles) == ["A1", "A2dense"]
+    roles.design.budget = None
+    assert pc.default_arms(roles) == ["A1"]
     assert run.summary == {"checked": [[0, "A1"], [0, "A2"]], "skipped": [],
                            "missing_weights": [[1, "A1"], [1, "A2"]]}
     assert pc.run_paircheck(run.sess, seeds=[0], arms=["A2"]) == {"checked": [], "skipped": [[0, "A2"]],
@@ -188,12 +213,19 @@ def test_records_have_the_documented_keys_and_equal_length(run, arm):
     sess = run.sess
     assert res == read_json(sess.paths.paircheck_json(0, arm))
     assert set(res) == {"experiment", "config_sha256", "pool_sha256", "provenance", "weights_sha256",
-                        "eval_npz_sha256", "code_sha256", "seed", "arm", "n_docs", "seq_len", "n_strong_links",
-                        "n_links", "n_no_pair", "n_self_link", "n_key_silent", "n_resamples", "primary_tau",
-                        "shared_context_min", "rate_guard_max_abs_diff", "links", "summary", "skipped", "timing_s"}
+                        "eval_npz_sha256", "code_sha256", "links_sha256", "seed", "arm", "n_docs", "seq_len",
+                        "n_strong_links", "n_links", "n_no_pair", "n_self_link", "n_key_silent", "n_resamples",
+                        "primary_tau", "shared_context_min", "rate_guard_max_abs_diff", "links_from", "links",
+                        "summary", "skipped", "timing_s"}
     assert res["weights_sha256"] == sha256_file(sess.paths.weights(0, arm))
-    modules = {"dauerfeuer.paircheck", "dauerfeuer.credit", "dauerfeuer.decompose", "dauerfeuer.measure",
-               "dauerfeuer.neurons", "dauerfeuer.adapters.base", type(sess.adapter).__module__}
+    # the links are those of the evaluation's strong-link list (no baselines here: a native pass)
+    assert res["links_from"] == "native_pass" and not sess.paths.baselines_json.exists()
+    listed = evaluate.strong_link_list(sess)
+    assert listed[1] == "native_pass" and res["links_sha256"] == evaluate.links_sha256(listed[0])
+    assert res["n_strong_links"] == len(listed[0]["link_doc"])
+    modules = {"dauerfeuer.paircheck", "dauerfeuer.credit", "dauerfeuer.decompose", "dauerfeuer.evaluate",
+               "dauerfeuer.measure", "dauerfeuer.neurons", "dauerfeuer.precision", "dauerfeuer.adapters.base",
+               type(sess.adapter).__module__}
     assert set(res["code_sha256"]) == modules
     for name, digest in res["code_sha256"].items():
         assert digest == sha256_file(inspect.getsourcefile(sys.modules[name])), name
@@ -204,7 +236,7 @@ def test_records_have_the_documented_keys_and_equal_length(run, arm):
                 "actual_k", "rel_err_k", "w_before", "w_after_q", "w_after_k", "w_repl", "key_token", "query_token",
                 "both_fire_keysub", "a_fire_keysub", "b_fire_keysub", "both_fire_querysub", "a_fire_querysub",
                 "b_fire_querysub", "w_native_keysub", "w_repl_keysub", "w_native_querysub", "w_repl_querysub",
-                "label")
+                "chance", "label")
     per_copy = ("keysub_tokens", "querysub_tokens", "a_fires_keysub", "b_fires_keysub", "a_fires_querysub",
                 "b_fires_querysub", "w_native_keysub_copies", "w_repl_keysub_copies", "w_native_querysub_copies",
                 "w_repl_querysub_copies")
@@ -218,9 +250,12 @@ def test_records_have_the_documented_keys_and_equal_length(run, arm):
     assert res["n_no_pair"] == labels.count("no_pair") and res["n_self_link"] == labels.count("self_link")
     assert res["n_key_silent"] == labels.count("key_silent")
     summary = res["summary"]
-    assert set(summary) == {"n_classified", "frac_shared_context", "by_density", "known_answer", "attention"}
+    assert set(summary) == {"n_classified", "frac_shared_context", "mean_chance", "by_class", "by_density",
+                            "known_answer", "attention"}
+    assert set(summary["by_class"]) == {"dense_dense", "dense_sparse", "sparse_sparse"}
     assert set(summary["by_density"]) == {"dense_dense", "dense_sparse", "sparse_dense", "sparse_sparse"}
-    assert all(set(cell) == {"n_links", "frac_shared_context"} for cell in summary["by_density"].values())
+    cells = [*summary["by_class"].values(), *summary["by_density"].values()]
+    assert all(set(cell) == {"n_links", "frac_shared_context", "mean_chance"} for cell in cells)
     assert set(summary["known_answer"]) == {"median_rel_err_q", "median_rel_err_k", "max_rel_err_q", "max_rel_err_k",
                                             "n_checked_q", "n_checked_k", "rtol", "passed"}
     assert summary["known_answer"]["passed"] is True and summary["known_answer"]["rtol"] == 1e-4
@@ -232,7 +267,8 @@ def test_records_have_the_documented_keys_and_equal_length(run, arm):
     else:  # nothing known about rates: NaN and -1, never a made-up "sparse"
         assert res["rate_guard_max_abs_diff"] == "NaN" and "no evaluation file" in res["skipped"]["rates"]
         assert set(res["links"]["rate_a"]) == {"NaN"} and set(res["links"]["a_dense"]) == {-1}
-        assert all(cell["n_links"] == -1 for cell in summary["by_density"].values())
+        assert set(res["links"]["chance"]) == {"NaN"} and summary["mean_chance"] == "NaN"
+        assert all(cell["n_links"] == -1 and cell["mean_chance"] == "NaN" for cell in cells)
 
 
 def test_sampled_links_are_strong_links_of_the_native_model(run):
@@ -468,6 +504,30 @@ def test_labels_and_summaries_follow_from_the_records(run, arm):
             assert as_float(links["rate_b"][i]) == pytest.approx(rb)
             assert (a_dense[i], b_dense[i]) == (int(ra >= 0.2), int(rb >= 0.2))
         assert (a_dense[~paired] == -1).all() and all(links["rate_a"][i] == "NaN" for i in np.flatnonzero(~paired))
+        # chance under independence by enumeration of the 2^R outcomes of "both fire" in the copies
+        chance = np.full(N_LINKS, np.nan)
+        for i in np.flatnonzero(paired):
+            p = as_float(links["rate_a"][i]) * as_float(links["rate_b"][i])
+            chance[i] = sum(np.prod([p if hit else 1 - p for hit in outcome])
+                            for outcome in itertools.product((True, False), repeat=N_COPIES)
+                            if sum(outcome) >= N_COPIES / 2)
+        np.testing.assert_allclose(numbers(links["chance"]), chance, rtol=1e-12, equal_nan=True)
+        assert as_float(summary["mean_chance"]) == pytest.approx(chance[classified].mean(), rel=1e-12)
+        n_dense = a_dense + b_dense
+        total = 0
+        for name, count in (("dense_dense", 2), ("dense_sparse", 1), ("sparse_sparse", 0)):
+            cell = classified & (n_dense == count)
+            entry = summary["by_class"][name]
+            assert entry["n_links"] == int(cell.sum())
+            total += entry["n_links"]
+            if cell.any():
+                assert as_float(entry["frac_shared_context"]) == pytest.approx(shared[cell].mean())
+                assert as_float(entry["mean_chance"]) == pytest.approx(chance[cell].mean(), rel=1e-12)
+            else:
+                assert entry["frac_shared_context"] == "NaN" and entry["mean_chance"] == "NaN"
+        assert total == int(classified.sum())  # the class split adds up
+        by = summary["by_density"]
+        assert summary["by_class"]["dense_sparse"]["n_links"] == by["dense_sparse"]["n_links"] + by["sparse_dense"]["n_links"]
         total = 0
         for name_a, flag_a in (("dense", 1), ("sparse", 0)):
             for name_b, flag_b in (("dense", 1), ("sparse", 0)):
@@ -494,6 +554,12 @@ def test_density_split_sees_dense_and_sparse_pairs(runs):
     dense, sparse = res["A2dense"]["summary"]["by_density"], res["A2"]["summary"]["by_density"]
     assert dense["dense_dense"]["n_links"] > 0 and sparse["sparse_sparse"]["n_links"] > 0
     assert sparse["dense_sparse"]["n_links"] + sparse["sparse_dense"]["n_links"] > 0
+    classes = {arm: res[arm]["summary"]["by_class"] for arm in ("A2", "A2dense")}
+    assert classes["A2dense"]["dense_dense"]["n_links"] > 0 and classes["A2"]["sparse_sparse"]["n_links"] > 0
+    assert classes["A2"]["dense_sparse"]["n_links"] > 0
+    # dense neurons fire together often by their rates alone: the chance value says so
+    assert (as_float(classes["A2dense"]["dense_dense"]["mean_chance"])
+            > as_float(classes["A2"]["sparse_sparse"]["mean_chance"]))
     # links whose top key neuron is silent at the key position exist, and are kept out of the verdicts
     assert res["A2"]["n_key_silent"] > 0 and res["A2"]["summary"]["n_classified"] > 0
 
@@ -509,6 +575,8 @@ def test_always_firing_key_neuron_is_shared_context(tmp_path, arch):
     folded.k.b[:, 0] += 50.0  # key neuron 0 of every head fires everywhere
     folded.k.dec[:, 0] *= 0.2
     store(sess, 0, "A1", folded)
+    rates = write_rates(sess, 0, "A1", folded)
+    assert (rates["q"][0] == 1).all() and (rates["k"][0][:, 0] == 1).all()
     res = pc.paircheck_arm(sess, 0, "A1")
     links = res["links"]
     top = [i for i in range(res["n_links"]) if links["b"][i] == 0]
@@ -516,6 +584,8 @@ def test_always_firing_key_neuron_is_shared_context(tmp_path, arch):
     for i in top:
         assert links["b_fires_keysub"][i] == [True] * 4 and links["a_fires_keysub"][i] == [True] * 4
         assert links["both_fire_keysub"][i] == 1.0 and as_float(links["z_b"][i]) > 40
+        # both fire on every token: under independence they fire together in every copy as well
+        assert links["chance"][i] == 1.0 and (links["a_dense"][i], links["b_dense"][i]) == (1, 1)
         # a link from a position to itself has no "same context without the trigger": no verdict
         assert links["label"][i] == ("self_link" if links["s"][i] == links["t"][i] else "shared_context")
     n_shared = sum(links["s"][i] != links["t"][i] for i in top)
@@ -565,12 +635,21 @@ def test_trigger_specific_key_neuron_is_a_mechanism_candidate(tmp_path, arch):
         modified.k.b[kh, 0] = -(2.0 / gap) * theta
         modified.k.dec[kh, 0] = (20.0 * modified.k.dec[kh].norm(dim=1).median() * dec / dec.norm()).float()
         store(sess, 0, "A1", modified)
+        rates = write_rates(sess, 0, "A1", modified)
         res = pc.paircheck_arm(sess, 0, "A1", force=True)
         links = res["links"]
         assert links["keysub_tokens"] == base["keysub_tokens"] and links["t"] == base["t"]  # same links, same copies
         assert links["b"][i] == 0 and as_float(links["z_b"][i]) == pytest.approx(1.0, abs=1e-3)
         assert links["b_fires_keysub"][i] == [False] * N_COPIES and links["both_fire_keysub"][i] == 0.0
         assert links["label"][i] == "mechanism_candidate"
+        # a key neuron that fires on a few tokens of the documents: both neurons of the pair firing
+        # together in half of the copies is next to impossible under independence
+        rate_b = float(rates["k"][0][kh, 0])
+        assert 0 < rate_b < 0.1 and links["b_dense"][i] == 0 and as_float(links["rate_b"][i]) == pytest.approx(rate_b)
+        p = as_float(links["rate_a"][i]) * rate_b
+        expected = sum(math.comb(N_COPIES, k) * p ** k * (1 - p) ** (N_COPIES - k)
+                       for k in range(math.ceil(N_COPIES / 2), N_COPIES + 1))
+        assert as_float(links["chance"][i]) == pytest.approx(expected, rel=1e-9) and expected < 0.03
         # silencing it at s takes attention away from s (the pair carries the link in this arm)
         assert as_float(links["pred_k"][i]) < 0 and as_float(links["w_after_k"][i]) < as_float(links["w_before"][i])
         assert as_float(links["rel_err_k"][i]) < 1e-4 and as_float(links["rel_err_q"][i]) < 1e-4
@@ -593,17 +672,46 @@ def test_make_copies_changes_exactly_one_position():
 def test_substitute_tokens_follow_the_unigram_distribution_without_the_original():
     rng = np.random.default_rng(0)
     two = np.array([[3, 3, 3, 9], [3, 9, 3, 3]])
-    out = pc.sample_other_tokens(two, np.array([3, 9, 3]), 50, rng)
-    assert out.shape == (3, 50) and (out[0] == 9).all() and (out[1] == 3).all() and (out[2] == 9).all()
+    out = pc.sample_other_tokens(two, np.array([3, 9, 3]), 1, rng)
+    assert out.shape == (3, 1) and out.dtype == np.int64 and out[:, 0].tolist() == [9, 3, 9]
+    with pytest.raises(ValueError, match="fewer than the 2 distinct substitutes"):
+        pc.sample_other_tokens(two, np.array([3]), 2, rng)  # one other token, two substitutes asked for
     docs = np.array([1] * 800 + [2] * 150 + [3] * 50).reshape(10, 100)
     out = pc.sample_other_tokens(docs, np.full(4000, 1), 1, rng)[:, 0]
     assert set(out.tolist()) == {2, 3}
     assert abs((out == 2).mean() - 0.75) < 0.03  # 150 : 50 among the tokens that remain
     out = pc.sample_other_tokens(docs, np.full(4000, 3), 1, rng)[:, 0]
     assert abs((out == 1).mean() - 800 / 950) < 0.03
+    # several substitutes: distinct, drawn one after another without the tokens drawn before
+    out = pc.sample_other_tokens(docs, np.full(4000, 1), 2, rng)
+    assert (np.sort(out, 1) == [2, 3]).all() and abs((out[:, 0] == 2).mean() - 0.75) < 0.03
+    many = np.arange(40).repeat(np.arange(1, 41)).reshape(1, -1)  # token i occurs i + 1 times
+    out = pc.sample_other_tokens(many, np.arange(40), 8, rng)
+    assert out.shape == (40, 8) and all(len(set(row)) == 8 for row in out.tolist())
+    assert not (out == np.arange(40)[:, None]).any()
     assert pc.sample_other_tokens(docs, np.zeros(0, dtype=np.int64), 3, rng).shape == (0, 3)
     with pytest.raises(ValueError, match="single distinct token"):
         pc.sample_other_tokens(np.full((2, 5), 7), np.array([7]), 2, rng)
+
+
+def test_chance_value_under_independence():
+    """``P(Binomial(R, r_a r_b) >= ceil(R / 2))`` against the sum over the outcomes, for an even
+    and an odd number of copies; 1 for two neurons that always fire, 0 for a silent one."""
+    rate_a = np.array([1.0, 0.0, 0.5, 0.9, 0.05, np.nan])
+    rate_b = np.array([1.0, 0.7, 0.5, 0.8, 0.10, 0.3])
+    for R in (8, 3, 1):
+        expected = [sum(math.comb(R, k) * (a * b) ** k * (1 - a * b) ** (R - k) for k in range(math.ceil(R / 2), R + 1))
+                    for a, b in zip(rate_a, rate_b)]
+        got = pc.chance_both_fire(rate_a, rate_b, R)
+        np.testing.assert_allclose(got, expected, rtol=1e-12, equal_nan=True)
+        assert got[0] == 1.0 and got[1] == 0.0 and np.isnan(got[-1])
+    # 8 copies (the preregistered number): both in at least 4 of 8
+    assert pc.chance_both_fire(np.array([0.5]), np.array([0.5]), 8)[0] == pytest.approx(
+        1 - sum(math.comb(8, k) * 0.25 ** k * 0.75 ** (8 - k) for k in range(4)), rel=1e-12)
+    assert pc.chance_both_fire(np.array([0.05]), np.array([0.1]), 8)[0] < 1e-7  # two sparse neurons: ~0
+    for bad_a, bad_b, R in ((rate_a[:1], rate_b, 8), (rate_a[None], rate_b[None], 8), (rate_a, rate_b, 0)):
+        with pytest.raises(ValueError, match="vectors of equal length"):
+            pc.chance_both_fire(bad_a, bad_b, R)  # no broadcasting of a single rate
 
 
 def test_links_are_sampled_over_heads_first_then_within_the_head():
@@ -691,6 +799,106 @@ def test_results_are_deterministic_idempotent_and_guarded(tmp_path):
     assert not sess.paths.paircheck_json(0, "LIN").exists()
 
 
+def test_pairs_that_are_not_planned_are_left_out(tmp_path):
+    """``cfg.planned(seed, arm)`` (contract 1.1), from the config itself: arms whose ``seeds``
+    leave a seed out are neither checked nor listed for that seed, even where their weights exist
+    and even when asked for by name; a planned pair without weights is listed as missing."""
+    cfg = small_cfg()  # the cap arm and the budget arms that take their budget from it: seed 0 only
+    cfg.arms = [dataclasses.replace(a, seeds=[0]) if a.name in ("A1", "A2", "A2dense") else a for a in cfg.arms]
+    cfg.validate()
+    assert [cfg.planned(s, a) for s in (0, 1) for a in ("A1", "A2", "A3")] == [True, True, True, False, False, True]
+    sess = make_session(tmp_path, "neox", cfg=cfg)
+    for seed in (0, 1):
+        make_arm_weights(sess, seed, sess.cfg.arm("A1"))
+    assert pc.run_paircheck(sess) == {"checked": [[0, "A1"]], "skipped": [], "missing_weights": [[0, "A2"]]}
+    assert not sess.paths.paircheck_json(1, "A1").exists()
+    assert pc.run_paircheck(sess, seeds=[1], arms=["A1", "A2"]) == {"checked": [], "skipped": [],
+                                                                    "missing_weights": []}
+    assert pc.run_paircheck(sess, arms=["A1", "A3"]) == {"checked": [], "skipped": [[0, "A1"]],
+                                                         "missing_weights": [[0, "A3"], [1, "A3"]]}
+    assert not sess.paths.paircheck_json(1, "A1").exists()
+
+
+def test_seeds_that_are_not_in_the_config_are_refused(tmp_path):
+    """A seed the config does not have is an error, not an empty result: nothing runs."""
+    sess = make_session(tmp_path, "neox", cfg=small_cfg())
+    make_arm_weights(sess, 0, sess.cfg.arm("A1"))
+    for seeds, unknown in (([7], [7]), ([0, 2], [2]), ([1, 0, 3, 4], [3, 4])):
+        message = f"seeds {unknown} are not in the config (config seeds: [0, 1])"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            pc.run_paircheck(sess, seeds=seeds)
+    assert not sess.paths.paircheck_json(0, "A1").exists()
+    assert pc.run_paircheck(sess, seeds=[0], arms=["A1"])["checked"] == [[0, "A1"]]
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_links_are_those_of_the_evaluation_and_of_the_baselines(tmp_path, arch, monkeypatch):
+    """The pair check draws from the strong-link list every arm's evaluation uses: without
+    baselines a native pass finds it, with baselines it is their stored list -- a native pass
+    that now loses links (as a weight within rounding of ``eval.link_min_weight`` can on another
+    device) changes nothing.  Baselines with another list make a stored result stale."""
+    sess = make_session(tmp_path, arch, cfg=small_cfg())
+    make_arm_weights(sess, 0, sess.cfg.arm("A1"))
+    alone = pc.paircheck_arm(sess, 0, "A1")
+    assert alone["links_from"] == "native_pass" and alone["n_strong_links"] > 50
+    base = evaluate.run_baselines(sess)
+    assert alone["links_sha256"] == base["links_sha256"]
+    with np.load(sess.paths.baselines_npz) as f:
+        assert alone["n_strong_links"] == len(f["link_doc"]) == int(f["strong_links_doc_head"][0].sum())
+    assert pc.paircheck_arm(sess, 0, "A1") == alone  # the same list: the stored result stands
+    real = measure.strong_links
+
+    def lossy(logp, *settings):  # the first link of every batch is not found
+        return real(logp, *settings)[1:]
+
+    monkeypatch.setattr(measure, "strong_links", lossy)
+    again = pc.paircheck_arm(sess, 0, "A1", force=True)
+    monkeypatch.setattr(measure, "strong_links", real)
+    assert again["links_from"] == "baselines" and again["links_sha256"] == base["links_sha256"]
+    for key in ("n_strong_links", "n_links", "links", "summary"):
+        assert again[key] == alone[key], key
+    monkeypatch.setattr(measure, "strong_links", lossy)
+    other = evaluate.run_baselines(sess, force=True)
+    monkeypatch.setattr(measure, "strong_links", real)
+    assert other["links_sha256"] != base["links_sha256"]
+    with pytest.raises(RuntimeError, match=r"\(links_sha256 differ\); rerun with force=True"):
+        pc.paircheck_arm(sess, 0, "A1")
+    fewer = pc.paircheck_arm(sess, 0, "A1", force=True)
+    assert fewer["links_from"] == "baselines" and fewer["n_strong_links"] < alone["n_strong_links"]
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_results_do_not_follow_a_reduced_float32_precision(tmp_path, arch):
+    """A process that set the float32 matmul precision "medium" (oneDNN then multiplies float32
+    matrices in bfloat16 on CPU): every record equals that of a process at "highest"."""
+    snapshot = getattr(torch.backends, "_get_fp32_precision_state", None)  # torch's own, where it has one
+    before = snapshot() if snapshot is not None else torch.get_float32_matmul_precision()
+    results = {}
+    try:
+        for matmul_precision in ("highest", "medium"):
+            torch.set_float32_matmul_precision("highest")
+            sess = make_session(tmp_path / matmul_precision, arch, cfg=small_cfg())
+            folded = make_arm_weights(sess, 0, sess.cfg.arm("A2"))
+            write_rates(sess, 0, "A2", folded)
+            torch.set_float32_matmul_precision(matmul_precision)
+            if matmul_precision == "medium":  # precondition: the setting reduces a plain float32 product
+                if not bf16_cpu():
+                    pytest.skip('oneDNN has no bfloat16 on this CPU: "medium" leaves float32 products exact')
+                assert cpu_matmul_error() > 1e-3
+            results[matmul_precision] = pc.paircheck_arm(sess, 0, "A2")
+            assert torch.get_float32_matmul_precision() == matmul_precision  # left as it was
+    finally:
+        if snapshot is not None:
+            torch.backends._set_fp32_precision_state(before)
+        else:
+            torch.set_float32_matmul_precision(before)
+    high, medium = results["highest"], results["medium"]
+    assert medium["summary"]["known_answer"]["passed"] is True
+    assert as_float(medium["summary"]["known_answer"]["max_rel_err_q"]) < 1e-4
+    for key in ("links", "summary", "n_links", "n_strong_links", "rate_guard_max_abs_diff"):
+        assert medium[key] == high[key], key
+
+
 def test_all_links_are_used_when_fewer_than_requested_and_none_is_recorded_as_none(tmp_path):
     sess = make_session(tmp_path, "neox", cfg=small_cfg(paircheck_links=10_000, paircheck_resamples=1))
     make_arm_weights(sess, 0, sess.cfg.arm("A1"))
@@ -700,7 +908,7 @@ def test_all_links_are_used_when_fewer_than_requested_and_none_is_recorded_as_no
     assert len(set(zip(links["doc"], links["head"], links["t"], links["s"]))) == res["n_links"]
     assert as_float(res["summary"]["known_answer"]["max_rel_err_q"]) < 1e-4
     assert as_float(res["summary"]["known_answer"]["max_rel_err_k"]) < 1e-4
-    assert sorted(set(links["head"])) == sorted(set(pc.collect_strong_links(sess)[0][:, 1].tolist()))
+    assert sorted(set(links["head"])) == sorted(set(evaluate.strong_link_list(sess)[0]["link_head"].tolist()))
     # links from a position to itself are among the strong links; they carry their own label, no verdict
     self_links = [i for i in range(res["n_links"]) if links["s"][i] == links["t"][i]]
     assert self_links and res["n_self_link"] == sum(links["label"][i] != "no_pair" for i in self_links)
@@ -709,11 +917,12 @@ def test_all_links_are_used_when_fewer_than_requested_and_none_is_recorded_as_no
     assert res["summary"]["n_classified"] == sum(lab in ("shared_context", "mechanism_candidate")
                                                  for lab in links["label"])
 
-    # no link requested: the result says so (there are strong links)
+    # no link requested: the config refuses it, and a config changed after its check is refused here
+    with pytest.raises(ConfigError, match="paircheck_links must be an integer >= 1, got 0"):
+        EvalCfg(paircheck_links=0)
     sess.cfg.eval.paircheck_links = 0
-    res = pc.paircheck_arm(sess, 0, "A1", force=True)
-    assert res["n_links"] == 0 and res["n_strong_links"] > 50
-    assert res["skipped"]["links"] == "eval.paircheck_links is 0"  # (and "rates": this arm has no evaluation file)
+    with pytest.raises(ValueError, match="paircheck_links must be at least 1, got 1 and 0"):
+        pc.paircheck_arm(sess, 0, "A1", force=True)
     sess.cfg.eval.paircheck_links = 10_000
 
     # no query position is admissible: no strong link, and the result says so

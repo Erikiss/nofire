@@ -1,9 +1,26 @@
 """What the dense block of a trained arm computes: staged replacement without new training.
 
-For a threshold ``tau`` the *dense block* of head ``h`` on side ``s`` (query or key) is the set
-``D = {a : rate_s[0, h, a] >= tau}`` of its neurons whose offset-0 firing rate on the
-evaluation documents is at least ``tau``; its output is the raw query / key contribution
-``y_D(x) = sum_{a in D} z_a(x) * dec_a``.  The block is replaced, in stages, by
+Definitions of "dense"
+----------------------
+A definition is a source of firing rates and a threshold ``tau``.  A neuron of head ``h`` on
+side ``s`` (query or key) is dense under it when its rate from that source, as the evaluation
+stage stored it (float32) and read as float64, is ``>= tau`` -- the comparison the evaluation
+stage makes.  The definitions, in this order (:func:`block_definitions`, derived from the
+config):
+
+    primary   evaluation documents, window at offset 0           tau = eval.dense_primary
+    thr<NN>   offset 0; every other value of eval.dense_thresholds (NN = tau in percent: thr10)
+    win<off>  the window at every other offset of data.eval_offsets, tau = eval.dense_primary
+    stream    the held-out stream                                 tau = eval.dense_primary
+
+The rates are those of the evaluation file of the same (seed, arm): ``rate_{q,k}[offset index]``
+and ``rate_{q,k}_stream``.  Only the offset-0 rates are checked against the weights at hand
+(:func:`check_stored_rates`).
+
+Stages
+------
+The *dense block* of a head and side is the set of its dense neurons; its output is the raw
+query / key contribution ``y_D(x) = sum_{a in D} z_a(x) * dec_a``.  It is replaced, in stages, by
 
     none        nothing (0)
     mean        its mean ``mu_D`` over the held-out stream
@@ -11,28 +28,72 @@ evaluation documents is at least ``tau``; its output is the raw query / key cont
                 on the layer input, fitted on the held-out stream
     lin         the full-rank linear regression (the ceiling of any linear replacement)
 
-and after every stage the attention patterns and the next-token distributions are compared
-with the native model and with the intact arm (KL in float64, model passes in float32).
+and after every stage the attention patterns and the next-token distributions on the evaluation
+documents (window at offset 0) are compared with the native model and with the intact arm (KL
+in float64; model passes in float32 with IEEE products, :func:`dauerfeuer.precision.measurement_mode`).
+A scope replaces the blocks of all heads on its sides at once: ``both`` (query and key side),
+``q``, ``k``.  The primary definition gets every scope and every stage; every other definition
+the scope ``both`` with the stages none, mean and r* (no ``lin``).
 
-Controls and secondary analyses in this module:
+Nothing replaced = the intact arm.  A measured entry that replaces nothing holds the intact
+arm's numbers, copied bit for bit, and its damage against the intact arm is exactly 0: a
+definition without dense neuron (every stage), a scope without dense neuron on its sides, and in
+a scope that replaces something, every query head that has no block of the scope -- neither on
+its own query side nor on the key head it reads.  Such a head's pattern depends only on queries
+and keys that were not modified; :func:`evaluate_sets` checks that the measured pattern agrees
+with the intact one before it copies.  Definitions with the same dense set are measured once and
+share every number.
 
-* **neighbour control**: the same machinery on random sets of non-dense neurons of the same
-  head and side; the target credit of the set of a block is the smaller of the block's
-  within-head credit ``c_D`` and half the within-head credit of the head's non-dense neurons
-  (preregistration, section 6 "Nachbarn"; :func:`neighbor_target`), so a block that holds more
-  than a third of its head's credit gets a set with less credit than itself;
-* **logit blocks**: with the forward-pass normalisation denominators held fixed, the centred
-  score map of the intact arm splits exactly into (dense | sparse | dense path) x
-  (dense | sparse | dense path) blocks; their covariance shares and how much of each is
-  explained by the relative distance ``t - s`` alone (cross-validated over documents; on the
-  per-query centred maps even a map that depends on ``t - s`` only has a distance R2 below 1,
-  the more so the broader its profile, see :class:`DistanceR2`).
+Controls and secondary analyses (primary definition only)
+---------------------------------------------------------
+* **Neighbour control** (preregistration, section 6 "Nachbarn"): random sets of non-dense
+  neurons of the same head and side in the role of the blocks.  The target credit of the set of
+  a block is the smaller of the block's within-head credit ``c_D`` and half the within-head
+  credit of the head's non-dense neurons, ``min(c_D, 0.5 * c_S)`` (:func:`neighbor_target`), so a
+  block with more than a third of its head's credit gets a set with less credit than itself.
+  Candidates are the head's non-dense neurons that fire on the evaluation documents (offset-0
+  rate above 0); candidates without credit stay in.  One attempt walks a random order of the
+  candidates until the credit reaches the target and takes the set closer to the target, the
+  last prefix below or the first at or above (:func:`sample_neighbor_set`); up to
+  ``NEIGHBOR_ATTEMPTS`` attempts per block and draw.  Every accepted set lies within the
+  tolerance of its target, and so does the mean over the draws, but that mean need not equal the
+  target: on lumpy credit (few candidates with much of it) it does not (per block it is
+  ``neighbors.credit_ratio_mean / neighbors.target_ratio``).  A draw is one set for every dense
+  block of the layer, all replaced at once.
+* **Logit blocks**: with the forward-pass normalisation denominators held fixed, the score map
+  of the intact arm splits exactly into (dense | sparse | dense path) x (dense | sparse | dense
+  path) blocks; their covariance shares and how much of each centred block map the relative
+  distance explains: the cross-validated R2 of ``f(t - s) + g(t)`` (one value per distance plus
+  one constant per document and query, fitted through the per-query centring; two folds by
+  document parity), the model of :class:`dauerfeuer.characterize.DistanceR2` that the
+  characterisation and the subspace comparison use as well.  A map that depends on ``t - s``
+  alone, plus any per-query constants, gives 1.
 
 Everything that is fitted comes from the held-out stream, everything that is reported from the
-evaluation documents (offset 0).  All regressions are derived from one pass over the stream
-that accumulates the moments between the layer input and *every neuron's* activation: a block
-output is linear in those activations, so the moments of any block (any threshold, any
-neighbour draw) follow exactly, without another pass.
+evaluation documents (offset 0).  All regressions follow from one pass over the stream that
+accumulates the moments between the layer input and *every neuron's* activation: a block output
+is linear in those activations, so the moments of any block (any definition, any neighbour
+draw) follow exactly, without another pass.
+
+Cost of one (seed, arm)
+-----------------------
+* rate guard: one pass over the evaluation documents (offset 0) up to the layer;
+* fit: one pass over the held-out stream up to the layer (the layer-input statistics
+  ``sess.paths.xstats_npz`` are computed once per experiment and read from file afterwards);
+  nothing at all if no definition has a dense neuron;
+* damage: ONE pass over the evaluation documents for all definitions together.  Per batch one
+  native forward pass and one hooked forward pass of the intact arm, then, for every distinct
+  dense set, one attention evaluation of the layer and one hooked forward pass per scope and
+  stage that replaces something: at most ``3 * (3 + n_ranks)`` for the primary definition and
+  ``2 + n_ranks`` for every other definition.  With the defaults (four ranks, six
+  definitions, all sets distinct) at most 2 + 21 + 5 * 6 = 53 forward passes per document;
+* neighbours: ``ceil(n_run / NEIGHBOR_CHUNK)`` further passes over the evaluation documents for
+  the ``n_run`` draws in which some block found a set.  Per batch one native forward pass (up to
+  the layer only when no draw of the chunk is among the first ``eval.neighbor_sets_logits``),
+  and per draw and stage (none, mean, r*) one attention evaluation, plus one hooked forward pass
+  for the first ``eval.neighbor_sets_logits`` draws.  Defaults (40 draws, 10 of them with the
+  next-token KL, 4 ranks, chunks of 8): 5 passes with 2 native and 60 hooked forward passes per
+  document.
 
 Averages: a per-document attention KL is the mean over the query positions of the window, a
 per-document next-token KL the mean over all its positions; layer numbers are means over
@@ -46,25 +107,35 @@ inputs the result was computed from (``weights_sha256``, ``eval_npz_sha256``, ``
 written with it), ``xstats_sha256`` (the layer-input statistics file used; null if no fit was
 needed), and
 
-    seed, arm, taus, primary_tau, stages, scopes, n_docs, seq_len, n_stream_tokens
+    seed, arm, stages, scopes, n_docs, seq_len, n_stream_tokens
+    definitions                [{name, source, tau, same_set_as}] in the order of the NPZ
+                               (same_set_as: the first earlier definition with the same dense
+                               set on both sides, whose numbers this one shares; null if none)
+    primary_definition         "primary"
     rate_guard_max_abs_diff    see :func:`check_stored_rates`
-    blocks[tau]                n_dense; per side n_dense, n_dense_head [H] and credit_head [H]
+    blocks[definition]         n_dense; per side n_dense, n_dense_head [H] and credit_head [H]
                                (the block's share of its head's credit; NaN: head without credit)
-    layer[tau][scope][stage]   kl_next, kl_attn (against native), kl_next_vs_intact,
+    layer[definition][scope][stage]
+                               kl_next, kl_attn (against native), kl_next_vs_intact,
                                kl_attn_vs_intact (against the intact arm): means over documents
-                               (and heads); NaN where there is no block to replace (a threshold
-                               without dense neuron, a scope without dense neuron on its side)
+                               (and heads); only the computed entries (primary: every scope and
+                               stage; other definitions: scope both, stages none, mean, r*)
     intact                     kl_next, kl_attn, kl_attn_head [Hq] of the unmodified arm
-    per_head_attn[tau][stage]  [Hq] attention KL against native, scope both
+    per_head_attn[definition][stage]
+                               [Hq] attention KL against native, scope both, computed stages
     fit[side]                  r2_in[stage] [H] (on the held-out stream, where the maps were
                                fitted) and r2_out[stage] [H] (on the evaluation documents) for
-                               the stages r*, lin; primary threshold
+                               the stages r*, lin; primary definition
     neighbors                  n_draws, n_draws_logits; n_matched[side] [H] draws in which the
                                block found a set (-1: no dense block), matched_frac[side] [H]
-                               (NaN: no dense block); block_credit[side] [H] pooled layer credit
-                               of the block (:func:`pooled_block_credit`; 0: no block);
-                               uncovered_share (:func:`uncovered_share`); fully_matched [n_draws]
-                               (every dense block has its set), n_draws_fully_matched;
+                               (NaN: no dense block); target_ratio[side] [H] (target credit /
+                               c_D, as nb_target_ratio); credit_ratio_mean[side] [H] (achieved
+                               credit / c_D, mean over the draws with a set; NaN: never a set);
+                               n_zero_credit_mean[side] [H] (neurons without credit per set,
+                               mean over the draws with a set); block_credit[side] [H] pooled
+                               layer credit of the block (:func:`pooled_block_credit`; 0: no
+                               block); uncovered_share (:func:`uncovered_share`); fully_matched
+                               [n_draws] (every dense block has its set), n_draws_fully_matched;
                                n_draws_head [Hq] draws in which the head is valid
                                (:func:`_head_validity`);
                                layer[stage]: kl_attn_draws [n_draws] and kl_next_draws
@@ -81,80 +152,87 @@ needed), and
                                neighbors: cov_share, var_ratio, r2_dist with the neighbour sets
                                in the role of the dense blocks, means over the head's valid
                                draws among the first n_draws_logits, and n_draws_head [Hq]
-    skipped                    {what: why} for everything that could not be computed: a
-                               threshold ("<tau>") or a scope ("<tau>/q", "<tau>/k") without
-                               dense neuron; heads without credit ("credit/q", "credit/k");
-                               the neighbour control ("neighbors", "neighbors_logits"), blocks
-                               that never found a set ("neighbors/q", "neighbors/k"), no fully
-                               matched draw ("neighbors/layer", "neighbors/layer_next"); the
-                               logit blocks ("blocks_logit", "blocks_logit/r2_dist",
+    skipped                    {what: why}: a definition without dense neuron ("<definition>",
+                               its stages hold the intact values) and a scope of the primary
+                               definition without dense neuron on its side ("primary/q",
+                               "primary/k", likewise); heads without credit ("credit/q",
+                               "credit/k"); what of the neighbour control could not be computed
+                               ("neighbors", "neighbors_logits"), blocks that never found a set
+                               ("neighbors/q", "neighbors/k", with the reason per block), no
+                               fully matched draw ("neighbors/layer", "neighbors/layer_next");
+                               the logit blocks ("blocks_logit", "blocks_logit/r2_dist",
                                "blocks_logit/heads")
     timing_s, timing_parts_s
 
 NPZ ``sess.paths.decompose_npz(seed, arm)``; documents in the order of ``pool.eval_docs``,
-float32 unless stated, NaN = not measurable:
+float32 unless stated, NaN = not computed or not measurable:
 
-    kl_next_doc [n_tau, 3, 1 + n_stage, n_docs], kl_attn_doc_head [n_tau, 3, 1 + n_stage, n_docs, Hq]
-        KL against native; axes: taus, scope_names, stage_names (the intact arm first, the same
-        for every threshold and scope).  NaN (not the intact value) at every stage of a
-        threshold without dense neuron and of a scope without dense neuron on its side; a
-        consumer that wants "nothing replaced = intact" copies index 0 there
+    def_names, def_source (str: "offset:<off>" or "stream"), def_tau float64   [n_def]
+    dense_mask_{q,k} [n_def, H, M] bool (index 0 = primary)
+    kl_next_doc [n_def, 3, 1 + n_stage, n_docs], kl_attn_doc_head [n_def, 3, 1 + n_stage, n_docs, Hq]
+        KL against native; axes: def_names, scope_names (both, q, k), stage_names (the intact
+        arm first, then none, mean, r*, lin)
     kl_next_vs_intact_doc, kl_attn_vs_intact_doc_head
-        same shapes, KL(intact arm || modified arm); 0 at "intact"
+        same shapes, KL(intact arm || modified arm); 0 at "intact" and wherever nothing is replaced
+    computed [n_def, 3, 1 + n_stage] bool: the entries that were computed (primary: all; other
+        definitions: scope both, stages intact, none, mean, r*); NaN wherever it is False
     kl_next_tok_{none,mean,intact}, kl_attn_tok_{none,mean,intact} [n_docs, T]
-        per-token KL against native (attention: mean over heads); primary threshold, scope both
+        per-token KL against native (attention: mean over heads); primary definition, scope both
     nb_kl_attn_doc_head [n_draws, n_nb_stage, n_docs, Hq], nb_kl_next_doc [n_draws_logits, n_nb_stage, n_docs]
         the neighbour draws.  Stage axis nb_stage_names = none, mean, r* (endpoints.STAGES[1:]):
         no "intact" row and no "lin", so a stage sits one index lower than in kl_attn_doc_head;
         look stages up by name.  RAW: a block without set in a draw keeps its place, a head
         none of whose blocks was replaced holds the intact arm's value (zero damage), a draw
-        in which no block found a set is not run and holds the intact values -- select with
-        nb_valid_head / nb_fully_matched
+        in which no block found a set (every draw, if the primary definition has no dense
+        neuron) is not run and holds the intact values -- select with nb_valid_head /
+        nb_fully_matched
     nb_valid_head [n_draws, Hq] bool, nb_fully_matched [n_draws] bool
     nb_mask_{q,k} [n_draws, H, M] bool, nb_credit_ratio_{q,k} [n_draws, H] (achieved credit /
     the block's credit c_D; NaN: no set), nb_target_ratio_{q,k} [H] (target credit / c_D; NaN:
     no block, head or block without credit), nb_size_{q,k} [n_draws, H] int16 (-1: no set),
     nb_n_zero_credit_{q,k} [n_draws, H] int16 (neurons of the set without any credit; -1: no
     set), nb_r2_out_{q,k} [n_draws, n_fit_stage, H]
-    dense_mask_{q,k} [n_tau, H, M] bool
     mu_{q,k} [H, d_head], rrr_A_{q,k}_r{r} [H, r, d_model], rrr_V_{q,k}_r{r} [H, d_head, r]
-        the replacement of the primary threshold's blocks (zeros for a head without block)
+        the replacement of the primary definition's blocks (zeros for a head without block)
     r2_in_{q,k}, r2_out_{q,k} [n_fit_stage, H] float64, stage axis fit_stage_names (r*, lin)
     blk_cov_share, blk_var_ratio, blk_r2_dist [n_block, Hq], blk_r2_dist_full, blk_r2_dist_native [Hq]
         float64, block axis block_names
     nb_blk_cov_share, nb_blk_var_ratio, nb_blk_r2_dist [n_draws_logits, n_block, Hq]
         float64; NaN for a head that is not valid in the draw
-    taus float64, stage_names, scope_names, nb_stage_names, fit_stage_names, block_names
+    stage_names, scope_names, nb_stage_names, fit_stage_names, block_names
 """
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 import sys
 import time
 import types
 import zlib
 from dataclasses import dataclass
-from typing import Callable, Iterator, Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import measure, neurons, rrr
+from . import characterize, measure, neurons, precision, rrr
 from .adapters import base as adapter_base
 from .adapters.base import Geometry
-from .config import ArmSpec
+from .characterize import DistanceR2
+from .config import ArmSpec, ExperimentCfg
 from .neurons import FoldedQK, FoldedSide, load_folded
+from .precision import measurement_mode  # the mode of every measurement here
 from .rrr import fit_rrr
 from .session import Session
 from .utils import atomic_save_npz, log, read_json, sha256_file, write_json
 
 SIDES = ("q", "k")
 SCOPES = ("both", "q", "k")
+SIDE_NAME = {"q": "query", "k": "key"}
 NAN = float("nan")
-# Neighbour sampling gives up after this many random permutations per head and side.
+# Attempts (random orders of the candidates) per block and draw before a block counts as
+# unmatched in that draw (preregistration, section 6: "bis zu 200 Versuche je Block und Ziehung").
 NEIGHBOR_ATTEMPTS = 200
 # Neighbour draws handled per pass over the evaluation documents.  Bounds memory only (the
 # full-rank map of one draw is [H, d_head, d_model] per side); results do not depend on it.
@@ -175,45 +253,13 @@ R2_ABOVE_ONE_TOL = 1e-6
 # Tolerance (relative to the largest score) of the run-time check that the logit blocks add
 # up to the score map of the forward pass.
 BLOCK_IDENTITY_TOL = 1e-3
+# Largest tolerated difference (nats per query) between the attention KL of a query head that a
+# replacement leaves untouched and the intact arm's, before the intact value is copied in:
+# float32 noise of the pattern stays far below, a head that was modified in fact does not.
+UNTOUCHED_HEAD_TOL = 1e-5
 
 
 # ---------------------------------------------------------------------------- small helpers
-def _matmul_precision() -> str | None:
-    """``torch.get_float32_matmul_precision()``, or ``None`` where torch cannot report it (newer
-    versions derive it from per-backend settings and refuse while those disagree, e.g. between
-    switching ``allow_tf32`` off and back on)."""
-    try:
-        return torch.get_float32_matmul_precision()
-    except RuntimeError:
-        return None
-
-
-@contextlib.contextmanager
-def measurement_mode() -> Iterator[None]:
-    """No gradients and exact float32 matrix products while a measurement runs.
-
-    TF32 is switched off (``torch.backends.cuda.matmul.allow_tf32`` and
-    ``torch.backends.cudnn.allow_tf32``) and both switches are put back afterwards.  The first
-    one is coupled to the float32 matmul precision: switching it back on yields "high" even
-    where the precision was "medium", so the precision is set back by name whenever the switch
-    alone did not restore it."""
-    old_matmul = torch.backends.cuda.matmul.allow_tf32
-    old_cudnn = torch.backends.cudnn.allow_tf32
-    old_precision = _matmul_precision()
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    try:
-        if torch.backends.cuda.matmul.allow_tf32 or torch.backends.cudnn.allow_tf32:
-            raise RuntimeError("TF32 could not be switched off for the measurement")
-        with torch.no_grad():
-            yield
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = old_matmul
-        torch.backends.cudnn.allow_tf32 = old_cudnn
-        if old_precision is not None and _matmul_precision() != old_precision:
-            torch.set_float32_matmul_precision(old_precision)
-
-
 def check_session(sess: Session) -> None:
     """What the measurements rely on: a complete session, a float32 model in eval mode, and
     the primary window (offset 0) at index 0 of every offset-indexed array."""
@@ -259,9 +305,10 @@ def code_sha256(modules: Sequence[types.ModuleType]) -> dict[str, str]:
 
 def _code_modules(sess: Session) -> list[types.ModuleType]:
     """The modules whose code computes a decomposition: this module, the regression, the
-    measurement helpers, the replacement neurons, the adapter base class and the module of the
-    session's adapter."""
-    return [sys.modules[__name__], rrr, measure, neurons, adapter_base, sys.modules[type(sess.adapter).__module__]]
+    measurement helpers, the replacement neurons, the distance model (``characterize``), the
+    precision mode, the adapter base class and the module of the session's adapter."""
+    return [sys.modules[__name__], rrr, measure, neurons, characterize, precision, adapter_base,
+            sys.modules[type(sess.adapter).__module__]]
 
 
 def check_weights(folded: FoldedQK, spec: ArmSpec, g: Geometry) -> None:
@@ -283,11 +330,6 @@ def check_weights(folded: FoldedQK, spec: ArmSpec, g: Geometry) -> None:
 def stage_names(ranks: Sequence[int]) -> list[str]:
     """Replacement stages in the order in which they are applied and stored."""
     return ["none", "mean"] + [f"r{int(r)}" for r in ranks] + ["lin"]
-
-
-def tau_key(tau: float) -> str:
-    """JSON key of a dense threshold (same convention as ``credit.credit_summary``)."""
-    return str(tau)
 
 
 def _nanmean(a: np.ndarray, axis=None) -> np.ndarray:
@@ -326,17 +368,75 @@ def _fixed_output(x: torch.Tensor, out: torch.Tensor) -> Callable[[torch.Tensor]
     return fn
 
 
+# ---------------------------------------------------------------------------- definitions of "dense"
+def block_definitions(cfg: ExperimentCfg) -> list[dict]:
+    """The definitions of "dense" whose blocks are decomposed, in the order of the result arrays:
+    ``primary`` (offset 0, ``eval.dense_primary``), ``thr<NN>`` for every other value of
+    ``eval.dense_thresholds`` (offset 0; ``NN`` = the threshold in percent, e.g. ``thr10``),
+    ``win<off>`` for every other offset of ``data.eval_offsets`` (``eval.dense_primary``), and
+    ``stream`` (the held-out stream, ``eval.dense_primary``).
+
+    Each entry is ``{"name": str, "source": "offset:<off>" | "stream", "tau": float}``."""
+    primary = float(cfg.eval.dense_primary)
+    taus = [float(t) for t in cfg.eval.dense_thresholds]
+    offsets = [int(o) for o in cfg.data.eval_offsets]
+    if 0 not in offsets:
+        raise ValueError(f"data.eval_offsets must contain 0 (the primary window), got {offsets}")
+    defs = [{"name": "primary", "source": "offset:0", "tau": primary}]
+    defs += [{"name": f"thr{round(100.0 * tau, 6):g}", "source": "offset:0", "tau": tau}
+             for tau in taus if tau != primary]
+    defs += [{"name": f"win{off}", "source": f"offset:{off}", "tau": primary} for off in offsets if off != 0]
+    defs.append({"name": "stream", "source": "stream", "tau": primary})
+    names = [d["name"] for d in defs]
+    if len(set(names)) != len(names):
+        raise ValueError(f"the definitions of 'dense' must have distinct names, got {names}")
+    return defs
+
+
+def definition_rates(stored: dict[str, np.ndarray], definitions: Sequence[dict], offsets: Sequence[int]
+                     ) -> dict[str, np.ndarray]:
+    """Firing rates under every definition's source, ``{side: [n_def, H, M]}`` as stored
+    (float32): ``rate_<side>[index of the offset]`` for ``offset:<off>``, ``rate_<side>_stream``
+    for ``stream``.  ``offsets`` are the config's ``data.eval_offsets`` (axis 0 of ``rate_<side>``)."""
+    offsets = [int(o) for o in offsets]
+    out = {}
+    for s in SIDES:
+        rows = []
+        for d in definitions:
+            kind, _, value = d["source"].partition(":")
+            if kind == "offset" and int(value) in offsets:
+                rows.append(stored[f"rate_{s}"][offsets.index(int(value))])
+            elif d["source"] == "stream":
+                rows.append(stored[f"rate_{s}_stream"])
+            else:
+                raise ValueError(f"definition {d['name']}: unknown rate source {d['source']!r} (offsets {offsets})")
+        out[s] = np.stack(rows)
+    return out
+
+
+def dense_masks(rates: np.ndarray, taus: Sequence[float]) -> np.ndarray:
+    """Dense sets ``[n_def, H, M]`` bool from firing rates ``[n_def, H, M]``: ``rates[i] >=
+    taus[i]``, compared in float64 as the evaluation stage does."""
+    rates = np.asarray(rates)
+    taus = np.asarray(taus, dtype=np.float64)
+    if rates.ndim != 3 or taus.shape != (rates.shape[0],):
+        raise ValueError(f"rates {rates.shape} need one threshold per definition, got {taus.shape}")
+    return rates.astype(np.float64) >= taus[:, None, None]
+
+
 # ---------------------------------------------------------------------------- inputs of other stages
 def load_eval_arrays(sess: Session, seed: int, arm: str, folded: FoldedQK) -> dict[str, np.ndarray]:
     """Firing rates and per-document credit of an arm from the evaluation stage, shape-checked.
 
     ``rate_q`` ``[n_off, Hq, M]``, ``rate_k`` ``[n_off, Hk, M]`` (index 0 = offset 0),
+    ``rate_q_stream`` ``[Hq, M]``, ``rate_k_stream`` ``[Hk, M]`` (held-out stream),
     ``credit_q_doc`` ``[n_docs, Hq, M]``, ``credit_k_doc`` ``[n_docs, Hk, M]``,
     ``n_links_doc_head`` ``[n_docs, Hq]``."""
     path = sess.paths.eval_npz(seed, arm)
     if not path.exists():
         raise FileNotFoundError(f"no evaluation file for seed {seed}, arm {arm}: {path}")
-    need = ("rate_q", "rate_k", "credit_q_doc", "credit_k_doc", "n_links_doc_head")
+    need = ("rate_q", "rate_k", "rate_q_stream", "rate_k_stream", "credit_q_doc", "credit_k_doc",
+            "n_links_doc_head")
     with np.load(path) as f:
         missing = [k for k in need if k not in f.files]
         if missing:
@@ -344,26 +444,20 @@ def load_eval_arrays(sess: Session, seed: int, arm: str, folded: FoldedQK) -> di
         out = {k: np.asarray(f[k]) for k in need}
     n_off, n_docs = len(sess.cfg.data.eval_offsets), sess.pool.n_docs
     hq, hk = folded.q.n_heads, folded.k.n_heads
-    expect = {"rate_q": (n_off, hq, folded.q.n_neurons), "rate_k": (n_off, hk, folded.k.n_neurons),
-              "credit_q_doc": (n_docs, hq, folded.q.n_neurons), "credit_k_doc": (n_docs, hk, folded.k.n_neurons),
+    mq, mk = folded.q.n_neurons, folded.k.n_neurons
+    expect = {"rate_q": (n_off, hq, mq), "rate_k": (n_off, hk, mk), "rate_q_stream": (hq, mq),
+              "rate_k_stream": (hk, mk), "credit_q_doc": (n_docs, hq, mq), "credit_k_doc": (n_docs, hk, mk),
               "n_links_doc_head": (n_docs, hq)}
     for key, shape in expect.items():
         if out[key].shape != shape:
             raise ValueError(f"{path}: {key} has shape {out[key].shape}, expected {shape}")
-    for key in ("rate_q", "rate_k"):
+    for key in ("rate_q", "rate_k", "rate_q_stream", "rate_k_stream"):
         if not (np.isfinite(out[key]).all() and out[key].min() >= 0.0 and out[key].max() <= 1.0):
             raise ValueError(f"{path}: {key} is not a firing rate in [0, 1]")
     for key in ("credit_q_doc", "credit_k_doc"):
         if not (np.isfinite(out[key]).all() and out[key].min() >= 0.0):
             raise ValueError(f"{path}: {key} must be finite and non-negative")
     return out
-
-
-def dense_masks(rate0: np.ndarray, taus: Sequence[float]) -> np.ndarray:
-    """Dense blocks ``[n_tau, H, M]`` bool from offset-0 firing rates ``[H, M]``: rate >= tau,
-    compared in float64 as the evaluation stage does."""
-    rate0 = rate0.astype(np.float64)
-    return np.stack([rate0 >= float(tau) for tau in taus])
 
 
 def within_head_credit(credit_doc: np.ndarray) -> np.ndarray:
@@ -432,50 +526,71 @@ def neighbor_target(credit: np.ndarray, dense: np.ndarray) -> float:
     return float(min(credit[dense].sum(), 0.5 * credit[~dense].sum()))
 
 
-def sample_neighbor_set(credit: np.ndarray, dense: np.ndarray, tol: float, rng: np.random.Generator,
-                        max_attempts: int = NEIGHBOR_ATTEMPTS) -> np.ndarray | None:
+def sample_neighbor_set(credit: np.ndarray, dense: np.ndarray, rate: np.ndarray, tol: float,
+                        rng: np.random.Generator) -> np.ndarray | None:
     """Random set of non-dense neurons of one head whose credit matches the block's target.
 
     ``credit`` ``[M]``: within-head credit shares (sum 1; NaN if the head has no credit);
-    ``dense`` ``[M]`` bool: the dense block; the target is :func:`neighbor_target`.  One attempt
-    walks through a random permutation of the non-dense neurons and adds a neuron whenever the
-    running sum stays ``<= target * (1 + tol)`` (a neuron that would overshoot is passed over,
-    a neuron without credit is added); it succeeds as soon as the sum is ``>= target * (1 -
-    tol)``.  Returns the set as a bool mask ``[M]``, or ``None`` if the target is undefined or
-    zero (no dense block, no credit in the head or in the block, a block with all of the head's
-    credit), if even all non-dense neurons that fit below the upper edge do not reach the lower
-    one, or if no attempt out of ``max_attempts`` succeeds."""
+    ``dense`` ``[M]`` bool: the dense block; ``rate`` ``[M]``: the firing rates of the
+    definition's source.  The target is :func:`neighbor_target`; the candidates are the
+    non-dense neurons with ``rate > 0`` (a neuron that never fires changes nothing when it is
+    removed), with or without credit.
+
+    One attempt walks through a random permutation of the candidates (``rng.permutation`` of
+    their number, applied to the candidates in ascending index order), adding them one by one,
+    until the credit reaches or passes the target.  Of the last prefix below the target and the
+    first prefix at or above it, it takes the one closer to the target (the one at or above on a
+    tie); when even all candidates stay below the target, the set of all candidates.  The
+    attempt succeeds if that set is not empty and its credit lies within ``target * (1 +- tol)``;
+    otherwise a new permutation is tried, up to ``NEIGHBOR_ATTEMPTS`` in all -- except when all
+    candidates stay below the target: every order ends with that same set, so the first attempt
+    decides.  The accepted set is thus a draw from the sets a single attempt accepts, with their
+    probabilities under a uniformly random order; nothing makes the mean of its credit equal the
+    target (on lumpy credit it is not).  Returns the set as a bool mask ``[M]``,
+    or ``None`` if the target is undefined or zero (no dense block, no credit in the head or in
+    the block, a block with all of the head's credit; no permutation is drawn then) or no attempt
+    succeeds."""
     target = neighbor_target(credit, dense)
-    if not np.isfinite(target) or target <= 0.0:
-        return None
     credit = np.asarray(credit, dtype=np.float64)
     dense = np.asarray(dense, dtype=bool)
-    lo, hi = target * (1.0 - tol), target * (1.0 + tol)
-    cand = np.flatnonzero(~dense)
-    cand_credit = credit[cand]
-    if float(cand_credit[cand_credit <= hi].sum()) < lo:  # even all neurons that fit are not enough
+    rate = np.asarray(rate, dtype=np.float64)
+    if rate.shape != dense.shape:
+        raise ValueError(f"rate {rate.shape} and dense {dense.shape} must be vectors of equal length")
+    if not np.isfinite(target) or target <= 0.0:
         return None
-    for _ in range(max_attempts):
-        total = 0.0
-        chosen: list[int] = []
-        for i in rng.permutation(len(cand)):
-            if total + cand_credit[i] <= hi:
-                total += float(cand_credit[i])
-                chosen.append(int(cand[i]))
-                if total >= lo:
-                    mask = np.zeros(dense.shape, dtype=bool)
-                    mask[chosen] = True
-                    return mask
+    lo, hi = target * (1.0 - tol), target * (1.0 + tol)
+    cand = np.flatnonzero(~dense & (rate > 0.0))
+    cand_credit = credit[cand]
+    for _ in range(NEIGHBOR_ATTEMPTS):
+        order = rng.permutation(cand.size)
+        cum = np.cumsum(cand_credit[order])  # credit of the prefixes of length 1, 2, ...
+        k = int(np.searchsorted(cum, target, side="left"))  # the prefix of length k + 1 is the first >= target
+        below = float(cum[k - 1]) if k > 0 else 0.0
+        if k == cand.size:  # the walk ends below the target: every order ends with this same set
+            n_take, value = k, below
+        elif target - below < float(cum[k]) - target:
+            n_take, value = k, below
+        else:
+            n_take, value = k + 1, float(cum[k])
+        if n_take > 0 and lo <= value <= hi:
+            mask = np.zeros(dense.shape, dtype=bool)
+            mask[cand[order[:n_take]]] = True
+            return mask
+        if k == cand.size:
+            return None
     return None
 
 
-def draw_neighbor_sets(credit: dict[str, np.ndarray], dense: dict[str, np.ndarray], n_draws: int, tol: float,
-                       seed: int, arm: str) -> dict[str, dict[str, np.ndarray]]:
+def draw_neighbor_sets(credit: dict[str, np.ndarray], dense: dict[str, np.ndarray], rate: dict[str, np.ndarray],
+                       n_draws: int, tol: float, seed: int, arm: str) -> dict[str, dict[str, np.ndarray]]:
     """Neighbour sets for every draw, side and head.
 
-    ``credit[side]`` ``[H, M]`` (:func:`within_head_credit`), ``dense[side]`` ``[H, M]`` bool.
-    Draw ``j`` uses one generator seeded by ``(seed, crc32(arm), j)``, consumed in the order
-    query heads 0.., then key heads 0...  Returns per side
+    ``credit[side]`` ``[H, M]`` (:func:`within_head_credit`), ``dense[side]`` ``[H, M]`` bool,
+    ``rate[side]`` ``[H, M]`` the firing rates of the definition's source (candidates fire).
+    Draw ``j`` uses one generator seeded by ``(seed, crc32(arm), j)``, consumed by
+    :func:`sample_neighbor_set` in the order query heads 0.., then key heads 0.. (one permutation
+    per attempt), so the sets of a draw depend only on ``(seed, arm, j)`` and the inputs.
+    Returns per side
 
     ``mask``          ``[n_draws, H, M]`` bool (all False where there is no set)
     ``ratio``         ``[n_draws, H]`` the set's credit / the block's credit ``c_D`` (NaN: no set)
@@ -487,8 +602,9 @@ def draw_neighbor_sets(credit: dict[str, np.ndarray], dense: dict[str, np.ndarra
     out: dict[str, dict[str, np.ndarray]] = {}
     for s in SIDES:
         H, M = dense[s].shape
-        if credit[s].shape != (H, M):
-            raise ValueError(f"side {s}: credit {credit[s].shape} does not match the dense mask {(H, M)}")
+        if credit[s].shape != (H, M) or rate[s].shape != (H, M):
+            raise ValueError(f"side {s}: credit {credit[s].shape} and rates {rate[s].shape} do not match the dense "
+                             f"mask {(H, M)}")
         c_d = (np.asarray(credit[s], dtype=np.float64) * dense[s]).sum(1)  # [H]; NaN: head without credit
         target = np.array([neighbor_target(credit[s][h], dense[s][h]) for h in range(H)])
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -503,11 +619,11 @@ def draw_neighbor_sets(credit: dict[str, np.ndarray], dense: dict[str, np.ndarra
         rng = np.random.default_rng([int(seed), tag, j])
         for s in SIDES:
             for h in range(dense[s].shape[0]):
-                mask = sample_neighbor_set(credit[s][h], dense[s][h], tol, rng)
+                mask = sample_neighbor_set(credit[s][h], dense[s][h], rate[s][h], tol, rng)
                 if mask is None:
                     continue
-                if (mask & dense[s][h]).any():
-                    raise AssertionError("a neighbour set contains a dense neuron")
+                if (mask & dense[s][h]).any() or not (rate[s][h][mask] > 0).all():
+                    raise AssertionError("a neighbour set contains a dense or a silent neuron")
                 out[s]["mask"][j, h] = mask
                 out[s]["ratio"][j, h] = credit[s][h][mask].sum() / credit[s][h][dense[s][h]].sum()
                 out[s]["size"][j, h] = int(mask.sum())
@@ -704,85 +820,33 @@ def replacement(fit: SideFit, stage: str, xc: torch.Tensor) -> torch.Tensor | No
     return mu + torch.einsum("bthr,hdr->bthd", u, V)
 
 
-# ---------------------------------------------------------------------------- distance R2
-class DistanceR2:
-    """Cross-validated share of the variance of centred score maps that the relative distance
-    ``t - s`` explains alone.
-
-    Model: ``map[t, s] = f(t - s)`` on the admissible entries ``mask`` ``[T, T]``; ``f`` is the
-    mean per distance over one fold of documents and is evaluated on the other fold, and vice
-    versa.  ``r2 = 1 - SSE / SST`` pooled over both folds, with ``SST = sum(map^2)`` (the maps
-    are centred per query, so the reference is zero).  Only per-distance sums are kept:
-    ``SSE_A = sum(c^2)_A - 2 sum_d f_B(d) S_A(d) + sum_d f_B(d)^2 n_A(d)``.
-
-    A map that is a function of ``t - s`` alone gives 1.  The maps of the pipeline are centred
-    per query first (:func:`dauerfeuer.measure.centered`): the centred version of such a map,
-    ``g(t - s) - mean_{s'} g(t - s')``, depends on ``t`` through the mean as well and gives less
-    than 1, the less the broader ``g`` is.
-
-    ``update`` takes maps with any leading shape ``lead`` (e.g. heads); ``result`` has that shape."""
-
-    def __init__(self, mask: torch.Tensor, lead: tuple[int, ...] = ()) -> None:
-        if mask.ndim != 2 or mask.shape[0] != mask.shape[1] or mask.dtype != torch.bool:
-            raise ValueError("mask must be a square bool matrix [T, T]")
-        T = mask.shape[0]
-        dev = mask.device
-        idx = torch.arange(T, device=dev)
-        self.T, self.lead = T, tuple(lead)
-        # rows = query t, columns = key s; entries above the diagonal are never admissible
-        self._dist = (idx[:, None] - idx[None, :]).clamp_min(0).reshape(-1)
-        self._mask = (mask & (idx[None, :] <= idx[:, None])).reshape(-1).double()
-        self._count = torch.zeros(T, dtype=torch.float64, device=dev).index_add_(0, self._dist, self._mask)
-        self.sum_sq = torch.zeros(2, *self.lead, dtype=torch.float64, device=dev)
-        self.sum_d = torch.zeros(2, *self.lead, T, dtype=torch.float64, device=dev)
-        self.count = torch.zeros(2, T, dtype=torch.float64, device=dev)
-        self.n_maps = [0, 0]
-
-    def update(self, maps: torch.Tensor, fold: int) -> None:
-        """Add one document's maps ``[*lead, T, T]`` to ``fold`` (0 or 1)."""
-        if tuple(maps.shape) != (*self.lead, self.T, self.T):
-            raise ValueError(f"maps must have shape {(*self.lead, self.T, self.T)}, got {tuple(maps.shape)}")
-        flat = maps.reshape(*self.lead, self.T * self.T).double() * self._mask
-        self.sum_sq[fold] += flat.pow(2).sum(-1)
-        self.sum_d[fold].index_add_(-1, self._dist, flat)
-        self.count[fold] += self._count
-        self.n_maps[fold] += 1
-
-    def result(self) -> torch.Tensor:
-        """``r2`` ``[*lead]`` float64; NaN where the maps are identically zero or a fold is empty."""
-        nan = torch.full(self.lead, NAN, dtype=torch.float64, device=self.sum_sq.device)
-        if min(self.n_maps) == 0:
-            return nan
-        cnt = self.count.view(2, *([1] * len(self.lead)), self.T)
-        f = torch.where(cnt > 0, self.sum_d / cnt.clamp_min(1.0), torch.zeros_like(self.sum_d))
-        sse = torch.zeros(self.lead, dtype=torch.float64, device=self.sum_sq.device)
-        for a, b in ((0, 1), (1, 0)):
-            sse = sse + self.sum_sq[a] - 2.0 * (f[b] * self.sum_d[a]).sum(-1) + (f[b].pow(2) * cnt[a]).sum(-1)
-        sst = self.sum_sq[0] + self.sum_sq[1]
-        return torch.where(sst > 0, 1.0 - sse / sst.clamp_min(1e-300), nan)
+def affected_heads(q_block: np.ndarray, k_block: np.ndarray, q_to_k: Sequence[int], scope: str) -> np.ndarray:
+    """``[Hq]`` bool: the query heads whose attention pattern a replacement in ``scope`` changes
+    -- a block on the head's own query side (scopes ``both``, ``q``) or on the key head it reads
+    (scopes ``both``, ``k``).  ``q_block`` ``[Hq]`` / ``k_block`` ``[Hk]``: the head has a block
+    on that side; ``q_to_k[h]`` is the key head of query head ``h``."""
+    q_block, k_block = np.asarray(q_block, dtype=bool), np.asarray(k_block, dtype=bool)
+    out = np.zeros(len(q_block), dtype=bool)
+    if scope in ("both", "q"):
+        out |= q_block
+    if scope in ("both", "k"):
+        out |= k_block[list(q_to_k)]
+    return out
 
 
-def distance_r2(maps: torch.Tensor, mask: torch.Tensor) -> float:
-    """Cross-validated distance-R2 of the centred maps ``[n_docs, T, T]`` of one head.
-
-    ``mask`` ``[T, T]`` bool marks the admissible (query ``t``, key ``s``) entries; entries with
-    ``s > t`` never count.  Documents with an even index form one fold, documents with an odd
-    index the other (see :class:`DistanceR2`).  NaN for fewer than two documents or maps that
-    vanish on the mask."""
-    if maps.ndim != 3:
-        raise ValueError(f"maps must have shape [n_docs, T, T], got {tuple(maps.shape)}")
-    acc = DistanceR2(mask)
-    for i in range(maps.shape[0]):
-        acc.update(maps[i], i % 2)
-    return float(acc.result())
-
-
-def link_query_mask(T: int, min_query_pos: int, device: torch.device) -> torch.Tensor:
-    """Admissible entries ``[T, T]`` of a centred score map: keys ``1 <= s <= t`` (the sink
-    position 0 is left out, as in ``measure.centered(scores, key_min=1)``) at queries
-    ``t >= min_query_pos`` (the restriction of strong links)."""
-    idx = torch.arange(T, device=device)
-    return (idx[None, :] <= idx[:, None]) & (idx[None, :] >= 1) & (idx[:, None] >= min_query_pos)
+def _untouched_as_intact(kl: torch.Tensor, kl0: torch.Tensor, affected: torch.Tensor) -> torch.Tensor:
+    """``kl`` ``[B, Hq, T]`` with the rows of the query heads outside ``affected`` ``[Hq]`` taken
+    from the intact arm's ``kl0``.  Their patterns depend only on queries and keys that were not
+    modified, so the measured rows must agree with the intact ones; a difference above
+    ``UNTOUCHED_HEAD_TOL`` means that the heads were assigned their blocks wrongly (RuntimeError)."""
+    untouched = ~affected
+    if not bool(untouched.any()):
+        return kl
+    gap = float((kl[:, untouched] - kl0[:, untouched]).abs().max())
+    if not gap <= UNTOUCHED_HEAD_TOL:
+        raise RuntimeError(f"the attention pattern of a query head without a replaced block changed (KL difference "
+                           f"{gap:.3e} per query): blocks and heads do not belong together")
+    return torch.where(affected[None, :, None], kl, kl0)
 
 
 # ---------------------------------------------------------------------------- logit blocks
@@ -814,31 +878,36 @@ def _side_parts(side: FoldedSide, z: torch.Tensor, x: torch.Tensor, block: torch
 
 
 class _BlockAccumulator:
-    """Sums for the logit-block statistics of one block assignment (per block and query head)."""
+    """Sums for the logit-block statistics of one block assignment (per block and query head).
 
-    def __init__(self, names: list[str], n_heads: int, mask: torch.Tensor) -> None:
-        dev = mask.device
-        self.cross = torch.zeros(len(names), n_heads, dtype=torch.float64, device=dev)
-        self.square = torch.zeros(len(names), n_heads, dtype=torch.float64, device=dev)
-        self.dist = [DistanceR2(mask, (n_heads,)) for _ in names]
+    Admissible entries of a score map: keys ``1 <= s <= t`` (the sink position 0 is left out)
+    at queries ``t >= query_min`` (``eval.link_min_query_pos``, the restriction of strong links);
+    every map is centred per query over its admissible keys (:class:`DistanceR2`)."""
 
-    def update(self, index: int, c_block: torch.Tensor, c_full: torch.Tensor, fold: int) -> None:
-        """Add one document: ``c_block`` ``[Hq, T, T]`` centred map of block ``index`` (zero
-        outside the mask), ``c_full`` ``[Hq, T, T]`` the centred full map."""
+    def __init__(self, names: list[str], n_heads: int, seq_len: int, query_min: int, device: torch.device) -> None:
+        self.cross = torch.zeros(len(names), n_heads, dtype=torch.float64, device=device)
+        self.square = torch.zeros(len(names), n_heads, dtype=torch.float64, device=device)
+        self.dist = [DistanceR2(n_heads, seq_len, key_min=1, query_min=query_min, device=device) for _ in names]
+
+    def update(self, index: int, scores_block: torch.Tensor, c_full: torch.Tensor, fold: int) -> None:
+        """Add one document: ``scores_block`` ``[1, Hq, T, T]`` the (uncentred) score map of block
+        ``index``, ``c_full`` ``[Hq, T, T]`` the centred full map (zero outside the admissible
+        entries); ``fold`` 0 or 1."""
+        c_block = self.dist[index].update(scores_block, fold)[0]
         self.cross[index] += (c_block * c_full).sum((-1, -2))
         self.square[index] += c_block.pow(2).sum((-1, -2))
-        self.dist[index].update(c_block, fold)
 
     def result(self, full_square: torch.Tensor) -> dict[str, np.ndarray]:
         """Per block and head ``[n_block, Hq]``: ``cov_share = sum(c_block * c_full) /
         sum(c_full^2)``, ``var_ratio = sum(c_block^2) / sum(c_full^2)`` (sums over documents and
-        admissible entries; NaN where the full map vanishes) and ``r2_dist`` (:class:`DistanceR2`)."""
+        admissible entries; NaN where the full map vanishes) and ``r2_dist``
+        (:meth:`DistanceR2.r2`: ``f(t - s) + g(t)``, cross-validated over the two folds)."""
         nan = torch.full_like(self.cross, NAN)
         ok = (full_square > 0)[None].expand_as(self.cross)
         den = full_square.clamp_min(1e-300)[None]
         return {"cov_share": torch.where(ok, self.cross / den, nan).cpu().numpy(),
                 "var_ratio": torch.where(ok, self.square / den, nan).cpu().numpy(),
-                "r2_dist": torch.stack([d.result() for d in self.dist]).cpu().numpy()}
+                "r2_dist": torch.stack([d.r2() for d in self.dist]).numpy()}
 
 
 # ---------------------------------------------------------------------------- pass over the documents
@@ -868,7 +937,10 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
     Per batch: native forward pass, the intact arm, then for every set, stage and scope the arm
     with the blocks of the scope's sides masked (``q_mask`` / ``k_mask``) and the stage's
     replacement added to the raw queries / keys (``folded.attend``).  ``x_mean`` ``[m]`` is the
-    layer-input mean the regressions were centred with (needed only if there are sets).
+    layer-input mean the regressions were centred with (needed only if there are sets).  In a
+    scope, a query head without a block of the scope (:func:`affected_heads`) keeps the intact
+    arm's per-query attention KL (checked against the measured one, see
+    :func:`_untouched_as_intact`) and has a KL of 0 against the intact arm.
 
     Returns ``{"intact": ..., "sets": [...], "maps": ...}``; all arrays are float64 numpy.
 
@@ -877,25 +949,26 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
     positions of KL(native || arm) of the next-token distribution), and the per-token versions
     ``kl_attn_tok`` (mean over heads) and ``kl_next_tok`` ``[n_docs, T]``.
 
-    Per set: ``kl_attn`` ``[n_scope, n_stage, n_docs, Hq]`` and ``kl_next`` ``[n_scope, n_stage,
-    n_docs]`` against native (``kl_next`` only with ``logits``), ``kl_attn_vs`` / ``kl_next_vs``
-    (same shapes, only with ``vs_intact``) against the intact arm, ``tok_attn[stage]`` /
-    ``tok_next[stage]`` ``[n_docs, T]`` (scope ``both``), ``r2_out[side]`` ``[n_fit_stage, H]`` =
-    ``1 - sum ||y_D - y_hat||^2 / sum ||y_D - mu_D||^2`` over all tokens of the documents (NaN
-    for an empty or constant block), and ``blocks`` (see :class:`_BlockAccumulator`; ``None``
-    without ``logit_blocks``).
+    Per set: ``affected`` ``[n_scope, Hq]`` bool (:func:`affected_heads`), ``kl_attn`` ``[n_scope,
+    n_stage, n_docs, Hq]`` and ``kl_next`` ``[n_scope, n_stage, n_docs]`` against native
+    (``kl_next`` only with ``logits``), ``kl_attn_vs`` / ``kl_next_vs`` (same shapes, only with
+    ``vs_intact``) against the intact arm, ``tok_attn[stage]`` / ``tok_next[stage]`` ``[n_docs,
+    T]`` (scope ``both``), ``r2_out[side]`` ``[n_fit_stage, H]`` = ``1 - sum ||y_D - y_hat||^2 /
+    sum ||y_D - mu_D||^2`` over all tokens of the documents (NaN for an empty or constant block),
+    and ``blocks`` (see :class:`_BlockAccumulator`; ``None`` without ``logit_blocks``).
 
     ``maps`` (if any set asks for logit blocks): ``r2_dist_full`` / ``r2_dist_native`` ``[Hq]``
-    for the centred score map of the intact arm and of the native model, ``full_square``
-    ``[Hq]`` the sum of the squared centred full map over the documents and admissible entries
-    (0: the map vanishes there), ``n_docs``, and ``identity_max_rel_err``, the largest deviation
-    of the score map rebuilt from the parts from the forward pass's own score map, relative to
-    the largest score."""
+    for the score map of the intact arm and of the native model, ``full_square`` ``[Hq]`` the
+    sum of the squared centred full map over the documents and admissible entries (0: the map
+    vanishes there), ``n_docs``, and ``identity_max_rel_err``, the largest deviation of the score
+    map rebuilt from the parts from the forward pass's own score map, relative to the largest
+    score."""
     cfg, ad, dev = sess.cfg, sess.adapter, sess.device
     g = ad.geometry
     ids_all = sess.pool.eval_windows(0)
     n_docs, T = ids_all.shape
     n_block_docs = min(cfg.eval.block_docs, n_docs)
+    query_min = int(cfg.eval.link_min_query_pos)
     want_logits = record_intact or any(s.logits for s in sets)
     want_blocks = any(s.logit_blocks for s in sets)
     if sets and x_mean is None:
@@ -906,6 +979,10 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
         if any(sc not in SCOPES for sc in s.scopes) or any(st not in s.stages for st in s.token_stages):
             raise ValueError(f"inconsistent block set: scopes {s.scopes}, stages {s.stages}, "
                              f"token stages {s.token_stages}")
+    if want_blocks and not (n_block_docs > 0 and max(query_min, 1) < T):
+        raise ValueError(f"logit blocks need a document (eval.block_docs = {cfg.eval.block_docs}) and an admissible "
+                         f"entry of the score maps (a query position at or after eval.link_min_query_pos = "
+                         f"{query_min} in windows of {T} tokens)")
     x_mean32 = None if x_mean is None else x_mean.to(dev, torch.float32)
 
     def full(*shape: int) -> np.ndarray:
@@ -915,10 +992,14 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
     if record_intact:
         intact = {"kl_attn": full(n_docs, g.n_q_heads), "kl_next": full(n_docs),
                   "kl_attn_tok": full(n_docs, T), "kl_next_tok": full(n_docs, T)}
-    results, sums = [], []
+    results, sums, affected = [], [], []
     for s in sets:
         n_sc, n_st = len(s.scopes), len(s.stages)
+        aff = np.stack([affected_heads(s.q.block.any(1).cpu().numpy(), s.k.block.any(1).cpu().numpy(), g.q_to_k, sc)
+                        for sc in s.scopes])
+        affected.append(torch.from_numpy(aff).to(dev))
         results.append({
+            "affected": aff,
             "kl_attn": full(n_sc, n_st, n_docs, g.n_q_heads),
             "kl_attn_vs": full(n_sc, n_st, n_docs, g.n_q_heads) if s.vs_intact else None,
             "kl_next": full(n_sc, n_st, n_docs) if s.logits else None,
@@ -930,11 +1011,13 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
                     for w in SIDES},
             "sst": {w: torch.zeros(s.side(w).block.shape[0], dtype=torch.float64, device=dev) for w in SIDES}})
 
-    mask = link_query_mask(T, cfg.eval.link_min_query_pos, dev)
     names = block_names(folded)
-    block_acc = [(_BlockAccumulator(names, g.n_q_heads, mask) if s.logit_blocks else None) for s in sets]
+    block_acc = [(_BlockAccumulator(names, g.n_q_heads, T, query_min, dev) if s.logit_blocks else None) for s in sets]
     full_square = torch.zeros(g.n_q_heads, dtype=torch.float64, device=dev)
-    dist_full, dist_native = DistanceR2(mask, (g.n_q_heads,)), DistanceR2(mask, (g.n_q_heads,))
+    dist_full = dist_native = None
+    if want_blocks:
+        dist_full = DistanceR2(g.n_q_heads, T, key_min=1, query_min=query_min, device=dev)
+        dist_native = DistanceR2(g.n_q_heads, T, key_min=1, query_min=query_min, device=dev)
     identity_err = 0.0
 
     for sl, ids in measure.batches(ids_all, cfg.eval.batch_docs, dev):
@@ -950,19 +1033,19 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
         del nat
         att0 = folded.attend(ad, x, v=v)
         logp0 = att0["logp"]
+        kl0 = _attn_kl(logp_nat, logp0)  # [B, Hq, T]: the intact arm against native
         z = {w: folded.side(w).acts(x) for w in SIDES}
         logits0 = None
         if record_intact:
-            kl = _attn_kl(logp_nat, logp0)
-            intact["kl_attn"][sl] = kl.mean(2).cpu().numpy()
-            intact["kl_attn_tok"][sl] = kl.mean(1).cpu().numpy()
+            intact["kl_attn"][sl] = kl0.mean(2).cpu().numpy()
+            intact["kl_attn_tok"][sl] = kl0.mean(1).cpu().numpy()
             logits0 = measure.logits_with(sess.model, ad, ids, _fixed_output(x, att0["out"]))
             kl = _next_kl(logits_nat, logits0)
             intact["kl_next"][sl] = kl.mean(1).cpu().numpy()
             intact["kl_next_tok"][sl] = kl.cpu().numpy()
 
         xc = x - x_mean32 if sets else None
-        for s, res, sm in zip(sets, results, sums):
+        for s, res, sm, aff_all in zip(sets, results, sums, affected):
             keep = {w: (~s.side(w).block).to(x.dtype) for w in SIDES}
             y = {}
             if s.fit_stages:
@@ -986,13 +1069,16 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
                                         k_mask=keep["k"] if use["k"] else None,
                                         q_add=add["q"] if use["q"] else None,
                                         k_add=add["k"] if use["k"] else None, v=v)
-                    kl = _attn_kl(logp_nat, att["logp"])
+                    aff = aff_all[ci]
+                    kl = _untouched_as_intact(_attn_kl(logp_nat, att["logp"]), kl0, aff)
                     res["kl_attn"][ci, si, sl] = kl.mean(2).cpu().numpy()
                     keep_tok = scope == "both" and stage in s.token_stages
                     if keep_tok:
                         res["tok_attn"][stage][sl] = kl.mean(1).cpu().numpy()
                     if s.vs_intact:
-                        res["kl_attn_vs"][ci, si, sl] = _attn_kl(logp0, att["logp"]).mean(2).cpu().numpy()
+                        kl_vs = _attn_kl(logp0, att["logp"])
+                        kl_vs = torch.where(aff[None, :, None], kl_vs, torch.zeros_like(kl_vs))
+                        res["kl_attn_vs"][ci, si, sl] = kl_vs.mean(2).cpu().numpy()
                     if s.logits:
                         logits = measure.logits_with(sess.model, ad, ids, _fixed_output(x, att["out"]))
                         kl = _next_kl(logits_nat, logits)
@@ -1007,6 +1093,7 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
         if want_blocks and sl.start < n_block_docs:
             for b in range(min(sl.stop, n_block_docs) - sl.start):
                 doc = sl.start + b
+                fold = doc % 2  # characterize.FOLD_RULE: even documents fold 0, odd ones fold 1
                 den = {w: (None if att0[f"{w}_denom"] is None else att0[f"{w}_denom"][b:b + 1].double())
                        for w in SIDES}
                 c_full = None
@@ -1020,21 +1107,19 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
                     if c_full is None:  # the same for every set: all parts together
                         q_all = torch.stack(list(tilde["q"].values())).sum(0)
                         k_all = torch.stack(list(tilde["k"].values())).sum(0)
-                        scores_full = ad.scores(q_all, k_all)[0]
+                        scores_full = ad.scores(q_all, k_all)  # [1, Hq, T, T]
                         ref = att0["scores"][b].double()
-                        identity_err = max(identity_err, float((scores_full - ref).abs().max()
+                        identity_err = max(identity_err, float((scores_full[0] - ref).abs().max()
                                                                / ref.abs().max().clamp_min(1e-30)))
                         if not identity_err <= BLOCK_IDENTITY_TOL:
                             raise RuntimeError(
                                 f"the logit blocks do not add up to the forward pass's score map "
                                 f"(relative deviation {identity_err:.3e}, document {doc})")
-                        c_full = measure.centered(scores_full, key_min=1)[0] * mask
+                        c_full = dist_full.update(scores_full, fold)[0]
                         full_square += c_full.pow(2).sum((-1, -2))
-                        dist_full.update(c_full, doc % 2)
-                        dist_native.update(measure.centered(scores_nat[b].double(), key_min=1)[0] * mask, doc % 2)
+                        dist_native.update(scores_nat[b:b + 1].double(), fold)
                     for bi, name in enumerate(names):
-                        scores_block = ad.scores(tilde["q"][name[0]], tilde["k"][name[1]])[0]
-                        acc.update(bi, measure.centered(scores_block, key_min=1)[0] * mask, c_full, doc % 2)
+                        acc.update(bi, ad.scores(tilde["q"][name[0]], tilde["k"][name[1]]), c_full, fold)
 
     for s, res, sm, acc in zip(sets, results, sums, block_acc):
         res["r2_out"] = {}
@@ -1045,8 +1130,7 @@ def evaluate_sets(sess: Session, folded: FoldedQK, x_mean: torch.Tensor | None, 
         res["blocks"] = acc.result(full_square) if acc is not None else None
     maps_out = None
     if want_blocks:
-        maps_out = {"r2_dist_full": dist_full.result().cpu().numpy(),
-                    "r2_dist_native": dist_native.result().cpu().numpy(),
+        maps_out = {"r2_dist_full": dist_full.r2().numpy(), "r2_dist_native": dist_native.r2().numpy(),
                     "full_square": full_square.cpu().numpy(),
                     "identity_max_rel_err": identity_err, "n_docs": n_block_docs}
     return {"intact": intact, "sets": results, "maps": maps_out}
@@ -1066,9 +1150,6 @@ def _head_validity(matched: dict[str, np.ndarray], has_block: dict[str, np.ndarr
     return covered_q & covered_k & head_has_block[None]
 
 
-SIDE_NAME = {"q": "query", "k": "key"}
-
-
 def _heads(flags: np.ndarray) -> str:
     """Indices of the True entries of a head mask ``[H]``, as text."""
     return "[" + ", ".join(str(int(h)) for h in np.flatnonzero(flags)) + "]"
@@ -1086,7 +1167,7 @@ def _never_matched(credit: np.ndarray, dense: np.ndarray, never: np.ndarray, sid
         elif not credit[h][~dense[h]].sum() > 0:
             why = "the block holds all of the head's credit"
         else:
-            why = "no set of non-dense neurons within the tolerance of the target credit"
+            why = "no set of firing non-dense neurons within the tolerance of the target credit"
         parts.append(f"head {int(h)} ({why})")
     return f"{SIDE_NAME[side]} blocks without a neighbour set in any draw: " + ", ".join(parts)
 
@@ -1100,39 +1181,46 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
     check_weights(folded, spec, g)
     stored = load_eval_arrays(sess, seed, arm, folded)
 
-    taus = [float(t) for t in ev.dense_thresholds]
-    primary = taus.index(float(ev.dense_primary))
+    defs = block_definitions(cfg)
+    n_def = len(defs)
     ranks = [int(r) for r in ev.rrr_ranks]
     stages = stage_names(ranks)
     fit_stages = stages[2:]  # r*, lin
     nb_stages = stages[:-1]  # none, mean, r* (the stages after "intact" in endpoints.STAGES)
+    other_stages = stages[:-1]  # what every definition but the primary one gets (scope both)
     names = block_names(folded)
     n_docs, T, Hq = pool.n_docs, pool.seq_len, g.n_q_heads
     n_heads = {"q": g.n_q_heads, "k": g.n_k_heads}
-    n_tau, n_stage = len(taus), len(stages)
+    n_stage = len(stages)
     n_draws = int(ev.neighbor_sets)
     n_logit_draws = min(int(ev.neighbor_sets_logits), n_draws)
     n_block_docs = min(int(ev.block_docs), n_docs)
-    any_admissible = bool(link_query_mask(T, ev.link_min_query_pos, torch.device("cpu")).any())
+    admissible = max(int(ev.link_min_query_pos), 1) < T  # some query has a key 1 <= s <= t
     skipped: dict[str, str] = {}
     timing: dict[str, float] = {}
 
-    # ---- blocks: dense neurons by the offset-0 rates of the evaluation stage
-    dense = {s: dense_masks(stored[f"rate_{s}"][0], taus) for s in SIDES}  # [n_tau, H, M]
+    # ---- dense sets of every definition, from the rates of the evaluation stage
+    rates = definition_rates(stored, defs, cfg.data.eval_offsets)  # side -> [n_def, H, M]
+    dense = {s: dense_masks(rates[s], [d["tau"] for d in defs]) for s in SIDES}  # [n_def, H, M]
     credit = {s: within_head_credit(stored[f"credit_{s}_doc"]) for s in SIDES}  # [H, M]
     rate_gap = check_stored_rates(sess, folded, {s: stored[f"rate_{s}"][0] for s in SIDES},
                                   f"{sess.paths.eval_npz(seed, arm)} (seed {seed}, arm {arm})")
-    any_dense = [bool(dense["q"][ti].any() or dense["k"][ti].any()) for ti in range(n_tau)]
+    any_dense = [bool(dense["q"][i].any() or dense["k"][i].any()) for i in range(n_def)]
+    # definitions with the same dense set on both sides share one measurement (the first of them)
+    same_as: list[int | None] = [None] * n_def
+    for i in range(1, n_def):
+        same_as[i] = next((j for j in range(i) if same_as[j] is None
+                           and all(np.array_equal(dense[s][i], dense[s][j]) for s in SIDES)), None)
     blocks_json = {}
-    for ti, tau in enumerate(taus):
-        entry: dict = {"n_dense": int(dense["q"][ti].sum() + dense["k"][ti].sum())}
+    for i, d in enumerate(defs):
+        entry: dict = {"n_dense": int(dense["q"][i].sum() + dense["k"][i].sum())}
         for s in SIDES:
-            entry[s] = {"n_dense": int(dense[s][ti].sum()),
-                        "n_dense_head": dense[s][ti].sum(1).astype(int),
-                        "credit_head": (credit[s] * dense[s][ti]).sum(1)}
-        blocks_json[tau_key(tau)] = entry
-        if not any_dense[ti]:
-            skipped[tau_key(tau)] = "no dense neuron at this threshold"
+            entry[s] = {"n_dense": int(dense[s][i].sum()),
+                        "n_dense_head": dense[s][i].sum(1).astype(int),
+                        "credit_head": (credit[s] * dense[s][i]).sum(1)}
+        blocks_json[d["name"]] = entry
+        if not any_dense[i]:
+            skipped[d["name"]] = "no dense neuron under this definition: its stages hold the intact arm's values"
     for s in SIDES:
         no_credit = ~np.isfinite(credit[s]).all(1)
         if no_credit.any():
@@ -1141,7 +1229,7 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
                                       "target")
     timing["rates"] = time.time() - t0
 
-    # ---- fit pass: every block of every threshold from one set of neuron-level moments
+    # ---- fit pass: the blocks of every definition from one set of neuron-level moments
     t1 = time.time()
     x_mean = cov_xx = stats = None
     xstats_sha = None
@@ -1154,52 +1242,73 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
         cov_xx = torch.from_numpy(np.asarray(xs["cov"], dtype=np.float64)).to(dev)
         n_stream = int(xs["n"])
         stats = stream_neuron_stats(sess, folded, x_mean, cov_xx, n_stream)
-        for ti in range(n_tau):
-            if any_dense[ti]:
-                fits[ti] = {s: fit_side(stats[s], cov_xx, folded.side(s), torch.from_numpy(dense[s][ti]).to(dev),
-                                        ranks, ev.rrr_ridge) for s in SIDES}
+        for i in range(n_def):
+            if any_dense[i] and same_as[i] is None:
+                fits[i] = {s: fit_side(stats[s], cov_xx, folded.side(s), torch.from_numpy(dense[s][i]).to(dev),
+                                       ranks, ev.rrr_ridge) for s in SIDES}
     timing["fit"] = time.time() - t1
 
-    # ---- damage pass: intact arm, then every threshold, scope and stage
+    # ---- damage pass: the intact arm, then every distinct dense set in one pass
     t1 = time.time()
-    sets, set_taus = [], []
-    for ti in range(n_tau):
-        if not any_dense[ti]:
-            continue
-        scopes = tuple(sc for sc in SCOPES if sc == "both" or fits[ti][sc].any)
-        for sc in SCOPES:
-            if sc not in scopes:
-                skipped[f"{tau_key(taus[ti])}/{sc}"] = f"no dense neuron on the {SIDE_NAME[sc]} side"
-        sets.append(BlockSet(q=fits[ti]["q"], k=fits[ti]["k"], scopes=scopes, stages=tuple(stages),
-                             fit_stages=tuple(fit_stages) if ti == primary else (), logits=True, vs_intact=True,
-                             token_stages=("none", "mean") if ti == primary else (),
-                             logit_blocks=ti == primary))
-        set_taus.append(ti)
+    want_blocks = any_dense[0] and n_block_docs > 0 and admissible
+    sets, set_defs = [], []
+    for i in sorted(fits):
+        if i == 0:
+            scopes = tuple(sc for sc in SCOPES if sc == "both" or fits[0][sc].any)
+            for sc in SCOPES:
+                if sc not in scopes:
+                    skipped[f"{defs[0]['name']}/{sc}"] = (f"no dense neuron on the {SIDE_NAME[sc]} side: scope {sc} "
+                                                          "holds the intact arm's values")
+            sets.append(BlockSet(q=fits[0]["q"], k=fits[0]["k"], scopes=scopes, stages=tuple(stages),
+                                 fit_stages=tuple(fit_stages), logits=True, vs_intact=True,
+                                 token_stages=("none", "mean"), logit_blocks=want_blocks))
+        else:
+            sets.append(BlockSet(q=fits[i]["q"], k=fits[i]["k"], scopes=("both",), stages=tuple(other_stages),
+                                 fit_stages=(), logits=True, vs_intact=True, token_stages=(), logit_blocks=False))
+        set_defs.append(i)
     out = evaluate_sets(sess, folded, x_mean, sets, record_intact=True)
     intact = out["intact"]
-    kl_next = np.full((n_tau, len(SCOPES), n_stage + 1, n_docs), NAN)
-    kl_attn = np.full((n_tau, len(SCOPES), n_stage + 1, n_docs, Hq), NAN)
+    computed = np.zeros((n_def, len(SCOPES), 1 + n_stage), dtype=bool)
+    computed[0] = True
+    computed[1:, 0, :1 + len(other_stages)] = True
+    kl_next = np.full((n_def, len(SCOPES), 1 + n_stage, n_docs), NAN)
+    kl_attn = np.full((n_def, len(SCOPES), 1 + n_stage, n_docs, Hq), NAN)
     kl_next_vs, kl_attn_vs = kl_next.copy(), kl_attn.copy()
-    kl_next[:, :, 0], kl_attn[:, :, 0] = intact["kl_next"], intact["kl_attn"]
-    kl_next_vs[:, :, 0], kl_attn_vs[:, :, 0] = 0.0, 0.0  # the intact arm against itself, by definition
-    tok = {f"kl_{kind}_tok_{st}": np.full((n_docs, T), NAN) for kind in ("next", "attn") for st in ("none", "mean")}
+    # every computed entry is first the intact arm (nothing replaced): copied, damage 0 ...
+    for i, ci, si in zip(*np.nonzero(computed)):
+        kl_next[i, ci, si], kl_attn[i, ci, si] = intact["kl_next"], intact["kl_attn"]
+        kl_next_vs[i, ci, si], kl_attn_vs[i, ci, si] = 0.0, 0.0
+    # ... then every definition takes the measured numbers of its dense set, head by head
+    for s, res, i0 in zip(sets, out["sets"], set_defs):
+        members = [i for i in range(n_def) if i == i0 or same_as[i] == i0]
+        for ci_local, scope in enumerate(s.scopes):
+            ci = SCOPES.index(scope)
+            aff = res["affected"][ci_local]  # [Hq]
+            for si_local, stage in enumerate(s.stages):
+                si = 1 + stages.index(stage)
+                for i in members:
+                    if not computed[i, ci, si]:
+                        continue
+                    kl_next[i, ci, si] = res["kl_next"][ci_local, si_local]
+                    kl_next_vs[i, ci, si] = res["kl_next_vs"][ci_local, si_local]
+                    kl_attn[i, ci, si][:, aff] = res["kl_attn"][ci_local, si_local][:, aff]
+                    kl_attn_vs[i, ci, si][:, aff] = res["kl_attn_vs"][ci_local, si_local][:, aff]
+    tok = {f"kl_{kind}_tok_{st}": intact[f"kl_{kind}_tok"].copy()
+           for kind in ("next", "attn") for st in ("none", "mean")}
     r2_in = {s: np.full((len(fit_stages), n_heads[s]), NAN) for s in SIDES}
     r2_out = {s: np.full((len(fit_stages), n_heads[s]), NAN) for s in SIDES}
     blk = {key: np.full((len(names), Hq), NAN) for key in ("cov_share", "var_ratio", "r2_dist")}
     blk_full, blk_native = np.full(Hq, NAN), np.full(Hq, NAN)
     identity_err = NAN
     vanished = np.zeros(Hq, dtype=bool)
-    for s, res, ti in zip(sets, out["sets"], set_taus):
-        for ci_local, scope in enumerate(s.scopes):
-            ci = SCOPES.index(scope)
-            kl_next[ti, ci, 1:], kl_attn[ti, ci, 1:] = res["kl_next"][ci_local], res["kl_attn"][ci_local]
-            kl_next_vs[ti, ci, 1:], kl_attn_vs[ti, ci, 1:] = res["kl_next_vs"][ci_local], res["kl_attn_vs"][ci_local]
-        if ti == primary:
-            for st in ("none", "mean"):
-                tok[f"kl_next_tok_{st}"], tok[f"kl_attn_tok_{st}"] = res["tok_next"][st], res["tok_attn"][st]
-            for w in SIDES:
-                r2_in[w] = np.stack([fits[ti][w].r2_in[st] for st in fit_stages])
-                r2_out[w] = res["r2_out"][w]
+    if 0 in fits:
+        res = out["sets"][set_defs.index(0)]
+        for st in ("none", "mean"):
+            tok[f"kl_next_tok_{st}"], tok[f"kl_attn_tok_{st}"] = res["tok_next"][st], res["tok_attn"][st]
+        for w in SIDES:
+            r2_in[w] = np.stack([fits[0][w].r2_in[st] for st in fit_stages])
+            r2_out[w] = res["r2_out"][w]
+        if want_blocks:
             blk = res["blocks"]
             blk_full, blk_native = out["maps"]["r2_dist_full"], out["maps"]["r2_dist_native"]
             identity_err = out["maps"]["identity_max_rel_err"]
@@ -1212,11 +1321,11 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
             if not np.array_equal(~defined, vanished):
                 raise RuntimeError("covariance shares of the logit blocks are undefined in a head whose centred score "
                                    f"map does not vanish (sums of squares {out['maps']['full_square']})")
-    if not any_dense[primary]:
-        skipped["blocks_logit"] = "no dense neuron at the primary threshold"
+    if not any_dense[0]:
+        skipped["blocks_logit"] = "no dense neuron under the primary definition"
     elif n_block_docs == 0:
         skipped["blocks_logit"] = "eval.block_docs is 0"
-    elif not any_admissible:
+    elif not admissible:
         skipped["blocks_logit"] = (f"no admissible entry of the score maps: no query position at or after "
                                    f"eval.link_min_query_pos = {ev.link_min_query_pos} in windows of {T} tokens")
     else:
@@ -1229,54 +1338,57 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
                                              "are NaN")
     timing["damage"] = time.time() - t1
 
-    # ---- neighbour control (primary threshold): random sparse sets with the block's target credit
+    # ---- neighbour control (primary definition): random sparse sets with the block's target credit
     t1 = time.time()
-    dense_p = {s: dense[s][primary] for s in SIDES}
+    dense_p = {s: dense[s][0] for s in SIDES}
     has_block = {s: dense_p[s].any(1) for s in SIDES}
     n_links = int(stored["n_links_doc_head"].sum())
     block_credit = {s: pooled_block_credit(stored[f"credit_{s}_doc"], dense_p[s], n_links) for s in SIDES}
-    nb = draw_neighbor_sets(credit, dense_p, n_draws, ev.neighbor_credit_tol, seed, arm)
+    nb = draw_neighbor_sets(credit, dense_p, {s: rates[s][0] for s in SIDES}, n_draws, ev.neighbor_credit_tol,
+                            seed, arm)
     nb_kl_attn = np.full((n_draws, len(nb_stages), n_docs, Hq), NAN)
     nb_kl_next = np.full((n_logit_draws, len(nb_stages), n_docs), NAN)
     nb_r2_out = {s: np.full((n_draws, len(fit_stages), n_heads[s]), NAN) for s in SIDES}
     nb_blk = {key: np.full((n_logit_draws, len(names), Hq), NAN) for key in ("cov_share", "var_ratio", "r2_dist")}
-    if any_dense[primary]:
-        # A draw in which no block found a set replaces nothing: its numbers are those of the intact
-        # arm (measured above), no pass is needed.  All other draws are measured, in chunks.
-        touched = [j for j in range(n_draws) if nb["q"]["mask"][j].any() or nb["k"]["mask"][j].any()]
-        for j in sorted(set(range(n_draws)) - set(touched)):
+    # A draw in which no block found a set replaces nothing: it holds the intact arm's numbers
+    # (measured above), no pass is needed.  All other draws are measured, in chunks.
+    touched = [j for j in range(n_draws) if nb["q"]["mask"][j].any() or nb["k"]["mask"][j].any()]
+    for j in sorted(set(range(n_draws)) - set(touched)):
+        nb_kl_attn[j] = intact["kl_attn"][None]
+        if j < n_logit_draws:
+            nb_kl_next[j] = intact["kl_next"][None]
+    for start in range(0, len(touched), NEIGHBOR_CHUNK):
+        draws = touched[start:start + NEIGHBOR_CHUNK]
+        nb_sets = []
+        for j in draws:
+            fit_j = {s: fit_side(stats[s], cov_xx, folded.side(s), torch.from_numpy(nb[s]["mask"][j]).to(dev),
+                                 ranks, ev.rrr_ridge) for s in SIDES}
+            nb_sets.append(BlockSet(q=fit_j["q"], k=fit_j["k"], scopes=("both",), stages=tuple(nb_stages),
+                                    fit_stages=tuple(fit_stages), logits=j < n_logit_draws, vs_intact=False,
+                                    token_stages=(), logit_blocks=want_blocks and j < n_logit_draws))
+        nb_out = evaluate_sets(sess, folded, x_mean, nb_sets, record_intact=False)
+        for j, res in zip(draws, nb_out["sets"]):
+            aff = res["affected"][0]  # heads none of whose blocks has a set keep the intact arm's numbers
             nb_kl_attn[j] = intact["kl_attn"][None]
+            nb_kl_attn[j][:, :, aff] = res["kl_attn"][0][:, :, aff]
+            for s in SIDES:
+                nb_r2_out[s][j] = res["r2_out"][s]
             if j < n_logit_draws:
-                nb_kl_next[j] = intact["kl_next"][None]
-        for start in range(0, len(touched), NEIGHBOR_CHUNK):
-            draws = touched[start:start + NEIGHBOR_CHUNK]
-            nb_sets = []
-            for j in draws:
-                fit_j = {s: fit_side(stats[s], cov_xx, folded.side(s), torch.from_numpy(nb[s]["mask"][j]).to(dev),
-                                     ranks, ev.rrr_ridge) for s in SIDES}
-                nb_sets.append(BlockSet(q=fit_j["q"], k=fit_j["k"], scopes=("both",), stages=tuple(nb_stages),
-                                        fit_stages=tuple(fit_stages), logits=j < n_logit_draws, vs_intact=False,
-                                        token_stages=(), logit_blocks=j < n_logit_draws))
-            nb_out = evaluate_sets(sess, folded, x_mean, nb_sets, record_intact=False)
-            for j, res in zip(draws, nb_out["sets"]):
-                nb_kl_attn[j] = res["kl_attn"][0]
-                for s in SIDES:
-                    nb_r2_out[s][j] = res["r2_out"][s]
-                if j < n_logit_draws:
-                    nb_kl_next[j] = res["kl_next"][0]
+                nb_kl_next[j] = res["kl_next"][0]
+                if res["blocks"] is not None:
                     for key in nb_blk:
                         nb_blk[key][j] = res["blocks"][key]
-            del nb_sets, nb_out
+        del nb_sets, nb_out
     matched = {s: np.isfinite(nb[s]["ratio"]) for s in SIDES}  # [n_draws, H]
     n_matched = {s: matched[s].sum(0) for s in SIDES}  # [H]
     valid_head = _head_validity(matched, has_block, g.q_to_k)  # [n_draws, Hq]
     fully_matched = np.logical_and(*[(matched[s] | ~has_block[s][None]).all(1) for s in SIDES])
-    fully_matched &= any_dense[primary]
+    fully_matched &= any_dense[0]
     # a head without its neighbour sets has no neighbour counterpart of the block maps in that draw
     for key in nb_blk:
         nb_blk[key] = np.where(valid_head[:n_logit_draws, None, :], nb_blk[key], NAN)
-    if not any_dense[primary]:
-        skipped["neighbors"] = "no dense neuron at the primary threshold"
+    if not any_dense[0]:
+        skipped["neighbors"] = "no dense neuron under the primary definition"
     elif n_draws == 0:
         skipped["neighbors"] = "eval.neighbor_sets is 0"
     else:
@@ -1296,15 +1408,20 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
     timing["neighbors"] = time.time() - t1
 
     # ---- result files
-    def layer_entry(ti: int, ci: int, si: int) -> dict:
-        return {"kl_next": float(kl_next[ti, ci, si].mean()), "kl_attn": float(kl_attn[ti, ci, si].mean()),
-                "kl_next_vs_intact": float(kl_next_vs[ti, ci, si].mean()),
-                "kl_attn_vs_intact": float(kl_attn_vs[ti, ci, si].mean())}
+    def layer_entry(i: int, ci: int, si: int) -> dict:
+        return {"kl_next": float(kl_next[i, ci, si].mean()), "kl_attn": float(kl_attn[i, ci, si].mean()),
+                "kl_next_vs_intact": float(kl_next_vs[i, ci, si].mean()),
+                "kl_attn_vs_intact": float(kl_attn_vs[i, ci, si].mean())}
 
-    layer = {tau_key(tau): {scope: {st: layer_entry(ti, ci, si + 1) for si, st in enumerate(stages)}
-                            for ci, scope in enumerate(SCOPES)} for ti, tau in enumerate(taus)}
-    per_head_attn = {tau_key(tau): {st: kl_attn[ti, 0, si + 1].mean(0) for si, st in enumerate(stages)}
-                     for ti, tau in enumerate(taus)}
+    layer: dict = {}
+    for i, d in enumerate(defs):
+        layer[d["name"]] = {}
+        for ci, scope in enumerate(SCOPES):
+            entries = {st: layer_entry(i, ci, si + 1) for si, st in enumerate(stages) if computed[i, ci, si + 1]}
+            if entries:
+                layer[d["name"]][scope] = entries
+    per_head_attn = {d["name"]: {st: kl_attn[i, 0, si + 1].mean(0) for si, st in enumerate(stages)
+                                 if computed[i, 0, si + 1]} for i, d in enumerate(defs)}
     fit_json = {s: {"r2_in": {st: r2_in[s][fi] for fi, st in enumerate(fit_stages)},
                     "r2_out": {st: r2_out[s][fi] for fi, st in enumerate(fit_stages)}} for s in SIDES}
     valid_f = np.where(valid_head, 1.0, NAN)  # [n_draws, Hq]
@@ -1316,6 +1433,9 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
         "n_draws": n_draws, "n_draws_logits": n_logit_draws,
         "n_matched": {s: np.where(has_block[s], n_matched[s], -1) for s in SIDES},
         "matched_frac": {s: np.where(has_block[s], matched[s].mean(0) if n_draws else NAN, NAN) for s in SIDES},
+        "target_ratio": {s: nb[s]["target_ratio"] for s in SIDES},
+        "credit_ratio_mean": {s: _nanmean(nb[s]["ratio"], axis=0) for s in SIDES},
+        "n_zero_credit_mean": {s: _nanmean(np.where(matched[s], nb[s]["zero_credit"], NAN), axis=0) for s in SIDES},
         "block_credit": block_credit,
         "uncovered_share": uncovered_share(block_credit, n_matched, n_draws),
         "fully_matched": fully_matched, "n_draws_fully_matched": int(fully_matched.sum()),
@@ -1337,8 +1457,11 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
     }
     timing["total"] = time.time() - t0
     result = {
-        "seed": seed, "arm": arm, "taus": taus, "primary_tau": taus[primary], "stages": stages,
-        "scopes": list(SCOPES), "n_docs": n_docs, "seq_len": T, "n_stream_tokens": n_stream,
+        "seed": seed, "arm": arm, "stages": stages, "scopes": list(SCOPES),
+        "definitions": [{**d, "same_set_as": None if same_as[i] is None else defs[same_as[i]]["name"]}
+                        for i, d in enumerate(defs)],
+        "primary_definition": defs[0]["name"],
+        "n_docs": n_docs, "seq_len": T, "n_stream_tokens": n_stream,
         "xstats_sha256": xstats_sha, "rate_guard_max_abs_diff": rate_gap,
         "blocks": blocks_json, "layer": layer,
         "intact": {"kl_next": float(intact["kl_next"].mean()), "kl_attn": float(intact["kl_attn"].mean()),
@@ -1349,6 +1472,8 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
 
     f32 = np.float32
     arrays: dict[str, np.ndarray] = {
+        "def_names": np.asarray([d["name"] for d in defs]), "def_source": np.asarray([d["source"] for d in defs]),
+        "def_tau": np.asarray([d["tau"] for d in defs], dtype=np.float64), "computed": computed,
         "kl_next_doc": kl_next.astype(f32), "kl_attn_doc_head": kl_attn.astype(f32),
         "kl_next_vs_intact_doc": kl_next_vs.astype(f32), "kl_attn_vs_intact_doc_head": kl_attn_vs.astype(f32),
         **{key: value.astype(f32) for key, value in tok.items()},
@@ -1360,14 +1485,13 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
         "blk_r2_dist_full": blk_full, "blk_r2_dist_native": blk_native,
         "nb_blk_cov_share": nb_blk["cov_share"], "nb_blk_var_ratio": nb_blk["var_ratio"],
         "nb_blk_r2_dist": nb_blk["r2_dist"],
-        "taus": np.asarray(taus, dtype=np.float64),
         "stage_names": np.asarray(["intact"] + stages), "scope_names": np.asarray(SCOPES),
         "nb_stage_names": np.asarray(nb_stages), "fit_stage_names": np.asarray(fit_stages),
         "block_names": np.asarray(names),
     }
     for s in SIDES:
         H, M = n_heads[s], folded.side(s).n_neurons
-        fit = fits[primary][s] if primary in fits else None  # no dense neuron: empty blocks, zero maps
+        fit = fits[0][s] if 0 in fits else None  # no dense neuron: empty blocks, zero maps
         arrays[f"dense_mask_{s}"] = dense[s]
         arrays[f"mu_{s}"] = (np.zeros((H, g.d_head)) if fit is None else fit.mu.cpu().numpy()).astype(f32)
         for r in ranks:
@@ -1382,12 +1506,22 @@ def _decompose(sess: Session, seed: int, arm: str) -> tuple[dict, dict[str, np.n
         arrays[f"nb_size_{s}"] = nb[s]["size"].astype(np.int16)
         arrays[f"nb_n_zero_credit_{s}"] = nb[s]["zero_credit"].astype(np.int16)
         arrays[f"nb_r2_out_{s}"] = nb_r2_out[s].astype(f32)
-        expect = {f"dense_mask_{s}": (n_tau, H, M), f"nb_mask_{s}": (n_draws, H, M),
+        expect = {f"dense_mask_{s}": (n_def, H, M), f"nb_mask_{s}": (n_draws, H, M),
                   f"nb_credit_ratio_{s}": (n_draws, H), f"nb_target_ratio_{s}": (H,), f"nb_size_{s}": (n_draws, H),
                   f"nb_n_zero_credit_{s}": (n_draws, H), f"nb_r2_out_{s}": (n_draws, len(fit_stages), H)}
         for key, shape in expect.items():
             if arrays[key].shape != shape:
                 raise AssertionError(f"{key} has shape {arrays[key].shape}, expected {shape}")
+    expect = {"kl_next_doc": (n_def, len(SCOPES), 1 + n_stage, n_docs),
+              "kl_attn_doc_head": (n_def, len(SCOPES), 1 + n_stage, n_docs, Hq),
+              "computed": (n_def, len(SCOPES), 1 + n_stage),
+              "nb_kl_attn_doc_head": (n_draws, len(nb_stages), n_docs, Hq),
+              "nb_kl_next_doc": (n_logit_draws, len(nb_stages), n_docs)}
+    for key, shape in expect.items():
+        if arrays[key].shape != shape:
+            raise AssertionError(f"{key} has shape {arrays[key].shape}, expected {shape}")
+    if np.isnan(arrays["kl_attn_doc_head"][computed]).any() or np.isnan(arrays["kl_next_doc"][computed]).any():
+        raise AssertionError("a computed entry of the damage arrays is NaN")
     return result, arrays
 
 
@@ -1418,8 +1552,8 @@ def _decompose_arm(sess: Session, seed: int, arm: str, force: bool) -> tuple[dic
         result, arrays = _decompose(sess, seed, arm)
     atomic_save_npz(npz_path, **arrays)
     write_json(json_path, {**sess.stamp(), **inputs, "npz_sha256": sha256_file(npz_path), **result})
-    n_dense = result["blocks"][tau_key(result["primary_tau"])]["n_dense"]
-    log(f"decompose seed {seed} arm {arm}: {n_dense} dense neurons at {result['primary_tau']}, "
+    n_dense = result["blocks"][result["primary_definition"]]["n_dense"]
+    log(f"decompose seed {seed} arm {arm}: {n_dense} dense neurons (primary definition), "
         f"intact kl_next {result['intact']['kl_next']:.3e}, {result['timing_s']:.1f} s")
     return read_json(json_path), True
 
@@ -1440,15 +1574,20 @@ def decompose_arm(sess: Session, seed: int, arm: str, force: bool = False) -> di
 
 
 def run_decomposition(sess: Session, seeds=None, arms=None, force: bool = False) -> dict:
-    """``decompose_arm`` for every requested (seed, arm) whose inputs exist.
+    """``decompose_arm`` for every requested and planned (seed, arm) whose inputs exist.
 
     ``seeds`` defaults to all seeds of the config, ``arms`` (arm names) to every arm with
-    ``budget_from`` set (the arms in which dense neurons may arise).  Returns
-    ``{"decomposed": [...], "skipped": [...], "missing_eval": [...], "missing_weights": [...]}``
-    with ``[seed, arm]`` entries: ``decomposed`` are the pairs computed now, ``skipped`` the
-    pairs whose stored result was reused (``force`` not set), ``missing_weights`` /
-    ``missing_eval`` the pairs without a weights file / without the evaluation file of existing
-    weights."""
+    ``budget_from`` set (the arms in which dense neurons may arise).  A pair the config does not
+    plan (``cfg.planned(seed, arm)`` is False: the arm's ``seeds`` leave the seed out) is left
+    out silently: it is neither decomposed nor missing.  Returns ``{"decomposed": [...], "skipped":
+    [...], "missing_eval": [...], "missing_weights": [...]}`` with ``[seed, arm]`` entries:
+    ``decomposed`` are the pairs computed now, ``skipped`` the pairs whose stored result was
+    reused (``force`` not set), ``missing_weights`` / ``missing_eval`` the planned pairs without
+    a weights file / without the evaluation file of existing weights.  A seed or arm the config
+    does not have raises ``ValueError``.  Pairs are taken seed by seed, arm by arm in the given
+    order; a stored result computed from other inputs than are there now raises the
+    ``RuntimeError`` of :func:`decompose_arm` (rerun with ``force``), which ends the run there:
+    the pairs before it are done, the ones after it are not touched."""
     cfg, paths = sess.cfg, sess.paths
     seeds = list(cfg.seeds) if seeds is None else list(seeds)
     known = [a.name for a in cfg.arms]
@@ -1456,9 +1595,14 @@ def run_decomposition(sess: Session, seeds=None, arms=None, force: bool = False)
     unknown = [a for a in arms if a not in known]
     if unknown:
         raise ValueError(f"unknown arms {unknown} (the config has {known})")
+    unknown_seeds = [s for s in seeds if s not in cfg.seeds]
+    if unknown_seeds:
+        raise ValueError(f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
     summary: dict[str, list] = {"decomposed": [], "skipped": [], "missing_eval": [], "missing_weights": []}
     for seed in seeds:
         for arm in arms:
+            if not cfg.planned(seed, arm):
+                continue
             if not paths.weights(seed, arm).exists():
                 summary["missing_weights"].append([seed, arm])
                 continue

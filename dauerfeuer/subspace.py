@@ -1,18 +1,44 @@
-"""Do separately trained arms and seeds find the same dense subspace?
+"""Do separately trained arms and seeds find the same dense function and subspace?
 
 The brief: "does the dense path of Arm 4 learn the same reading / writing subspace as the
-dense block of Arm 2, and does every seed find it again?"
+dense block of Arm 2, and does every seed find it again?"  The preregistration (section 5,
+"Unterraum") answers it with the function comparison F; everything else in this module is a
+reported extra.  Arms are trained separately and their neurons do not correspond, so nothing
+here subtracts weights.
 
-Arms are trained separately and their neurons do not correspond, so nothing here subtracts
-weights.  Entities, per seed:
+The function comparison F
+-------------------------
+For one evaluation document and one query head ``h`` let ``p[h, t, s]`` be the NATIVE attention
+pattern (softmax of the native scores over the causal keys ``s <= t``, weight 0 elsewhere;
+:func:`native_pattern`) and ``a[h, t, s]``, ``b[h, t, s]`` the contributions of two parts to the
+attention scores (:func:`part_scores`: the score map of an arm minus the map with the part
+removed on both sides, at the normalisation denominators of the arm's own forward pass).  With
+the p-weighted covariance over the key positions
+``cov(a, b)[h, t] = sum_s p a b - (sum_s p a)(sum_s p b)``
 
-* the **block** of a budget arm: its dense neurons (primary threshold) with the reduced-rank
-  reading directions fitted by the decomposition stage;
-* the **path** of an arm with a dense path (static bias + low-rank map), and the **bias** of an
-  arm with a static bias only.
+    xy = sum_h sum_t cov(a, b),   xx = sum_h sum_t cov(a, a),   yy = sum_h sum_t cov(b, b)
 
-Comparisons, each per head with a null distribution from mismatched heads (head ``h`` of the
-first entity against every head ``h' != h`` of the second):
+per document, in float64, split by query position (``t < eval.link_min_query_pos`` and
+``t >=`` it; :func:`f_sums`), and ``F = sum xy / sqrt(sum xx * sum yy)`` with the sums over the
+documents (:func:`f_value`).  A per-query constant in a part does not change F.  A head without
+the part contributes exactly 0.  The parts of a (seed, arm):
+
+    block      budget arm: every score term that involves a dense neuron (primary definition)
+    full       any arm: the whole score map (nothing subtracted)
+    path       arm with a dense path: every score term that involves the path
+    neighbors  budget arm: every score term that involves a neuron of neighbour draw i
+
+A dense block for which the decomposition found no neighbour set in draw i (it stores an empty
+set then) has no neighbour part in that draw: the draw's F leaves that block out, and the record
+of the comparison names it.  Which parts are compared: :func:`run_comparison`.
+
+Reported extras
+---------------
+Entities, per seed: the **block** of a budget arm (its dense neurons with the reduced-rank
+reading directions fitted by the decomposition stage), the **path** of an arm with a dense path
+(static bias + low-rank map), and the **bias** of an arm with a static bias only.  Comparisons,
+each per head with a null distribution from mismatched heads (head ``h`` of the first entity
+against every head ``h' != h`` of the second):
 
 1. reading subspaces, offline: canonical correlations between two sets of reading directions
    under the covariance of the layer input (:func:`read_similarity`), and the Euclidean variant;
@@ -22,11 +48,16 @@ first entity against every head ``h' != h`` of the second):
 3. neuron-level seed stability (the source's metric): a neuron is matched if its best Pearson
    correlation with a neuron of the same head in the other seed exceeds 0.7;
 4. writing directions of block and path in raw q/k coordinates (secondary, see ``WRITE_CAVEAT``).
+
+Every model pass of this module is a measurement: :func:`run_comparison` runs it inside
+``precision.measurement_mode()`` (IEEE float32 products, no gradients); callers of the
+building blocks do the same.
 """
 
 from __future__ import annotations
 
 import itertools
+import math
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -38,10 +69,12 @@ import torch
 from . import measure
 from .adapters import AttentionAdapter
 from .adapters.base import Geometry
-from .characterize import FOLD_RULE, DistanceR2, exact_matmul, stale_stamp
+from .characterize import FOLD_RULE, DistanceR2, stale_stamp
 from .config import ArmSpec, ExperimentCfg
+from .endpoints import N_NEIGHBOR_F  # preregistration, section 6: F for the first 10 neighbour draws
 from .neurons import FoldedQK, load_folded
 from .paths import RunPaths
+from .precision import measurement_mode
 from .session import Session
 from .utils import atomic_save_npz, log, read_json, sha256_file, write_json
 
@@ -49,6 +82,10 @@ RIDGE_REL = 1e-8  # relative ridge of the canonical-correlation whitening (rows 
 MATCH_CORR = 0.7  # a neuron is "matched" if its best correlation in the other seed exceeds this
 WRITE_CAVEAT = ("raw q/k coordinates of separately trained arms are comparable only up to the transformations "
                 "that leave the scores unchanged; secondary number")
+F_KINDS = ("block", "block_full", "neighbors", "path", "path_full", "block_vs_path")  # order of f_comparisons
+F_SUM_NAMES = ("xy", "xx", "yy")  # axis 1 of f_sums
+F_SPLIT_NAMES = ("early", "late")  # axis 2 of f_sums: t < link_min_query_pos, t >= link_min_query_pos
+PRIMARY_DEFINITION = "primary"  # the definition of "dense" whose masks form the block (contract 1.3)
 
 
 # ---------------------------------------------------------------------------- (1) reading subspaces
@@ -262,6 +299,123 @@ def match_neurons(corr: torch.Tensor, fired_a: torch.Tensor, fired_b: torch.Tens
     return out
 
 
+# ---------------------------------------------------------------------------- (5) the function comparison F
+@torch.no_grad()
+def native_pattern(adapter: AttentionAdapter, x: torch.Tensor) -> torch.Tensor:
+    """The native attention pattern ``[B, Hq, T, T]`` (float64) on layer inputs ``x``
+    ``[B, T, d_model]``: the native scores of the adapter's own arithmetic (float32), causal
+    log-softmax over the keys in float64, exponentiated.  Exactly 0 above the diagonal."""
+    q_t, _ = adapter.post("q", adapter.native_q(x))
+    k_t, _ = adapter.post("k", adapter.native_k(x))
+    return adapter.log_pattern(adapter.scores(q_t, k_t).double()).exp()
+
+
+def _has_dense_path(folded: FoldedQK) -> bool:
+    return any(t is not None for side in (folded.q, folded.k) for t in (side.dp_bias, side.dp_A))
+
+
+@torch.no_grad()
+def part_scores(adapter: AttentionAdapter, folded: FoldedQK, x: torch.Tensor, part: str,
+                q_set: torch.Tensor | None = None, k_set: torch.Tensor | None = None) -> torch.Tensor:
+    """Contribution ``[B, Hq, T, T]`` of one part of an arm to its attention scores on layer
+    inputs ``x`` ``[B, T, d_model]``, in the dtype of the arm's scores (float32).
+
+    ``"full"``     the arm's whole score map (its own forward pass); nothing is subtracted.
+    ``"path"``     every score term that involves the dense path (static bias, low-rank map):
+                   the score map minus the map with the path removed on both sides at the
+                   normalisation denominators of the forward pass (:func:`dense_part_scores`
+                   without masks).  The arm must have a dense path.
+    ``"neurons"``  every score term that involves a neuron of the sets ``q_set`` ``[Hq, M]`` and
+                   ``k_set`` ``[Hk, M]`` (bool, True = in the part): the score map minus the map
+                   with these neurons removed on both sides at the forward-pass denominators; a
+                   dense path, if the arm has one, stays.  A query head none of whose query
+                   neurons and none of whose key head's (``q_to_k``) neurons is in the sets gets
+                   exactly 0.
+
+    At fixed denominators the scores are bilinear: with raw ``q = q_P + q_R`` and
+    ``k = k_P + k_R`` (part, rest) the contribution is ``S(q_P, k_R) + S(q_R, k_P) + S(q_P, k_P)``."""
+    if part not in ("full", "path", "neurons"):
+        raise ValueError(f"part must be full, path or neurons, got {part!r}")
+    if part != "neurons" and (q_set is not None or k_set is not None):
+        raise ValueError(f"the part {part!r} takes no neuron sets")
+    if part == "full":
+        q_t, _ = adapter.post("q", folded.q(x))
+        k_t, _ = adapter.post("k", folded.k(x))
+        return adapter.scores(q_t, k_t)
+    if part == "path":
+        if not _has_dense_path(folded):
+            raise ValueError("the part 'path' needs an arm with a dense path (static bias or low-rank map)")
+        full, without = dense_part_scores(adapter, folded, x)
+        return full - without
+    for name, mask, side in (("q_set", q_set, folded.q), ("k_set", k_set, folded.k)):
+        if mask is None or mask.dtype != torch.bool or tuple(mask.shape) != (side.n_heads, side.n_neurons):
+            raise ValueError(f"{name} must be a bool mask [{side.n_heads}, {side.n_neurons}], got "
+                             f"{None if mask is None else (mask.dtype, tuple(mask.shape))}")
+    full, without = dense_part_scores(adapter, folded, x, (~q_set).to(x.device, torch.float32),
+                                      (~k_set).to(x.device, torch.float32))
+    key_head = torch.as_tensor(adapter.geometry.q_to_k, device=k_set.device)
+    has_part = (q_set.any(1) | k_set.any(1)[key_head]).to(full.device)  # [Hq]
+    return (full - without).masked_fill(~has_part[None, :, None, None], 0.0)
+
+
+class PatternWeights:
+    """The weights of F on a batch of documents: the native attention pattern ``p``
+    ``[B, Hq, T, T]`` (float64, every query's weights sum to 1 over its keys, 0 above the
+    diagonal; :func:`native_pattern`) and its square root."""
+
+    def __init__(self, p: torch.Tensor) -> None:
+        if p.dim() != 4 or p.shape[-1] != p.shape[-2] or p.dtype != torch.float64:
+            raise ValueError(f"the pattern must be float64 [B, Hq, T, T], got {p.dtype} {tuple(p.shape)}")
+        self.p, self.root, self.zero = p, p.sqrt(), p == 0
+
+    def centred(self, c: torch.Tensor) -> torch.Tensor:
+        """``sqrt(p) * (c - sum_s p c)`` (float64) of a map ``c`` ``[B, Hq, T, T]``: centred per
+        query on its p-weighted mean over the keys and weighted with ``sqrt(p)``.  Exactly 0
+        where ``p`` is 0, whatever ``c`` holds there.  For two maps the sum over the keys of the
+        product of their centred maps is ``sum_s p a b - (sum_s p a)(sum_s p b)``, the p-weighted
+        covariance, because the weights of a query sum to 1."""
+        if tuple(c.shape) != tuple(self.p.shape):
+            raise ValueError(f"the map {tuple(c.shape)} does not fit the pattern {tuple(self.p.shape)}")
+        c = c.to(self.p.device, torch.float64, copy=True).masked_fill_(self.zero, 0.0)
+        mean = (self.p * c).sum(-1, keepdim=True)
+        return c.sub_(mean).mul_(self.root)
+
+
+def split_dot(u: torch.Tensor, v: torch.Tensor, min_query_pos: int) -> torch.Tensor:
+    """``[B, 2]`` float64: the sum of ``u * v`` (``[B, Hq, T, T]``) over the query heads, the key
+    positions and the query positions ``t < min_query_pos`` (column 0) or ``t >= min_query_pos``
+    (column 1)."""
+    if u.shape != v.shape or u.dim() != 4:
+        raise ValueError(f"expected two maps [B, Hq, T, T] of one shape, got {tuple(u.shape)} and {tuple(v.shape)}")
+    per_query = (u * v).sum(dim=(1, 3), dtype=torch.float64)  # [B, T]
+    return torch.stack([per_query[:, :min_query_pos].sum(-1), per_query[:, min_query_pos:].sum(-1)], dim=-1)
+
+
+def f_sums(p: torch.Tensor, a: torch.Tensor, b: torch.Tensor, min_query_pos: int) -> torch.Tensor:
+    """The sums of F for documents with native pattern ``p`` (float64 ``[B, Hq, T, T]``) and the
+    contributions ``a``, ``b`` (``[B, Hq, T, T]``) of two parts: ``[B, 3, 2]`` float64, axis 1 =
+    (xy, xx, yy) = the p-weighted covariances ``cov(a, b)``, ``cov(a, a)``, ``cov(b, b)`` over the
+    keys summed over the query heads and query positions, axis 2 = (``t < min_query_pos``,
+    ``t >= min_query_pos``).  Swapping ``a`` and ``b`` swaps xx and yy."""
+    w = PatternWeights(p)
+    u, v = w.centred(a), w.centred(b)
+    return torch.stack([split_dot(u, v, min_query_pos), split_dot(u, u, min_query_pos),
+                        split_dot(v, v, min_query_pos)], dim=1)
+
+
+def f_value(sums) -> float:
+    """``F = sum xy / sqrt(sum xx * sum yy)`` from sums ``[3, ...]`` (axis 0 = xy, xx, yy; every
+    further axis, e.g. query split and documents, is summed).  NaN if a sum of squares is not
+    positive (a part that is empty everywhere) or a sum is not finite."""
+    s = np.asarray(sums, dtype=np.float64)
+    if s.ndim < 1 or s.shape[0] != 3:
+        raise ValueError(f"expected sums [3, ...] (xy, xx, yy), got shape {s.shape}")
+    xy, xx, yy = (float(v.sum()) for v in s)
+    if not (math.isfinite(xy) and math.isfinite(xx) and math.isfinite(yy)) or xx <= 0 or yy <= 0:
+        return float("nan")
+    return xy / math.sqrt(xx * yy)
+
+
 # ---------------------------------------------------------------------------- records
 def _null_summary(sims: list[np.ndarray]) -> dict:
     """Matched values (diagonals) against the mismatched-head null (finite off-diagonal entries)
@@ -304,6 +458,13 @@ def comparison_record(kind: str, side: str, rank: int | None, arm_a: str, seed_a
 
 
 # ---------------------------------------------------------------------------- inputs
+def _planned(cfg: ExperimentCfg, seed: int, arm: str) -> bool:
+    """Whether the config plans ``arm`` for ``seed`` (contract 1.1, ``ExperimentCfg.planned``);
+    a config without planned seeds per arm plans every arm for every seed."""
+    planned = getattr(cfg, "planned", None)
+    return True if planned is None else bool(planned(seed, arm))
+
+
 def _check_weights(folded: FoldedQK, spec: ArmSpec, g: Geometry, seed: int) -> None:
     """The stored weights must be what the config says this arm is (shapes, dense path)."""
     M = 2 * g.d_head + spec.extra_neurons
@@ -322,50 +483,90 @@ def _check_weights(folded: FoldedQK, spec: ArmSpec, g: Geometry, seed: int) -> N
             raise ValueError(f"{where}: low-rank path has shapes {tuple(side.dp_A.shape)} / {tuple(side.dp_B.shape)}")
 
 
-def _load_block(path: Path, cfg: ExperimentCfg, n_heads: dict[str, int], d_model: int, d_head: int) -> dict:
-    """Decomposition outputs of one budget arm: reading directions ``A[side, r]`` ``[H, r, d_model]``
-    and writing directions ``V[side, r]`` ``[H, d_head, r]`` (float64) for every rank of
-    ``cfg.eval.rrr_ranks``, and the dense masks ``dense[side]`` ``[H, M]`` of the primary threshold."""
-    taus = cfg.eval.dense_thresholds
+def _load_block(path: Path, n_heads: dict[str, int], n_neurons: int, d_model: int, d_head: int,
+                ranks: list[int], neighbors: bool) -> dict:
+    """Decomposition outputs of one budget arm (layout: module docstring of ``decompose.py``).
+
+    ``dense[side]`` ``[H, M]`` bool: the dense neurons of the primary definition (the entry
+    ``"primary"`` of ``def_names`` on axis 0 of ``dense_mask_{side}``); reading directions
+    ``A[side, r]`` ``[H, r, d_model]`` and writing directions ``V[side, r]`` ``[H, d_head, r]``
+    (float64) for every rank of ``ranks``; with ``neighbors`` also ``nb[side]`` ``[n_draws, H, M]``
+    bool, the neuron sets of the neighbour draws (``nb_mask_{side}``, the same number of draws on
+    both sides), and ``nb_unmatched[side]`` ``[n_draws, H]`` bool: the head has a dense block on
+    that side and its set in the draw is empty.  The decomposition stage writes an empty set for
+    a block that found no set within the tolerance of its target credit in that draw (a set it
+    found is never empty), so these are the blocks of the draw without a set.  A file that breaks
+    this layout raises (``KeyError`` for a missing array, ``ValueError`` otherwise; the message
+    names the file and the array)."""
     out: dict = {"A": {}, "V": {}, "dense": {}}
+    name = path.name
     with np.load(path) as f:
-        def read(key: str, shape: tuple) -> np.ndarray:
+        def read(key: str, shape: tuple, dtype=None) -> np.ndarray:
             if key not in f.files:
-                raise KeyError(f"{path} lacks the array {key!r}")
+                raise KeyError(f"{name} lacks the array {key!r}")
             arr = f[key]
             if arr.ndim != len(shape) or any(
                     want is not None and got != want for got, want in zip(arr.shape, shape, strict=True)):
-                raise ValueError(f"{path}: {key} has shape {arr.shape}, expected {shape} (None = any)")
+                raise ValueError(f"{name}: {key} has shape {arr.shape}, expected {shape} (None = any)")
+            if dtype is not None and arr.dtype != dtype:
+                raise ValueError(f"{name}: {key} must be {np.dtype(dtype)}, got {arr.dtype}")
             return arr
 
+        names = [str(n) for n in read("def_names", (None,))]
+        if names.count(PRIMARY_DEFINITION) != 1:
+            raise ValueError(f"{name}: def_names {names} must name the definition {PRIMARY_DEFINITION!r} once")
+        primary = names.index(PRIMARY_DEFINITION)
         for side, H in n_heads.items():
-            mask = read(f"dense_mask_{side}", (len(taus), H, None))
-            if mask.dtype != np.bool_:
-                raise ValueError(f"{path}: dense_mask_{side} must be bool, got {mask.dtype}")
-            out["dense"][side] = torch.from_numpy(mask[taus.index(cfg.eval.dense_primary)].copy())
-            for r in cfg.eval.rrr_ranks:
+            mask = read(f"dense_mask_{side}", (len(names), H, n_neurons), np.bool_)
+            out["dense"][side] = torch.from_numpy(mask[primary].copy())
+            for r in ranks:
                 out["A"][side, r] = torch.from_numpy(read(f"rrr_A_{side}_r{r}", (H, r, d_model)).astype(np.float64))
                 out["V"][side, r] = torch.from_numpy(read(f"rrr_V_{side}_r{r}", (H, d_head, r)).astype(np.float64))
+        if neighbors:
+            nb = {side: read(f"nb_mask_{side}", (None, H, n_neurons), np.bool_) for side, H in n_heads.items()}
+            if nb["q"].shape[0] != nb["k"].shape[0]:
+                raise ValueError(f"{name}: nb_mask_q holds {nb['q'].shape[0]} draws, nb_mask_k {nb['k'].shape[0]}")
+            out["nb"] = {side: torch.from_numpy(arr.copy()) for side, arr in nb.items()}
+            out["nb_unmatched"] = {side: out["dense"][side].any(1)[None, :] & ~out["nb"][side].any(2)
+                                   for side in n_heads}
     return out
+
+
+def _decomposition_problem(sess: Session, seed: int, arm: str, weights_sha: str | None) -> str | None:
+    """Why the decomposition of (seed, arm), whose NPZ exists, cannot be used; None if it can.
+
+    Its masks index the neurons of the weights it was computed from, so it must be a complete
+    result (the JSON record next to the NPZ, written after it, records the NPZ's SHA-256), of
+    this session's config and token pool (``stale_stamp``), and of the weights that are there
+    now (its ``weights_sha256``; not checked when the weights file is gone)."""
+    paths = sess.paths
+    json_path, npz_path = paths.decompose_json(seed, arm), paths.decompose_npz(seed, arm)
+    if not json_path.exists():
+        return f"{json_path.name} is missing next to {npz_path.name} (an unfinished decomposition)"
+    record = read_json(json_path)
+    for key in ("npz_sha256", "weights_sha256"):
+        if key not in record:
+            return f"{json_path.name} records no {key}"
+    if record["npz_sha256"] != sha256_file(npz_path):
+        return f"{npz_path.name} is not the file {json_path.name} records (an interrupted rerun)"
+    stale = stale_stamp(sess, record)
+    if stale:
+        return f"computed under another config or token pool ({', '.join(stale)} differ)"
+    if weights_sha is not None and record["weights_sha256"] != weights_sha:
+        return "computed from other weights than are there now (weights_sha256 differs)"
+    return None
+
+
+def _decomposition_hashes(paths: RunPaths, seed: int, arm: str) -> dict:
+    """SHA-256 of the decomposition files of (seed, arm) as they are now (None: file absent)."""
+    files = {"json_sha256": paths.decompose_json(seed, arm), "npz_sha256": paths.decompose_npz(seed, arm)}
+    return {key: sha256_file(path) if path.exists() else None for key, path in files.items()}
 
 
 def _input_path(paths: RunPaths, item: dict) -> Path:
     """File of an entry of the ``inputs`` or ``missing`` list."""
     seed, arm = int(item["seed"]), item["arm"]
     return paths.weights(seed, arm) if item["file"] == "weights" else paths.decompose_npz(seed, arm)
-
-
-def _check_block_weights(paths: RunPaths, seed: int, arm: str, weights_sha: str | None) -> None:
-    """The dense masks of a decomposition index the neurons of the weights it was computed
-    from.  The decomposition stage records the SHA-256 of those weights in its JSON
-    (``weights_sha256``); where that record exists it must be the weights file compared here."""
-    json_path = paths.decompose_json(seed, arm)
-    if weights_sha is None or not json_path.exists():
-        return
-    recorded = read_json(json_path).get("weights_sha256")
-    if recorded is not None and recorded != weights_sha:
-        raise RuntimeError(f"the decomposition of seed {seed}, arm {arm} in {json_path} was computed from other "
-                           "weights than are there now; rerun the decomposition")
 
 
 def _changed_inputs(paths: RunPaths, stored: dict) -> list[str]:
@@ -382,6 +583,161 @@ def _changed_inputs(paths: RunPaths, stored: dict) -> list[str]:
     return changed
 
 
+def _rejected_changed(paths: RunPaths, item: dict) -> bool:
+    """Whether a decomposition that could not be used when a stored comparison was written has
+    been rewritten since (its JSON or NPZ has another content now).  One that has been removed
+    since cannot be used now either."""
+    now = _decomposition_hashes(paths, int(item["seed"]), item["arm"])
+    return now["npz_sha256"] is not None and (now["npz_sha256"], now["json_sha256"]) != (
+        item["npz_sha256"], item["json_sha256"])
+
+
+# ---------------------------------------------------------------------------- plan of F
+def _f_plan(cfg: ExperimentCfg, seeds: list[int], weights: dict, blocks: dict, unavailable: dict
+            ) -> tuple[list[dict], list[tuple[tuple, tuple]], list[dict]]:
+    """The comparisons of F for the stage's ``seeds`` (contract 1.3), in the order of axis 0 of
+    ``f_sums``: kinds in the order of ``F_KINDS``; pairs ``s1 < s2`` of the seeds for which the
+    arm is planned, ascending; neighbour draws ascending within a pair; ranks ascending.
+
+    Returns the records (without the values of F), the part keys ``(kind, arm, seed, draw)`` of
+    the two parts of every record, and what was skipped and why: a comparison whose inputs are
+    missing or unusable (``unavailable[(arm, seed, file)]`` holds the reason), neighbour draws
+    beyond what the decompositions hold.  Pairs and seeds for which an arm is not planned are
+    left out silently.  Every record carries ``unmatched_a`` and ``unmatched_b``: for a
+    neighbour draw ``{"q": [heads], "k": [heads]}``, the dense blocks of seed a / seed b without
+    a set in that draw (``nb_unmatched`` of :func:`_load_block`; empty lists: every block of the
+    seed has its set), None for every other kind."""
+    d = cfg.design
+    order = sorted(seeds)
+    path_arms = ({0: d.bias} if d.bias else {}) | {r: d.path[r] for r in sorted(d.path)}
+    records: list[dict] = []
+    keys: list[tuple[tuple, tuple]] = []
+    skipped: list[dict] = []
+
+    def lacking(arm: str, seed: int, block: bool) -> list[str]:
+        why = []
+        if (arm, seed) not in weights:
+            why.append(unavailable.get((arm, seed, "weights"), f"no weights of seed {seed}, arm {arm}"))
+        if block and (arm, seed) not in blocks:
+            why.append(unavailable.get((arm, seed, "decompose_npz"), f"no decomposition of seed {seed}, arm {arm}"))
+        return why
+
+    def entry(kind: str, rank: int | None, draw: int | None, a: tuple, b: tuple) -> dict:
+        return {"kind": kind, "rank": rank, "draw": draw, "arm_a": a[1], "seed_a": a[2], "arm_b": b[1], "seed_b": b[2]}
+
+    def unmatched(part: tuple) -> dict | None:
+        kind, arm, seed, draw = part
+        if kind != "neighbors":
+            return None
+        lacking_set = blocks[arm, seed]["nb_unmatched"]
+        return {side: torch.nonzero(lacking_set[side][draw]).flatten().tolist() for side in ("q", "k")}
+
+    def add(kind: str, rank: int | None, a: tuple, b: tuple, why: list[str], draws: int | None = None) -> None:
+        if why:
+            skipped.append({**entry(kind, rank, None, a, b), "reason": "; ".join(why)})
+            return
+        for i in [None] if draws is None else range(draws):
+            pa, pb = (a, b) if i is None else ((*a[:3], i), (*b[:3], i))
+            records.append({**entry(kind, rank, i, pa, pb), "unmatched_a": unmatched(pa), "unmatched_b": unmatched(pb)})
+            keys.append((pa, pb))
+
+    budget = d.budget
+    budget_pairs = list(itertools.combinations([s for s in order if _planned(cfg, s, budget)], 2)) if budget else []
+    for s1, s2 in budget_pairs:
+        add("block", None, ("block", budget, s1, None), ("block", budget, s2, None),
+            lacking(budget, s1, True) + lacking(budget, s2, True))
+    for s1, s2 in budget_pairs:
+        add("block_full", None, ("full", budget, s1, None), ("full", budget, s2, None),
+            lacking(budget, s1, False) + lacking(budget, s2, False))
+    for s1, s2 in budget_pairs:
+        a, b = ("neighbors", budget, s1, None), ("neighbors", budget, s2, None)
+        why = lacking(budget, s1, True) + lacking(budget, s2, True)
+        held = [] if why else [int(blocks[budget, s]["nb"]["q"].shape[0]) for s in (s1, s2)]
+        draws = min([N_NEIGHBOR_F, *held])
+        if not why and draws < N_NEIGHBOR_F:
+            skipped.append({**entry("neighbors", None, None, a, b),
+                            "reason": f"the decompositions hold {held[0]} and {held[1]} neighbour draws: F for the "
+                                      f"first {draws} of {N_NEIGHBOR_F}"})
+        add("neighbors", None, a, b, why, draws=draws)
+    for kind, part in (("path", "path"), ("path_full", "full")):
+        for r, arm in path_arms.items():
+            for s1, s2 in itertools.combinations([s for s in order if _planned(cfg, s, arm)], 2):
+                add(kind, r, (part, arm, s1, None), (part, arm, s2, None),
+                    lacking(arm, s1, False) + lacking(arm, s2, False))
+    if budget:
+        for r, arm in path_arms.items():
+            for s in order:
+                if _planned(cfg, s, budget) and _planned(cfg, s, arm):
+                    add("block_vs_path", r, ("block", budget, s, None), ("path", arm, s, None),
+                        lacking(budget, s, True) + lacking(arm, s, False))
+    return records, keys, skipped
+
+
+@dataclass
+class _FStep:
+    """One step of the per-document schedule of F: the parts to compute (keys), the comparisons
+    to evaluate (indices into the comparison list), the parts to release afterwards."""
+
+    compute: list[tuple]
+    compare: list[int]
+    release: list[tuple]
+
+
+def _f_schedule(records: list[dict], keys: list[tuple[tuple, tuple]]) -> list[_FStep]:
+    """The order in which the parts of F are computed on a document, kind by kind, so that at
+    most two parts per seed are held at a time: the block parts first (they stay until the path
+    parts of every rank have been compared with them in ``block_vs_path``), then the full maps of
+    the budget arm, every neighbour draw, every rank's path parts, and every rank's full maps of
+    the path arm.  A part is computed once per document."""
+
+    def select(kind: str, **match) -> list[int]:
+        return [i for i, r in enumerate(records) if r["kind"] == kind and all(r[k] == v for k, v in match.items())]
+
+    def parts(indices: list[int], which: tuple[int, ...] = (0, 1)) -> list[tuple]:
+        return list(dict.fromkeys(keys[i][j] for i in indices for j in which))
+
+    steps: list[_FStep] = []
+    block_parts = list(dict.fromkeys(parts(select("block")) + parts(select("block_vs_path"), (0,))))
+    steps.append(_FStep(block_parts, select("block"), []))
+    groups = [select("block_full")] + [select("neighbors", draw=i) for i in
+                                       sorted({r["draw"] for r in records if r["kind"] == "neighbors"})]
+    for group in groups:
+        steps.append(_FStep(parts(group), group, parts(group)))
+    ranks = sorted({r["rank"] for r in records if r["kind"] in ("path", "path_full", "block_vs_path")})
+    for rank in ranks:
+        path, versus = select("path", rank=rank), select("block_vs_path", rank=rank)
+        held = list(dict.fromkeys(parts(path) + parts(versus, (1,))))
+        steps.append(_FStep(held, path + versus, held))
+    steps.append(_FStep([], [], block_parts))
+    for rank in ranks:
+        group = select("path_full", rank=rank)
+        steps.append(_FStep(parts(group), group, parts(group)))
+    return [step for step in steps if step.compute or step.compare or step.release]
+
+
+def _f_part(pattern: PatternWeights, adapter: AttentionAdapter, x: torch.Tensor, key: tuple, weights: dict,
+            masks: dict, min_query_pos: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The part ``key`` = ``(kind, arm, seed, draw)`` on one document: its contribution
+    (:func:`part_scores`; block and neighbour parts with their neuron sets ``masks``) centred and
+    weighted with the pattern (``PatternWeights.centred``, float64 ``[1, Hq, T, T]``), and its
+    sums of squares ``[1, 2]`` (:func:`split_dot`)."""
+    kind, arm, seed, _ = key
+    folded = weights[arm, seed]
+    if kind in ("full", "path"):
+        u = pattern.centred(part_scores(adapter, folded, x, kind))
+    else:
+        u = pattern.centred(part_scores(adapter, folded, x, "neurons", *masks[key]))
+    return u, split_dot(u, u, min_query_pos)
+
+
+def _f_compare(held: dict, keys: tuple[tuple, tuple], min_query_pos: int) -> np.ndarray:
+    """The sums ``[3, 2]`` (xy, xx, yy by query split) of one comparison on one document from
+    the parts it compares (``held``: part key -> output of :func:`_f_part`)."""
+    (u_a, sq_a), (u_b, sq_b) = held[keys[0]], held[keys[1]]
+    return torch.cat([split_dot(u_a, u_b, min_query_pos), sq_a, sq_b]).cpu().numpy()
+
+
+# ---------------------------------------------------------------------------- the model pass
 @dataclass
 class _Entity:
     """One arm of one seed in the role "its dense part is ..." for the function comparison."""
@@ -414,14 +770,27 @@ class _NeuronPair:
     corr: dict[str, ActivationCorrelation]
 
 
+@dataclass
+class _FJob:
+    """The function comparison F of one stage: part keys of every comparison, the schedule,
+    the neuron sets of the block and neighbour parts, and the sums ``[n_cmp, 3, 2, n_docs]``."""
+
+    keys: list[tuple[tuple, tuple]]
+    steps: list[_FStep]
+    masks: dict[tuple, tuple[torch.Tensor, torch.Tensor]]
+    sums: np.ndarray
+
+
 @torch.no_grad()
 def _model_pass(sess: Session, ids: torch.Tensor, entities: list[_Entity], map_pairs: list[_MapPair],
-                neuron_pairs: list[_NeuronPair], weights: dict[tuple[str, int], FoldedQK]) -> None:
+                neuron_pairs: list[_NeuronPair], weights: dict[tuple[str, int], FoldedQK], f_job: _FJob) -> None:
     """One document at a time: dense-part maps of every entity, their products for every pair
-    of entities, and the activation moments for the neuron matching.
+    of entities, the activation moments for the neuron matching, and the sums of F.
 
     Memory per document: one centred map ``[T - min_query_pos, Hq, T]`` float32 per entity
-    (64 MB at 16 heads x 1,024 tokens) plus four transient maps of that size."""
+    (64 MB at 16 heads x 1,024 tokens) plus four transient maps of that size; then, for F, the
+    native pattern and its square root (float64) and at most two weighted maps ``[Hq, T, T]``
+    float64 per seed (:func:`_f_schedule`) plus about four transient maps."""
     adapter, dev = sess.adapter, sess.device
     mq = sess.cfg.eval.link_min_query_pos
     f64 = torch.float64
@@ -446,22 +815,75 @@ def _model_pass(sess: Session, ids: torch.Tensor, entities: list[_Entity], map_p
                     acts[key] = {side: weights[key].side(side).forward_parts(x)[0][0].double() for side in "qk"}
             for side in "qk":
                 pair.corr[side].update(acts[pair.arm, pair.seed_a][side], acts[pair.arm, pair.seed_b][side])
+        del acts
+        if f_job.steps:
+            pattern = PatternWeights(native_pattern(adapter, x))
+            held: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}  # the only references to the parts
+            for step in f_job.steps:
+                for key in step.compute:
+                    held[key] = _f_part(pattern, adapter, x, key, weights, f_job.masks, mq)
+                for j in step.compare:
+                    f_job.sums[j, :, :, i] = _f_compare(held, f_job.keys[j], mq)
+                for key in step.release:
+                    del held[key]
+            if held:
+                raise RuntimeError(f"the schedule of F left parts behind: {sorted(held)}")
+            del pattern
         if (i + 1) % 8 == 0 or i + 1 == ids.shape[0]:
             log(f"compare: {i + 1}/{ids.shape[0]} documents")
 
 
 # ---------------------------------------------------------------------------- stage
+def _stage_summary(record: dict, paths: RunPaths, skipped: bool) -> dict:
+    """What :func:`run_comparison` returns, from the stored JSON."""
+    return {"skipped": skipped, "compare_json": str(paths.compare_json), "compare_npz": str(paths.compare_npz),
+            "seeds": record["seeds"], "n_records": record["n_records"],
+            "n_f_comparisons": len(record["f_comparisons"]), "missing": record["missing"],
+            "rejected": record["rejected"], "f_skipped": record["f_skipped"]}
+
+
 def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = False) -> dict:
-    """Compare dense blocks, dense paths and neurons across arms and seeds.
+    """Compare dense blocks, dense paths and neurons across arms and seeds: the function
+    comparison F of the preregistration and the reported extras.
 
-    Arms from the config: budget arms (``budget_from``), path arms (``dense_rank > 0``),
-    bias-only arms (``static_bias`` without a low-rank map); neuron stability uses the first arm
-    with a per-neuron cap and the first budget arm.  Weights or decomposition files that do not
-    exist are listed under ``missing`` and everything that needs them is left out.
+    Inputs.  Weights of the arms named below and the decomposition files of the budget arms,
+    for the (seed, arm) pairs that the config plans (``ExperimentCfg.planned``; a pair that is
+    not planned is left out silently).  A planned file that does not exist is listed under
+    ``missing``.  A decomposition that exists but cannot be used is listed under ``rejected``
+    with the reason (:func:`_decomposition_problem`: no JSON record next to the NPZ, an NPZ that
+    is not the one the record names, another config or token pool, other weights; or an NPZ that
+    is not in the layout :func:`_load_block` reads, e.g. one written by another version of the
+    decomposition stage); its masks are never guessed.  Everything that needs a missing or
+    rejected file is left out, everything else is computed.
 
-    Record kinds (``side`` q / k, or ``both`` for score maps).  A head is "empty" for an entity
-    if it has nothing to compare: no reading / writing direction that reads anything (e.g. a
-    block without dense neurons), an identically zero dense-part map, no neuron that fires.
+    The function comparison F (module docstring; contract 1.3), on the first
+    ``eval.block_docs`` evaluation documents, window offset 0.  The budget arm is
+    ``design.budget``; the path arm of rank r is ``design.bias`` for r = 0 and
+    ``design.path[r]`` otherwise.  Comparisons (``kind``: part a, part b):
+
+        block          block, budget arm, s1          block, budget arm, s2         every pair s1 < s2
+        block_full     full, budget arm, s1           full, budget arm, s2          every pair
+        neighbors      neighbors i, s1                neighbors i, s2               every pair, every
+                                                                                    i < min(10, n_draws)
+        path           path, path arm of rank r, s1   the same arm, s2              every rank, every pair
+        path_full      full, path arm of rank r, s1   the same arm, s2              every rank, every pair
+        block_vs_path  block, budget arm, s           path, path arm of rank r, s   every rank, every seed
+
+    Pairs are formed from the seeds for which the arm is planned (in ``block_vs_path`` both
+    arms), ``s1 < s2`` by value whatever the order of the config.  The block and the neighbour
+    draws use the masks ``dense_mask_{q,k}`` (primary definition) and ``nb_mask_{q,k}[i]`` of
+    the decomposition of the budget arm in that seed.  ``n_draws`` is the smaller number of
+    draws of the two decompositions.  A dense block without a set in draw i (an empty set in the
+    file) has no part in that draw, so that draw's F leaves it out; the record names such blocks
+    (``unmatched_a``, ``unmatched_b``).  A draw without any set (every block unmatched, or no
+    dense block at all) is an empty part: F NaN.
+
+    Extras (record kinds; ``side`` q / k, or ``both`` for score maps).  Arms from the config:
+    budget arms (``budget_from``), path arms (``dense_rank > 0``), bias-only arms
+    (``static_bias`` without a low-rank map); neuron stability uses the first arm with a
+    per-neuron cap and the first budget arm.  A head is "empty" for an entity if it has nothing
+    to compare: no reading / writing direction that reads anything (e.g. a block without dense
+    neurons), an identically zero dense-part map, no neuron that fires.
 
     ``read_block_path``    within a seed, reading directions of a block at rank r against
                            ``dp_A`` of the path arm of that rank (:func:`read_similarity`; 0 if
@@ -485,51 +907,71 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
                            of the same head in the other seed exceeds 0.7 (no null; 0 if the
                            neurons of only one seed fire in the head, NaN if none fires).
 
-    Writes ``sess.paths.compare_npz``: ``sim`` float32 ``[n_records, Hq, Hq]`` (the
-    head-by-head matrix of every record, NaN padded), ``record_empty_a`` / ``record_empty_b``
+    Writes ``sess.paths.compare_npz``: ``f_sums`` float64 ``[n_cmp, 3, 2, n_docs]`` (axis 1 =
+    xy, xx, yy; axis 2 = queries ``t < link_min_query_pos``, ``t >=`` it; axis 3 = documents in
+    the order of ``pool.eval_docs``), ``sim`` float32 ``[n_records, Hq, Hq]`` (the head-by-head
+    matrix of every record of the extras, NaN padded), ``record_empty_a`` / ``record_empty_b``
     bool ``[n_records, Hq]`` (empty heads, False padded) with the identifying ``record_*``
     arrays, and ``entity_*`` arrays; then ``sess.paths.compare_json``: stamp, settings,
     ``seeds``, ``inputs`` (SHA-256 of every weights and decomposition file read) and
-    ``xstats_sha256``, ``missing``, ``entities`` (per function entity and query head:
-    ``r2_dist`` of its dense-part map, ``cov_share`` = ``sum(c_part * c_full) / sum(c_full^2)``
-    (NaN where the entity has no dense part), dense-neuron counts of a block), ``records``
-    (see :func:`comparison_record`), ``summary`` (matched values against the pooled null of
-    the records with the same kind, side, rank and arms ``arm_a``, ``arm_b``, with the summed
+    ``xstats_sha256``, ``missing``, ``rejected`` (seed, arm, file, reason and the SHA-256 of the
+    decomposition's JSON and NPZ), ``f_docs`` (documents of F), ``f_comparisons`` (one record per
+    entry of axis 0 of ``f_sums``: ``kind``, ``rank`` (null for the block kinds), ``draw``
+    (neighbour draw; null otherwise), ``arm_a``, ``seed_a``, ``arm_b``, ``seed_b``, ``f`` (F over
+    all documents and query positions, :func:`f_value`; NaN if a sum of squares is 0),
+    ``f_early`` and ``f_late`` (the same for ``t < link_min_query_pos`` and ``t >=`` it),
+    ``unmatched_a`` and ``unmatched_b`` (neighbour draws: ``{"q": [heads], "k": [heads]}``, the
+    dense blocks of seed a / seed b without a set in the draw, empty lists if every block of
+    that seed has its set; null for every other kind)),
+    ``f_skipped`` (comparisons of the table above that the inputs do not allow, and neighbour
+    draws beyond what the decompositions hold: kind, rank, draw (null), arms, seeds, reason),
+    ``entities`` (per function entity of the extras and query head: ``r2_dist`` of its
+    dense-part map, ``cov_share`` = ``sum(c_part * c_full) / sum(c_full^2)`` (NaN where the
+    entity has no dense part), dense-neuron counts of a block), ``records`` (see
+    :func:`comparison_record`), ``summary`` (matched values against the pooled null of the
+    records with the same kind, side, rank and arms ``arm_a``, ``arm_b``, with the summed
     ``n_one_empty`` and ``n_both_empty``), ``n_records`` per kind and ``compare_npz_sha256``.
     The JSON marks a complete result: it is removed before a new NPZ is written.
 
-    Seeds are taken in the order of the config, whatever the order of ``seeds``.  The function
-    pass needs ``block_docs`` evaluation windows (a ``ValueError`` if the token pool holds
-    fewer).  Existing outputs are returned unchanged unless ``force`` -- but only if they were
-    computed for this session's config and token pool, on ``block_docs`` documents, from the
-    input files that are there now (a file that was removed since does not count) and the NPZ
-    next to them is the one the JSON records (where it records one); otherwise a
-    ``RuntimeError`` asks for ``force=True``.
-    Without ``force`` they are recomputed if they do not cover the requested seeds or if an
-    input that was missing when they were written exists now; such a recomputation keeps the
-    seeds the stored comparison already covers and is refused (``RuntimeError``) if it would
-    drop comparisons because files they were computed from are gone.  ``force`` computes
-    exactly the requested seeds from what is there.  Memory of the model pass grows with the
-    number of function entities (see :func:`_model_pass`)."""
+    Seeds are taken in the order of the config, whatever the order of ``seeds``.  The model pass
+    needs ``block_docs`` evaluation windows (a ``ValueError`` if the token pool holds fewer).
+    Existing outputs are returned unchanged unless ``force`` -- but only if they were computed
+    for this session's config and token pool, on ``block_docs`` documents, by a version of this
+    stage that computes F, from the input files that are there now (a file that was removed
+    since does not count) and the NPZ next to them is the one the JSON records (where it records
+    one); otherwise a ``RuntimeError`` asks for ``force=True``.  Without ``force`` they are
+    recomputed if they do not cover the requested seeds, if an input that was missing when they
+    were written exists now, or if a decomposition that was rejected has been rewritten since;
+    such a recomputation keeps the seeds the stored comparison already covers and is refused
+    (``RuntimeError``) if it would drop comparisons because files they were computed from are
+    gone.  ``force`` computes exactly the requested seeds from what is there.  Memory of the
+    model pass: see :func:`_model_pass`.
+
+    Returns ``skipped``, the two file paths, ``seeds``, ``n_records`` per kind of the extras,
+    ``n_f_comparisons``, ``missing``, ``rejected`` and ``f_skipped``."""
     cfg, paths = sess.cfg, sess.paths
     seeds = list(cfg.seeds) if seeds is None else [int(s) for s in seeds]
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError(f"seeds must be a non-empty list of distinct seeds, got {seeds}")
     if paths.compare_json.exists() and paths.compare_npz.exists() and not force:
         old = read_json(paths.compare_json)
-        problems = [f"{item} differs" for item in stale_stamp(sess, old) + _changed_inputs(paths, old)]
-        if old["function_pass"]["n_docs"] != cfg.eval.block_docs:
-            problems.append(f"function pass on {old['function_pass']['n_docs']} documents instead of block_docs "
-                            f"{cfg.eval.block_docs}")
-        if old.get("compare_npz_sha256") not in (None, sha256_file(paths.compare_npz)):
-            problems.append(f"{paths.compare_npz.name} is not the file {paths.compare_json.name} was written with")
+        problems = [f"{item} differs" for item in stale_stamp(sess, old)]
+        if "f_comparisons" not in old or "rejected" not in old:
+            problems.append("it was written by a version of this stage without the function comparison F")
+        else:
+            problems += [f"{item} differs" for item in _changed_inputs(paths, old)]
+            if old["function_pass"]["n_docs"] != cfg.eval.block_docs:
+                problems.append(f"function pass on {old['function_pass']['n_docs']} documents instead of block_docs "
+                                f"{cfg.eval.block_docs}")
+            if old.get("compare_npz_sha256") not in (None, sha256_file(paths.compare_npz)):
+                problems.append(f"{paths.compare_npz.name} is not the file {paths.compare_json.name} was written with")
         if problems:
             raise RuntimeError(f"the comparison in {paths.compare_json} does not stand for the inputs that are there "
                                f"now ({'; '.join(problems)}); rerun with force=True")
         appeared = [item for item in old["missing"] if _input_path(paths, item).exists()]
-        if set(seeds) <= set(old["seeds"]) and not appeared:
-            return {"skipped": True, "compare_json": str(paths.compare_json), "compare_npz": str(paths.compare_npz),
-                    "seeds": old["seeds"], "n_records": old["n_records"], "missing": old["missing"]}
+        redone = [item for item in old["rejected"] if _rejected_changed(paths, item)]
+        if set(seeds) <= set(old["seeds"]) and not appeared and not redone:
+            return _stage_summary(old, paths, skipped=True)
         gone = [item for item in old["inputs"] if not _input_path(paths, item).exists()]
         if gone:
             raise RuntimeError(
@@ -538,7 +980,8 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
                 f"{gone[0]['seed']}, arm {gone[0]['arm']}): recomputing would drop their comparisons; rerun with "
                 "force=True to do that")
         log(f"compare: stored comparison (seeds {old['seeds']}) is out of date: seeds {seeds} requested, "
-            f"{len(appeared)} inputs appeared; recomputing for all of these seeds")
+            f"{len(appeared)} inputs appeared, {len(redone)} rejected decompositions rewritten; recomputing for all "
+            "of these seeds")
         seeds = [*old["seeds"], *seeds]
     seeds = [s for s in cfg.seeds if s in seeds] + sorted(set(seeds) - set(cfg.seeds))
     if sess.model is None or sess.adapter is None or sess.pool is None:
@@ -561,12 +1004,18 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
     # ------------------------------------------------------------------ inputs
     inputs: list[dict] = []
     missing: list[dict] = []
+    rejected: list[dict] = []
+    unavailable: dict[tuple[str, int, str], str] = {}  # (arm, seed, file) -> why it cannot be used
     weights: dict[tuple[str, int], FoldedQK] = {}
     weights_sha: dict[tuple[str, int], str] = {}
     blocks: dict[tuple[str, int], dict] = {}
+    design_arms = [cfg.design.budget, cfg.design.bias, *cfg.design.path.values()]
     needed = {a.name: a for a in budget_arms + path_arms + bias_arms + stability_arms}
+    needed.update({name: cfg.arm(name) for name in design_arms if name and name not in needed})
     for seed in seeds:
         for name, spec in needed.items():
+            if not _planned(cfg, seed, name):
+                continue
             path = paths.weights(seed, name)
             if path.exists():
                 weights_sha[name, seed] = sha256_file(path)
@@ -575,18 +1024,32 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
                 _check_weights(weights[name, seed], spec, g, seed)
             else:
                 missing.append({"seed": seed, "arm": name, "file": "weights"})
+                unavailable[name, seed, "weights"] = f"weights of seed {seed}, arm {name} missing"
         for arm in budget_arms:
+            if not _planned(cfg, seed, arm.name):
+                continue
             path = paths.decompose_npz(seed, arm.name)
-            if path.exists():
-                inputs.append({"seed": seed, "arm": arm.name, "file": "decompose_npz", "sha256": sha256_file(path)})
-                blocks[arm.name, seed] = _load_block(path, cfg, n_heads, g.d_model, g.d_head)
-                for side, dense in blocks[arm.name, seed]["dense"].items():
-                    if dense.shape[1] != 2 * g.d_head + arm.extra_neurons:
-                        raise ValueError(f"{path}: dense_mask_{side} covers {dense.shape[1]} neurons, arm {arm.name} "
-                                         f"has {2 * g.d_head + arm.extra_neurons}")
-                _check_block_weights(paths, seed, arm.name, weights_sha.get((arm.name, seed)))
-            else:
+            if not path.exists():
                 missing.append({"seed": seed, "arm": arm.name, "file": "decompose_npz"})
+                unavailable[arm.name, seed, "decompose_npz"] = f"decomposition of seed {seed}, arm {arm.name} missing"
+                continue
+            problem = _decomposition_problem(sess, seed, arm.name, weights_sha.get((arm.name, seed)))
+            if problem is None:
+                try:
+                    block = _load_block(path, n_heads, 2 * g.d_head + arm.extra_neurons, g.d_model, g.d_head,
+                                        cfg.eval.rrr_ranks, neighbors=arm.name == cfg.design.budget)
+                except (KeyError, ValueError) as err:
+                    text = err.args[0] if err.args else repr(err)  # str() of a KeyError quotes its message
+                    problem = f"not in the layout this stage reads: {text}"
+            if problem is not None:
+                rejected.append({"seed": seed, "arm": arm.name, "file": "decompose_npz", "reason": problem,
+                                 **_decomposition_hashes(paths, seed, arm.name)})
+                unavailable[arm.name, seed, "decompose_npz"] = \
+                    f"decomposition of seed {seed}, arm {arm.name} unusable: {problem}"
+                log(f"compare: the decomposition of seed {seed}, arm {arm.name} is not used: {problem}")
+                continue
+            inputs.append({"seed": seed, "arm": arm.name, "file": "decompose_npz", "sha256": sha256_file(path)})
+            blocks[arm.name, seed] = block
 
     records: list[dict] = []
     sims: list[np.ndarray] = []
@@ -655,7 +1118,7 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
         add("write_block_path", side, r, arm_a, seed_a, arm_b, seed_b, read_similarity_matrix(V, B, eye_head),
             empty_sets(V, eye_head), empty_sets(B, eye_head))
 
-    # ------------------------------------------------------------------ (2) function, (3) neurons
+    # ------------------------------------------------------------------ (2) function, (3) neurons, (5) F
     T, mq = int(ids.shape[1]), cfg.eval.link_min_query_pos
     f64 = {"dtype": torch.float64, "device": dev}
     entities: list[_Entity] = []
@@ -687,9 +1150,24 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
                 n_neurons = 2 * g.d_head + arm.extra_neurons
                 neuron_pairs.append(_NeuronPair(arm.name, s1, s2, {
                     side: ActivationCorrelation(n_heads[side], n_neurons, n_neurons, dev) for side in "qk"}))
-    if entities or neuron_pairs:
-        with exact_matmul():
-            _model_pass(sess, ids, entities, map_pairs, neuron_pairs, weights)
+    f_records, f_keys, f_skipped = _f_plan(cfg, seeds, weights, blocks, unavailable)
+    partial = sorted({(rec[f"seed_{x}"], rec["draw"]) for rec in f_records if rec["kind"] == "neighbors"
+                      for x in "ab" if rec[f"unmatched_{x}"]["q"] or rec[f"unmatched_{x}"]["k"]})
+    if partial:
+        log(f"compare: neighbour draws (seed, draw) {partial} have dense blocks without a set; their F leaves those "
+            "blocks out (unmatched_a, unmatched_b in f_comparisons)")
+    f_masks: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+    for key in dict.fromkeys(k for pair in f_keys for k in pair):
+        kind, arm, seed, draw = key
+        if kind == "block":
+            f_masks[key] = tuple(blocks[arm, seed]["dense"][side].to(dev) for side in "qk")
+        elif kind == "neighbors":
+            f_masks[key] = tuple(blocks[arm, seed]["nb"][side][draw].to(dev) for side in "qk")
+    f_job = _FJob(f_keys, _f_schedule(f_records, f_keys), f_masks,
+                  np.zeros((len(f_records), len(F_SUM_NAMES), len(F_SPLIT_NAMES), int(ids.shape[0])), dtype=np.float64))
+    if entities or neuron_pairs or f_records:
+        with measurement_mode():
+            _model_pass(sess, ids, entities, map_pairs, neuron_pairs, weights, f_job)
 
     nan = float("nan")
     entity_rows = []
@@ -723,12 +1201,15 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
             extra = {"threshold": MATCH_CORR, "n_tokens": acc.n,
                      **{key: value for key, value in stats.items() if key not in ("matched_head", "dense")},
                      "dense": stats["dense"] if have_masks else
-                     {"skipped": "decomposition file missing" if is_budget else "not a budget arm"}}
+                     {"skipped": "no usable decomposition (see missing, rejected)" if is_budget else
+                      "not a budget arm"}}
             H = n_heads[side]
             sim = torch.full((H, H), nan, dtype=torch.float64)
             sim[torch.arange(H), torch.arange(H)] = stats["matched_head"].cpu()
             add("neuron_match", side, None, pair.arm, pair.seed_a, pair.arm, pair.seed_b, sim,
                 (acc.fire_a == 0).all(1), (acc.fire_b == 0).all(1), extra)
+    f_comparisons = [{**rec, "f": f_value(f_job.sums[j]), "f_early": f_value(f_job.sums[j, :, 0]),
+                      "f_late": f_value(f_job.sums[j, :, 1])} for j, rec in enumerate(f_records)]
 
     # ------------------------------------------------------------------ outputs
     sim_all = np.full((len(records), g.n_q_heads, g.n_q_heads), np.nan, dtype=np.float32)
@@ -747,7 +1228,7 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
     n_records = dict(sorted(Counter(rec["kind"] for rec in records).items()))
     paths.compare_json.unlink(missing_ok=True)
     atomic_save_npz(
-        paths.compare_npz, sim=sim_all, record_empty_a=empty_all[0], record_empty_b=empty_all[1],
+        paths.compare_npz, f_sums=f_job.sums, sim=sim_all, record_empty_a=empty_all[0], record_empty_b=empty_all[1],
         record_kind=np.array([rec["kind"] for rec in records], dtype=str),
         record_side=np.array([rec["side"] for rec in records], dtype=str),
         record_rank=np.array([-1 if rec["rank"] is None else rec["rank"] for rec in records], dtype=np.int16),
@@ -769,9 +1250,9 @@ def run_comparison(sess: Session, seeds: list[int] | None = None, force: bool = 
                  "bias_only": [a.name for a in bias_arms], "neuron_stability": [a.name for a in stability_arms]},
         "function_pass": {"n_docs": int(ids.shape[0]), "seq_len": T, "window_offset": 0, "min_query_pos": mq,
                           "fold_rule": FOLD_RULE, "n_entities": len(entities)},
-        "inputs": inputs, "xstats_sha256": xstats_sha, "missing": missing, "no_common_rank": no_common_rank,
-        "entities": entity_rows, "records": records,
+        "inputs": inputs, "xstats_sha256": xstats_sha, "missing": missing, "rejected": rejected,
+        "f_docs": int(ids.shape[0]), "f_comparisons": f_comparisons, "f_skipped": f_skipped,
+        "no_common_rank": no_common_rank, "entities": entity_rows, "records": records,
         "summary": summary, "n_records": n_records, "caveats": {"write_block_path": WRITE_CAVEAT},
         "compare_npz_sha256": sha256_file(paths.compare_npz), "timing_s": time.time() - t0})
-    return {"skipped": False, "compare_json": str(paths.compare_json), "compare_npz": str(paths.compare_npz),
-            "seeds": seeds, "n_records": n_records, "missing": missing}
+    return _stage_summary(read_json(paths.compare_json), paths, skipped=False)

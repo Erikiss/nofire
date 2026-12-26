@@ -17,8 +17,10 @@ import pytest
 import yaml
 
 from dauerfeuer import data as D
+from dauerfeuer import endpoints, gates, pilot
 from dauerfeuer.cli import resolve_config
-from dauerfeuer.config import DataCfg, DesignCfg, EvalCfg, ExperimentCfg, TrainCfg, load_config
+from dauerfeuer.config import (DESIGN_RANKS, ConfigError, DataCfg, DesignCfg, EvalCfg, ExperimentCfg, PilotCfg,
+                               TrainCfg, config_to_dict, load_config)
 from dauerfeuer.neurons import QKSide
 from dauerfeuer.session import data_tag
 from dauerfeuer.train import total_steps
@@ -28,13 +30,18 @@ DOCS = Path(__file__).resolve().parent.parent / "docs"
 NAMES = {  # file -> experiment name
     "smoke_pythia70m.yaml": "smoke_pythia70m",
     "pythia410m_core.yaml": "pythia410m_core",
-    "pythia410m_pilot.yaml": "pythia410m_pilot",
     "pythia410m_characterize.yaml": "pythia410m_characterize",
     "pythia410m_checkpoints.yaml": "pythia410m_ckpt_step10000",
     "qwen3_calibration.yaml": "qwen3_calibration",
+    "qwen3_arm2.yaml": "qwen3_arm2",
 }
-PYTHIA410M = ["pythia410m_core.yaml", "pythia410m_pilot.yaml", "pythia410m_characterize.yaml",
-              "pythia410m_checkpoints.yaml"]
+PYTHIA410M = ["pythia410m_core.yaml", "pythia410m_characterize.yaml", "pythia410m_checkpoints.yaml"]
+QWEN3 = ["qwen3_calibration.yaml", "qwen3_arm2.yaml"]
+REVISIONS = {  # model -> commit of branch main, pinned in the configs (VERIFIED on the hub)
+    "EleutherAI/pythia-410m": "9879c9b5f8bea9051dcb0e68dff21493d67e9d4f",
+    "EleutherAI/pythia-70m": "a39f36b100fe8a5377810d56c3f4789b9c53ac42",
+    "Qwen/Qwen3-1.7B": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+}
 DATASET = "monology/pile-uncopyrighted"
 DATASET_REVISION = "3be90335b66f24456a5d6659d9c8d208c0357119"
 FILE_FACTS = {  # size in bytes and sha256, as the hub reports them for the pinned revision
@@ -48,8 +55,8 @@ FULL_DATA = dict(dataset=DATASET, train_files=["val.jsonl.zst"], eval_files=["te
 
 # an arm without any option: 2 x d_head ReLU neurons, ICA start at the 7 % quantile, key pinning
 PLAIN = dict(activation="relu", extra_neurons=0, init="ica_quantile", rate_cap=0.07, budget_from=None,
-             static_bias=False, dense_rank=0, k_pin=True, q_pin=False, init_rate=None, budget_ramp_frac=0.0,
-             lr_scale=1.0, cap_coef=None)
+             budget_mode="equal", static_bias=False, dense_rank=0, k_pin=True, q_pin=False, init_rate=None,
+             budget_ramp_frac=0.0, lr_scale=1.0, cap_coef=None, seeds=None)
 CORE = [  # (name, what differs from PLAIN, role)
     ("A1", {}, "Arm 1: per-neuron cap 7 % (source recipe)"),
     ("A3", dict(static_bias=True), "Arm 3: cap + static bias in q and k"),
@@ -64,7 +71,7 @@ CORE = [  # (name, what differs from PLAIN, role)
     ("K8", dict(extra_neurons=9), "capacity control for rank 8 (+9 neurons)"),
     ("A1c5", dict(rate_cap=0.05), "threshold control: per-neuron cap 5 %"),
     ("LIN", dict(activation="identity", init="random", rate_cap=None), "known answer: linear refit without ReLU"),
-    ("A2", dict(rate_cap=None, budget_from="A1"), "Arm 2: budget cap (mean rate per head and side <= Arm 1)"),
+    ("A2", dict(rate_cap=None, budget_from="A1"), "Arm 2: budget cap (mean rate per head and side held at Arm 1's)"),
     ("A2c5", dict(rate_cap=None, budget_from="A1c5", init_rate=0.05), "threshold control: budget from the 5 % arm"),
     ("A2dense", dict(rate_cap=None, budget_from="A1", init="ica_identity", budget_ramp_frac=0.3),
      "hysteresis control: budget arm started dense"),
@@ -136,7 +143,7 @@ def _check_types(value, hint, where: str) -> None:
 
 # ---------------------------------------------------------------------------- all files
 def test_the_expected_config_files_exist():
-    assert set(NAMES) <= {p.name for p in CONFIGS.glob("*.yaml")}
+    assert set(NAMES) == {p.name for p in CONFIGS.glob("*.yaml")}  # the pilot has no config file of its own
 
 
 @pytest.mark.parametrize("path", sorted(CONFIGS.glob("*.yaml")), ids=lambda p: p.name)
@@ -166,6 +173,14 @@ def test_every_config_loads_validates_and_is_consistent(path):
     assert max(ev.block_docs, ev.char_docs, ev.batch_docs, *ev.noise_batch_sizes) <= data.eval_docs
     assert ev.neighbor_sets_logits <= ev.neighbor_sets
     assert all(a.rate_cap in (None, 0.05, 0.07) for a in cfg.arms)
+    # the model is pinned to a commit, except in the template of the training checkpoints
+    if path.name != "pythia410m_checkpoints.yaml":
+        assert cfg.model.revision == REVISIONS[cfg.model.name]
+    # learning-rate factor and hinge coefficient come from a pilot, never from the file
+    if cfg.pilot is not None:
+        assert all(a.lr_scale == 1.0 and a.cap_coef is None for a in cfg.arms)
+        if cfg.pilot.source is None:
+            assert cfg.pilot.seed == 100 and cfg.pilot.seed not in cfg.seeds and cfg.design.cap is not None
 
 
 def _headings(doc: Path) -> set[str]:
@@ -209,9 +224,10 @@ def test_citations_of_the_design_documents_name_sections_that_exist():
                 cited.append((path.name, match.group(1), title))
     assert {("pythia410m_core.yaml", "entscheidungen", "Das Rezept: übernommen, offen, gefüllt"),
             ("pythia410m_core.yaml", "praeregistrierung", "Primäre Endpunkte und Bedingungen"),
+            ("pythia410m_core.yaml", "praeregistrierung", "Pilot und Kalibrierung"),
             ("pythia410m_characterize.yaml", "praeregistrierung", "Wahl der Schicht"),
-            ("pythia410m_pilot.yaml", "praeregistrierung", "Pilot und Kalibrierung"),
-            ("qwen3_calibration.yaml", "praeregistrierung", "Explorativ")} <= set(cited)
+            ("qwen3_calibration.yaml", "praeregistrierung", "Pilot und Kalibrierung"),
+            ("qwen3_arm2.yaml", "praeregistrierung", "Explorativ")} <= set(cited)
 
 
 def test_type_check_notices_what_yaml_gets_wrong():
@@ -238,12 +254,16 @@ def test_core_config_holds_the_design():
     assert [a.name for a in cfg.arms_in_phase(1)] == [name for name, _, _ in CORE[:13]]
     assert [a.name for a in cfg.arms_in_phase(2)] == ["A2", "A2c5", "A2dense"]
     assert cfg.seeds == [0, 1, 2]
-    assert dataclasses.asdict(cfg.model) == {"name": "EleutherAI/pythia-410m", "layer": 10, "revision": None}
+    assert dataclasses.asdict(cfg.model) == {"name": "EleutherAI/pythia-410m", "layer": 10,
+                                             "revision": "9879c9b5f8bea9051dcb0e68dff21493d67e9d4f"}
     assert dataclasses.asdict(cfg.data) == FULL_DATA
     # one pass over the pool: 97,656 sequences of 1,024 tokens in 6,103 steps of 16 sequences
     assert cfg.data.train_tokens // cfg.data.seq_len == 97_656
     assert cfg.train.max_steps is None and cfg.train.batch_seqs == 16
     assert _steps(cfg) == 6103
+    # the pilot (docs/praeregistrierung.md, section "Pilot und Kalibrierung"): seed 100, 20 % of the steps
+    assert cfg.pilot == PilotCfg(seed=100, steps=1220, source=None)
+    assert cfg.pilot.steps == int(0.2 * _steps(cfg))
 
     text = (CONFIGS / "pythia410m_core.yaml").read_text(encoding="utf-8")
     assert 'layer: 10  # VERIFIED: chosen by the preregistered rule (docs/praeregistrierung.md, section "Wahl der Schicht"; docs/charakterisierung.md)' in text
@@ -269,7 +289,8 @@ def test_core_config_writes_every_setting_out():
     assert (cfg.train.w_pattern, cfg.train.w_output, cfg.train.log_every) == (1.0, 1.0, 50)
     assert (cfg.eval.link_min_weight, cfg.eval.link_min_query_pos, cfg.eval.link_exclude_key0) == (0.30, 32, True)
     assert (cfg.eval.dense_primary, cfg.eval.dense_thresholds) == (0.20, [0.10, 0.20, 0.50])
-    assert (cfg.eval.rrr_ranks, cfg.eval.bootstrap_reps, cfg.eval.neighbor_sets) == ([1, 2, 4, 8], 10_000, 40)
+    assert (cfg.eval.rrr_ranks, cfg.eval.bootstrap_reps, cfg.eval.neighbor_sets) == ([1, 2, 4, 8], 100_000, 40)
+    assert cfg.eval.bootstrap_reps_median == 10_000
 
 
 def test_core_design_roles():
@@ -277,10 +298,11 @@ def test_core_design_roles():
     assert dataclasses.asdict(cfg.design) == dict(
         cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
         path={1: "A4r1", 2: "A4r2", 4: "A4r4", 8: "A4r8"}, capacity={0: "K0", 1: "K1", 2: "K2", 4: "K4", 8: "K8"},
-        linear="LIN", alt_cap="A1c5", alt_budget="A2c5", pilot_groups={}, reference={},
-        calibration="qwen3_calibration")
+        linear="LIN", alt_cap="A1c5", alt_budget="A2c5", reference={}, calibration="qwen3_calibration",
+        characterization="pythia410m_characterize")
     assert sorted(cfg.design.named_arms()) == sorted(a.name for a in cfg.arms)  # every arm has exactly one role
     assert cfg.design.calibration == _load("qwen3_calibration.yaml").name
+    assert cfg.design.characterization == _load("pythia410m_characterize.yaml").name
     # ranks of the path arms are the ranks of the decomposition
     assert sorted(cfg.design.path) == cfg.eval.rrr_ranks == [1, 2, 4, 8]
 
@@ -329,92 +351,84 @@ def test_capacity_arithmetic_of_pythia410m_by_hand():
     assert all((e - 1) * 1089 < p <= e * 1089 for e, p in zip(extra, [64, 1152, 2240, 4416, 8768]))
 
 
-# ---------------------------------------------------------------------------- the other configs
-def test_pilot_grid():
-    cfg = _load("pythia410m_pilot.yaml")
+# ---------------------------------------------------------------------------- pilot and calibration
+def test_pilot_grid_is_that_of_the_preregistration():
+    """docs/praeregistrierung.md, section "Pilot und Kalibrierung": learning-rate factor 0.3, 1, 3
+    x hinge coefficient 1, 10, 100; at the edge one more column (0.1 or 10) or row (0.1 or
+    1000).  The pilot builds its rounds from the constants of dauerfeuer/gates.py."""
+    assert (gates.GRID_LR, gates.GRID_COEF) == ((0.3, 1.0, 3.0), (1.0, 10.0, 100.0))
+    assert (gates.EXTEND_LR, gates.EXTEND_COEF) == ({0.3: 0.1, 3.0: 10.0}, {1.0: 0.1, 100.0: 1000.0})
+    assert pilot._base_grid(True) == [{"lr_factor": x, "coef": y} for x in (0.3, 1.0, 3.0) for y in (1.0, 10.0, 100.0)]
+    assert pilot._base_grid(False) == [{"lr_factor": x} for x in (0.3, 1.0, 3.0)]
+    # the roles of the main grid: stage 2 adds the path arm of rank 8 and the control with 9 neurons
     core = _load("pythia410m_core.yaml")
-    grid = [(lr, coef) for lr in (0.3, 1.0, 3.0) for coef in (1.0, 10.0, 100.0)]
-    names = ["lr0.3_c1", "lr0.3_c10", "lr0.3_c100", "lr1_c1", "lr1_c10", "lr1_c100", "lr3_c1", "lr3_c10", "lr3_c100"]
-    cap = [{"name": f"P_{n}", **PLAIN, "rate_cap": 0.07, "lr_scale": lr, "cap_coef": coef}
-           for n, (lr, coef) in zip(names, grid)]
-    budget = [{"name": f"B_{n}", **PLAIN, "rate_cap": None, "budget_from": f"P_{n}", "lr_scale": lr, "cap_coef": coef}
-              for n, (lr, coef) in zip(names, grid)]
-    assert _without_role(_arms(cfg)) == cap + budget
-    assert cfg.seeds == [0]
-    # 20 % of one pass of the main grid: 0.2 x 6103 = 1220.6
-    assert cfg.train.max_steps == 1220 == _steps(cfg) == int(0.2 * _steps(core))
-    assert dataclasses.asdict(cfg.train) == {**dataclasses.asdict(core.train), "max_steps": 1220}
-    assert cfg.train.ckpt_every == 500 and cfg.train.log_every == 50
-    assert cfg.eval == core.eval and cfg.model == core.model and cfg.data == core.data
-    assert dataclasses.asdict(cfg.design) == {**dataclasses.asdict(DesignCfg()), "pilot_groups": {
-        "cap": [a["name"] for a in cap], "budget": [a["name"] for a in budget]}}
+    roles = pilot._roles(core)
+    assert {k: getattr(v, "name", v) for k, v in roles.items()} == {
+        "cap": "A1", "budget": "A2", "linear": "LIN", "path": "A4r8", "capacity": "K8", "path_rank": 8}
+    assert roles["capacity"].extra_neurons == 9
+    stage1 = pilot.round_config(core, "s1", [pilot._variant(core.arm("A1"), "cap_l0p3_c1", 0.3, 1.0)], core.pilot.steps)
+    assert (stage1.name, stage1.seeds, stage1.train.max_steps) == ("pythia410m_core__pilot_s1", [100], 1220)
+    assert data_tag(stage1) == data_tag(core) and D.pool_fingerprint(stage1) == D.pool_fingerprint(core)
+
+
+def test_design_ranks_are_those_of_the_analysis():
+    assert DESIGN_RANKS == endpoints.RANKS == (0, 1, 2, 4, 8)
 
 
 def test_qwen_calibration():
+    """docs/praeregistrierung.md, section "Pilot und Kalibrierung": Qwen3-1.7B, layer 12, a pilot
+    of its own with the cap arm only (rules 1 and 4), then one run of Arm 1 (seed 0); compared
+    with Table 7 of the source."""
     cfg = _load("qwen3_calibration.yaml")
     core = _load("pythia410m_core.yaml")
-    assert dataclasses.asdict(cfg.model) == {"name": "Qwen/Qwen3-1.7B", "layer": 12, "revision": None}
+    assert dataclasses.asdict(cfg.model) == {"name": "Qwen/Qwen3-1.7B", "layer": 12,
+                                             "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"}
     assert dataclasses.asdict(cfg.data) == {**FULL_DATA, "separator_token": "<|endoftext|>"}
-    assert cfg.data.eval_docs == 200 and cfg.seeds == [0]
-    assert _without_role(_arms(cfg)) == _without_role([
-        _arm("A1_lr0.3", dict(lr_scale=0.3), "-"), _arm("A1_lr1", dict(lr_scale=1.0), "-"),
-        _arm("A1_lr3", dict(lr_scale=3.0), "-"), _arm("A1c5", dict(rate_cap=0.05), "-"),
-        _arm("LIN", dict(activation="identity", init="random", rate_cap=None), "-"),
-        _arm("A2", dict(rate_cap=None, budget_from="A1_lr1"), "-")])
+    assert cfg.seeds == [0]
+    assert _arms(cfg) == [_arm("A1", {}, "Arm 1 (source recipe): per-neuron cap 7 %")]
     assert dataclasses.asdict(cfg.train) == {**dataclasses.asdict(core.train), "prefix_autocast": "bfloat16"}
     assert cfg.eval == core.eval and cfg.train.ckpt_every == 500 and cfg.train.log_every == 50
     raw = yaml.safe_load((CONFIGS / "qwen3_calibration.yaml").read_text(encoding="utf-8"))
     assert raw["train"]["prefix_autocast"] == "bfloat16"  # written out: it must not follow a changed default
-    assert dataclasses.asdict(cfg.design) == {**dataclasses.asdict(DesignCfg()),
-                                              "pilot_groups": {"cap": ["A1_lr0.3", "A1_lr1", "A1_lr3"]}}
+    assert cfg.design == DesignCfg(cap="A1", reference={"KN": 0.0062, "KA": 0.200, "n80": 322.0, "cancellation": 1.60})
+    assert cfg.design.reference == gates.TABLE7
+    assert cfg.pilot == PilotCfg(seed=100, steps=1220, source=None) and _steps(cfg) == 6103
+    roles = pilot._roles(cfg)
+    assert roles["cap"].name == "A1" and [roles[k] for k in ("budget", "linear", "path", "capacity")] == [None] * 4
     text = (CONFIGS / "qwen3_calibration.yaml").read_text(encoding="utf-8")
     assert "layer: 12  # ASSUMPTION: 0-indexed" in text and 'SOURCE: "layer 12"' in text
+    assert 'SOURCE: Table 7, row "Ours (7% cap)"' in text
 
 
-def test_pilot_and_calibration_headers_name_every_difference_from_the_preregistration():
-    """Finding F2 of the wave-1 review.  docs/praeregistrierung.md, section "Pilot und
-    Kalibrierung", defines a two-stage pilot (seed 100; stage 1: the 9 cap arms and LIN at the 3
-    learning-rate factors; stage 2: 9 budget arms with the budget of the cap arm chosen by rule 1,
-    one path arm of rank 8 and one capacity control with 9 neurons) and a calibration on Qwen3-1.7B
-    (its own pilot of the 9 cap arms, then one run of Arm 1).  The two config files predate that
-    text.  The header of each file has to name every difference that the structure of the file
-    shows, and no difference that the file no longer has."""
-    def expect(header: str, phrase: str, differs: bool) -> None:
-        assert (phrase in header) == differs, f"{phrase!r} {'missing in' if differs else 'stale in'} the header"
+def test_qwen_arm2_is_exploratory_and_takes_the_calibration_s_arm_1():
+    cfg = _load("qwen3_arm2.yaml")
+    cal = _load("qwen3_calibration.yaml")
+    assert cfg.model == cal.model and cfg.data == cal.data and cfg.train == cal.train and cfg.eval == cal.eval
+    assert _without_role(_arms(cfg)) == _without_role([
+        _arm("A2", dict(rate_cap=None, budget_from="qwen3_calibration:A1"), "-"),
+        _arm("A1c5", dict(rate_cap=0.05), "-"),
+        _arm("A2c5", dict(rate_cap=None, budget_from="A1c5", init_rate=0.05), "-")])
+    assert cfg.seeds == [0] == cal.seeds  # the external budget source is the calibration's arm of the same seed
+    assert cfg.pilot == PilotCfg(seed=100, steps=None, source="qwen3_calibration")
+    assert cfg.design == DesignCfg()  # no role in the confirmatory analysis
+    assert [a.name for a in cfg.arms_in_phase(1)] == ["A1c5"] and [a.name for a in cfg.arms_in_phase(2)] == ["A2", "A2c5"]
 
-    pilot, header = _load("pythia410m_pilot.yaml"), _header("pythia410m_pilot.yaml")
-    sources = {a.budget_from for a in pilot.arms if a.budget_from is not None}
-    budget_arms = [a for a in pilot.arms if a.budget_from is not None]
-    differences = {
-        f"seed {pilot.seeds[0]} instead of seed 100": pilot.seeds != [100],
-        f"the {len(budget_arms)} budget arms take their budgets from {len(sources)} different cap arms":
-            len(sources) > 1,
-        "no linear arm (LIN)": not any(a.activation == "identity" for a in pilot.arms),
-        "no path arm of rank 8": not any(a.dense_rank == 8 for a in pilot.arms),
-        "no capacity control with 9 neurons": not any(a.extra_neurons == 9 for a in pilot.arms),
-    }
-    for phrase, differs in differences.items():
-        expect(header, phrase, differs)
-    expect(header, "NOT THE PREREGISTERED PILOT", any(differences.values()))
-    expect(header, 'docs/praeregistrierung.md, section "Pilot und Kalibrierung"', any(differences.values()))
-    expect(header, "no extension of the grid at its edge (rule 4)", True)  # a config file cannot hold it
 
-    qwen, header = _load("qwen3_calibration.yaml"), _header("qwen3_calibration.yaml")
-    group = qwen.design.pilot_groups.get("cap", [])
-    others = [a.name for a in qwen.arms if a.name not in group]
-    listed = f"{', '.join(others[:-1])} and {others[-1]} are" if len(others) > 1 else f"{''.join(others)} is"
-    coefs = {qwen.arm(name).cap_coef for name in group}
-    differences = {
-        f"{len(group)} runs of Arm 1 of full length": len(group) > 1 and qwen.train.max_steps is None,
-        f"the hinge coefficient is not varied (train.cap_coef {qwen.train.cap_coef:g} for all)": coefs == {None},
-        f"{listed} not part of the calibration": bool(others),
-        "design.reference is not set": not qwen.design.reference,
-    }
-    differences.update({f"{a.name} takes its budget from {a.budget_from} whichever learning rate is chosen": True
-                        for a in qwen.arms if a.budget_from is not None})
-    for phrase, differs in differences.items():
-        expect(header, phrase, differs)
-    expect(header, "NOT THE PREREGISTERED CALIBRATION", any(differences.values()))
+def test_headers_say_how_the_pilot_runs():
+    """The configs are the preregistered ones (no header names a difference any more), and the
+    headers name the commands in the order they run."""
+    for path in sorted(CONFIGS.glob("*.yaml")):
+        assert "NOT THE PREREGISTERED" not in path.read_text(encoding="utf-8"), path.name
+        assert "pythia410m_pilot.yaml" not in path.read_text(encoding="utf-8"), path.name
+    for name in ("pythia410m_core.yaml", "qwen3_calibration.yaml"):
+        header = _header(name)
+        order = [header.index(f"dauerfeuer {cmd} --config configs/{name} --out <output root>")
+                 for cmd in ("prepare-data", "pilot", "run-all")]
+        assert order == sorted(order), name
+    assert "dauerfeuer run-all --config configs/smoke_pythia70m.yaml --out <output root> --accept-pilot-blockers" \
+        in _header("smoke_pythia70m.yaml")
+    assert "rules 1 and 4" in _header("qwen3_calibration.yaml")
+    assert '"qwen3_calibration:A1"' in _header("qwen3_arm2.yaml")
 
 
 def test_checkpoint_template_and_revision_override():
@@ -426,7 +440,8 @@ def test_checkpoint_template_and_revision_override():
     assert _arms(cfg) == [dataclasses.asdict(core.arm("A1")), dataclasses.asdict(core.arm("A2"))]
     assert cfg.seeds == [0] and cfg.data == core.data
     assert cfg.train == core.train and cfg.eval == core.eval and cfg.train.ckpt_every == 500
-    assert dataclasses.asdict(cfg.design) == {**dataclasses.asdict(DesignCfg()), "cap": "A1", "budget": "A2"}
+    assert cfg.design == DesignCfg(cap="A1", budget="A2")
+    assert cfg.pilot == PilotCfg(seed=100, steps=None, source="pythia410m_core")  # the settings of the main grid
     assert "--revision" in path.read_text(encoding="utf-8")
 
     # the command line replaces the revision and the suffix of the name; the token pool stays the same
@@ -451,13 +466,15 @@ def test_characterisation_config_shares_model_and_data_with_the_core_config():
 def test_smoke_config():
     cfg = _load("smoke_pythia70m.yaml")
     core = _load("pythia410m_core.yaml")
-    assert dataclasses.asdict(cfg.model) == {"name": "EleutherAI/pythia-70m", "layer": 3, "revision": None}
+    assert dataclasses.asdict(cfg.model) == {"name": "EleutherAI/pythia-70m", "layer": 3,
+                                             "revision": "a39f36b100fe8a5377810d56c3f4789b9c53ac42"}
     assert dataclasses.asdict(cfg.data) == {
         **FULL_DATA, "streaming": True, "allow_short": False, "seq_len": 128, "train_tokens": 8192,
         "stream_val_seqs": 12, "eval_docs": 8, "eval_min_tokens": 384, "eval_offsets": [0, 128, 256]}
     assert cfg.seeds == [0, 1]
-    names = ["A1", "A3", "A4r2", "K2", "LIN", "A2", "A2dense"]
-    assert _arms(cfg) == [dataclasses.asdict(core.arm(n)) for n in names]  # as in the main grid
+    # every role of the main grid in miniature, the arms as in the main grid
+    names = ["A1", "A3", "A4r1", "A4r2", "K0", "K1", "K2", "A1c5", "LIN", "A2", "A2c5", "A2dense"]
+    assert _arms(cfg) == [dataclasses.asdict(core.arm(n)) for n in names]
     assert dataclasses.asdict(cfg.train) == {
         **dataclasses.asdict(TrainCfg()), "batch_seqs": 8, "max_steps": 8, "ckpt_every": 4, "log_every": 2,
         "calib_seqs": 16, "prefix_autocast": "float32", "lr": 1e-3}
@@ -467,9 +484,13 @@ def test_smoke_config():
         "paircheck_resamples": 2, "bootstrap_reps": 500, "noise_batch_sizes": [4, 3]}
     # 8 steps are exactly one pass over the 64 sequences
     assert cfg.data.train_tokens // cfg.data.seq_len // cfg.train.batch_seqs == cfg.train.max_steps == 8
-    assert dataclasses.asdict(cfg.design) == {
-        **dataclasses.asdict(DesignCfg()), "cap": "A1", "budget": "A2", "budget_dense_start": "A2dense",
-        "bias": "A3", "path": {2: "A4r2"}, "capacity": {2: "K2"}, "linear": "LIN"}
+    assert cfg.design == DesignCfg(cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
+                                   path={1: "A4r1", 2: "A4r2"}, capacity={0: "K0", 1: "K1", 2: "K2"}, linear="LIN",
+                                   alt_cap="A1c5", alt_budget="A2c5")
+    assert sorted(cfg.design.named_arms()) == sorted(names)
+    assert cfg.pilot == PilotCfg(seed=100, steps=4, source=None)
+    roles = pilot._roles(cfg)
+    assert (roles["path"].name, roles["capacity"].name, roles["path_rank"]) == ("A4r2", "K2", 2)
 
 
 def test_pythia410m_configs_share_one_token_pool():
@@ -480,7 +501,11 @@ def test_pythia410m_configs_share_one_token_pool():
         assert cfgs[name].data == core.data and cfgs[name].model.name == core.model.name, name
         assert data_tag(cfgs[name]) == data_tag(core), name
         assert D.pool_fingerprint(cfgs[name]) == D.pool_fingerprint(core), name
-    # the other two have pools of their own
+    calibration = cfgs["qwen3_calibration.yaml"]
+    for name in QWEN3:
+        assert data_tag(cfgs[name]) == data_tag(calibration), name
+        assert D.pool_fingerprint(cfgs[name]) == D.pool_fingerprint(calibration), name
+    # smoke test and Qwen3 have pools of their own
     tags = {data_tag(c) for c in cfgs.values()}
     prints = {D.pool_fingerprint(c) for c in cfgs.values()}
     assert len(tags) == 3 and len(prints) == 3
@@ -509,6 +534,7 @@ def test_configs_name_things_that_exist_on_the_hub():
                                                "Qwen/Qwen3-1.7B": (28, 2048, 16)}.items():
         model_info = api.model_info(name)
         assert not model_info.private and not model_info.gated, name
+        assert model_info.sha == REVISIONS[name], f"{name}: branch main has moved on from the pinned commit"
         config = AutoConfig.from_pretrained(name)
         shape = (config.num_hidden_layers, config.hidden_size, config.num_attention_heads)
         assert shape == (n_layers, d_model, n_heads), name
@@ -551,3 +577,49 @@ def test_pythia410m_has_the_same_tokenizer_files_in_every_revision():
         files = dict(zip(revisions, pool.map(tokenizer_files, revisions)))
     assert len(files["main"]) == len(names)
     assert {revision for revision, found in files.items() if found != files["main"]} == set()
+
+
+# ---------------------------------------------------------------------------- validation
+def _arm_entry(doc: dict, name: str) -> dict:
+    return next(a for a in doc["arms"] if a["name"] == name)
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda d: d["train"].update(max_steps=-1), r"train\.max_steps must be an integer >= 1 or null, got -1"),
+    (lambda d: d["train"].update(log_every=0), r"train\.log_every must be an integer >= 1, got 0"),
+    (lambda d: d["train"].update(ckpt_every=0), r"train\.ckpt_every must be an integer >= 1, got 0"),
+    (lambda d: d["train"].update(calib_min_pos=128), r"train\.calib_min_pos \(128\) leaves no position"),
+    (lambda d: d["data"].update(stream_val_seqs=0), r"data\.stream_val_seqs must be an integer >= 1, got 0"),
+    (lambda d: d["eval"].update(early_pos_edges=[32, 128]),
+     r"eval\.early_pos_edges must be strictly increasing with 0 < first and last < data\.seq_len \(128\)"),
+    (lambda d: d["eval"].update(early_pos_edges=[64, 32]), r"eval\.early_pos_edges must be strictly increasing"),
+    (lambda d: d["eval"].update(link_min_query_pos=128), r"eval\.link_min_query_pos must be in \[0, data\.seq_len\)"),
+    (lambda d: d["design"]["path"].update({3: "A4r1"}), r"design\.path: ranks \[3\] are not ranks of the analysis"),
+    (lambda d: d["design"]["capacity"].update({16: "K0"}), r"design\.capacity: ranks \[16\] are not ranks"),
+    (lambda d: d["pilot"].update(seed=0), r"pilot\.seed 0 is one of the seeds of the config"),
+    (lambda d: d["pilot"].update(steps=0), r"pilot\.steps must be an integer >= 1 for a pilot of its own"),
+    (lambda d: d["pilot"].update(source="other"), r"pilot\.steps must be null when pilot\.source names another"),
+    # the pilot cannot train more steps than one run of the config (smoke: 64 sequences in batches of 8)
+    (lambda d: d["pilot"].update(steps=10 ** 9), r"pilot\.steps 1000000000 exceeds the training length of the "
+                                                  r"config, 8 steps"),
+    (lambda d: d["train"].update(max_steps=3), r"pilot\.steps 4 exceeds the training length of the config, 3 steps"),
+    (lambda d: _arm_entry(d, "A1").update(lr_scale=3.0), r"\['arms\[A1\]\.lr_scale'\] are set, but the pilot chooses them"),
+    (lambda d: _arm_entry(d, "A3").update(cap_coef=100.0), r"\['arms\[A3\]\.cap_coef'\] are set, but the pilot chooses"),
+    (lambda d: _arm_entry(d, "A1").update(budget_mode="max"), r"arms\[A1\]\.budget_mode='max' needs budget_from"),
+    (lambda d: _arm_entry(d, "A2").update(budget_mode="at"), r"arms\[A2\]\.budget_mode must be equal or max"),
+    (lambda d: _arm_entry(d, "A1c5").update(seeds=[0, 5]), r"arms\[A1c5\]\.seeds \[5\] are not seeds of the config"),
+    (lambda d: _arm_entry(d, "A2").update(budget_from="x:"), r"arms\[A2\]\.budget_from='x:': an external budget source"),
+])
+def test_every_rejection_names_its_key(tmp_path, change, message):
+    """The validation gaps closed in wave 2 (``load_config``, as a user reaches them): each
+    rejection is a ``ConfigError`` whose message names the key."""
+    doc = config_to_dict(_load("smoke_pythia70m.yaml"))
+    load_config(_write(tmp_path / "ok.yaml", doc))  # the shipped config itself is valid
+    change(doc)
+    with pytest.raises(ConfigError, match=message):
+        load_config(_write(tmp_path / "bad.yaml", doc))
+
+
+def _write(path: Path, doc: dict) -> Path:
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    return path

@@ -9,6 +9,8 @@ The stages, in pipeline order:
     prepare-data   tokenise the dataset into the token pool (CPU)
     characterize   native attention heads, layer choice (and the checkpoint proxy)
     bench          measure training throughput and extrapolate GPU hours
+    pilot          the preregistered pilot: learning-rate factor and hinge coefficient
+                   (writes pilot_choice.json, which training of a config with a pilot needs)
     train          train all arms (phase 1, then the budget arms of phase 2)
     evaluate       native baselines + fidelity, firing rates and credit of every arm
     decompose      replace the dense block of the budget arms step by step
@@ -18,6 +20,13 @@ The stages, in pipeline order:
 
 ``run-seeds`` chains train -> evaluate -> decompose -> paircheck for the given seeds;
 ``run-all`` is prepare-data -> run-seeds -> compare -> report; ``status`` lists what exists.
+
+A config with a ``pilot`` section trains only with the pilot's choice: ``train``, ``run-seeds``
+and ``run-all`` stop before any work while it is missing or incomplete (they never start the
+pilot), and while its gate has blockers unless ``--accept-pilot-blockers`` is given.  A
+calibration run (``design.reference``) whose pilot chose no cap setting does not start at all:
+the calibration has failed.  The main grid (``design.calibration``) stops the same way until
+the report of its calibration says it passed, unless ``--accept-calibration`` is given.
 """
 
 from __future__ import annotations
@@ -32,7 +41,7 @@ from pathlib import Path
 
 from .config import ExperimentCfg, load_config
 from .paths import DATA_ROOT_ENV, RunPaths
-from .utils import log
+from .utils import log, read_json
 
 SEED_STAGES = ("train", "evaluate", "decompose", "paircheck")
 
@@ -72,7 +81,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="comma-separated model revisions for the checkpoint proxy (e.g. step1000,step10000)")
     b = sub.add_parser("bench", parents=[common], help="training throughput and extrapolated GPU hours")
     b.add_argument("--steps", type=int, default=20)
-    t = sub.add_parser("train", parents=[common], help="train the arms")
+    sub.add_parser("pilot", parents=[common],
+                   help="preregistered pilot: choose learning-rate factor and hinge coefficient")
+    accept = argparse.ArgumentParser(add_help=False)
+    accept.add_argument("--accept-pilot-blockers", action="store_true",
+                        help="train although the gate of the pilot's choice has blockers (rules 5 and 6 of the "
+                             "pilot; recorded in every meta.json)")
+    accept.add_argument("--accept-calibration", action="store_true",
+                        help="train the main grid (design.calibration) although its calibration has not passed "
+                             "(missing, pending or failed; recorded in every meta.json)")
+    t = sub.add_parser("train", parents=[common, accept], help="train the arms")
     t.add_argument("--phases", default="1,2", help="1 = arms without budget, 2 = budget arms")
     for name, text in (("evaluate", "baselines and per-arm evaluation"),
                        ("decompose", "dense-block decomposition and neighbour control"),
@@ -82,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
                        ("run-seeds", "train -> evaluate -> decompose -> paircheck"),
                        ("run-all", "the whole chain"),
                        ("status", "list which outputs exist")):
-        sub.add_parser(name, parents=[common], help=text)
+        sub.add_parser(name, parents=[common, accept] if name in ("run-seeds", "run-all") else [common], help=text)
     return p
 
 
@@ -96,6 +114,77 @@ def resolve_config(args: argparse.Namespace) -> ExperimentCfg:
     if args.data_root:
         os.environ[DATA_ROOT_ENV] = str(Path(args.data_root).expanduser())
     return cfg
+
+
+def _pilot_command(cfg: ExperimentCfg, args: argparse.Namespace) -> str:
+    """The command that runs the pilot whose choice ``cfg`` trains with."""
+    config = args.config if cfg.pilot.source is None else f"<config of {cfg.pilot.source}>"
+    data_root = f" --data-root {args.data_root}" if args.data_root else ""
+    return f"dauerfeuer pilot --config {config} --out {args.out}{data_root}"
+
+
+def check_pilot_choice(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
+    """For a config with a pilot: stop (``SystemExit``, reading the file system only) unless the
+    pilot's choice exists, is complete, and its gate is clear or ``--accept-pilot-blockers`` is
+    given; for a calibration run (``design.reference``) also unless the choice has a cap setting,
+    flag or not (``train._refuse_failed_calibration``).  Training checks the choice in full (its inputs against the session:
+    ``train.resolve_settings``); this check lets ``train``, ``run-seeds`` and ``run-all`` fail
+    before any work instead of after building the token pool or loading the model."""
+    if cfg.pilot is None:
+        return
+    experiment = cfg.pilot.source or cfg.name
+    path = RunPaths.make(args.out, experiment).pilot_choice_json
+    if not path.exists():
+        raise SystemExit(f"{cfg.name}: no pilot choice ({path} is missing). Learning-rate factor and hinge "
+                         f"coefficient are chosen by the pilot of {experiment}: run `{_pilot_command(cfg, args)}` "
+                         "first and review its result")
+    choice = read_json(path)
+    pending = (choice.get("gate") or {}).get("pending")
+    if choice.get("complete") is not True or pending != []:
+        raise SystemExit(f"{cfg.name}: the pilot choice {path} is not complete (pending: {pending}); "
+                         f"run `{_pilot_command(cfg, args)}`")
+    if cfg.design.reference and choice.get("cap") is None:
+        raise SystemExit(f"{cfg.name}: the pilot choice {path} has no cap setting (the cap holds at no setting): the "
+                         "calibration has failed (docs/praeregistrierung.md, section \"Pilot und Kalibrierung\"), there "
+                         "is no calibration run, also not with --accept-pilot-blockers; `dauerfeuer report --config "
+                         f"{args.config} --out {args.out}` records the failed calibration")
+    gate = choice["gate"]
+    if not gate.get("clear") and not getattr(args, "accept_pilot_blockers", False):
+        raise SystemExit(f"{cfg.name}: the gate of the pilot choice {path} has blockers {gate.get('blockers')}: the "
+                         "main grid does not start without a decision on them; to start it anyway add "
+                         "--accept-pilot-blockers")
+
+
+def check_pilot_command(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
+    """``dauerfeuer pilot`` runs only on a config with a pilot of its own and without the options
+    that select seeds, arms or GPUs (the pilot trains its own seed and the arms its rules ask
+    for, in one process); else ``SystemExit`` saying what to run instead."""
+    given = [f"--{name}" for name in ("seeds", "arms", "gpus") if getattr(args, name, None) not in (None, "")]
+    if given:
+        raise SystemExit(f"pilot: {', '.join(given)} do not apply: the pilot trains seed "
+                         f"{cfg.pilot.seed if cfg.pilot else '(none)'} on the arms its rules choose, in one process")
+    if cfg.pilot is None:
+        raise SystemExit(f"{cfg.name} has no pilot section: its arms carry their own learning-rate factor and hinge "
+                         "coefficient, there is no pilot to run")
+    if cfg.pilot.source is not None:
+        raise SystemExit(f"{cfg.name} has no pilot of its own: its settings come from the pilot of "
+                         f"{cfg.pilot.source}; run that one: `{_pilot_command(cfg, args)}`")
+
+
+def check_calibration(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
+    """For the main grid (``design.calibration``): stop (``SystemExit``, reading the file system
+    only) unless the calibration passed (``train.calibration_blockers``: its
+    ``report/calibration.json`` exists, is that experiment's and says ``passed``) or
+    ``--accept-calibration`` is given (docs/praeregistrierung.md, section "Pilot und
+    Kalibrierung": the main grid does not start without a decision on a failed calibration).
+    Training checks the same again (``train.run_training``)."""
+    from .train import calibration_blockers
+
+    blockers = calibration_blockers(cfg, args.out)
+    if blockers and not getattr(args, "accept_calibration", False):
+        raise SystemExit(f"{cfg.name}: the calibration ({cfg.design.calibration}) has not passed: {blockers} The main "
+                         "grid does not start without a decision on that; to start it anyway add "
+                         "--accept-calibration")
 
 
 def _seeds(cfg: ExperimentCfg, args: argparse.Namespace) -> list[int]:
@@ -130,7 +219,8 @@ def run_stage(stage: str, sess, cfg: ExperimentCfg, args: argparse.Namespace) ->
         from .train import run_training
 
         return run_training(sess, seeds=seeds, phases=tuple(_ints(getattr(args, "phases", "1,2")) or (1, 2)),
-                            force=args.force)
+                            force=args.force, accept_blockers=getattr(args, "accept_pilot_blockers", False),
+                            accept_calibration=getattr(args, "accept_calibration", False))
     if stage == "evaluate":
         from .evaluate import run_evaluation
 
@@ -156,24 +246,70 @@ def stage_report(cfg: ExperimentCfg, args: argparse.Namespace) -> dict:
     return run_report(cfg, args.out, force=args.force)
 
 
+def _pool_state(cfg: ExperimentCfg, pool_dir: Path) -> str:
+    """"ok", "missing" or "other fingerprint" (``data.check_pool``, reads the manifest only)."""
+    from .data import check_pool
+
+    try:
+        check_pool(cfg, pool_dir)
+    except FileNotFoundError:
+        return "missing"
+    except RuntimeError:
+        return "other fingerprint"
+    return "ok"
+
+
+def _pilot_state(cfg: ExperimentCfg, args: argparse.Namespace) -> dict | None:
+    """The pilot's choice as far as status shows it: None for a config without a pilot."""
+    if cfg.pilot is None:
+        return None
+    path = RunPaths.make(args.out, cfg.pilot.source or cfg.name).pilot_choice_json
+    if not path.exists():
+        return {"file": str(path), "exists": False}
+    choice = read_json(path)
+    settings = {family: None if choice.get(family) is None else
+                {k: choice[family].get(k) for k in ("lr_factor", "coef") if k in choice[family]}
+                for family in ("cap", "budget", "linear")}
+    gate = choice.get("gate") or {}
+    return {"file": str(path), "exists": True, "complete": choice.get("complete") is True, "settings": settings,
+            "clear": gate.get("clear"), "blockers": gate.get("blockers") or [], "pending": gate.get("pending") or []}
+
+
 def stage_status(cfg: ExperimentCfg, args: argparse.Namespace) -> dict:
-    """Which outputs exist (reads the file system only)."""
+    """Which outputs exist (reads the file system only): the token pool (and whether it fits the
+    config: ``data.check_pool``), the pilot's choice for a config with a pilot, and per seed the
+    training state and the result files of the arms planned for that seed."""
     paths = RunPaths.make(args.out, cfg.name)
-    from .pool import TokenPool
     from .session import data_tag
 
     mark = lambda ok: "x" if ok else "."  # noqa: E731
+    pool_dir = paths.data_root / data_tag(cfg)
+    pool = _pool_state(cfg, pool_dir)
+    pilot = _pilot_state(cfg, args)
     lines = [f"run dir: {paths.root}",
-             f"token pool {paths.data_root / data_tag(cfg)}: {mark(TokenPool.exists(paths.data_root / data_tag(cfg)))}",
+             f"token pool {pool_dir}: {pool}",
              f"baselines: {mark(paths.baselines_json.exists())}   "
              f"characterisation: {mark((paths.characterize_dir / 'heads.json').exists())}   "
              f"comparison: {mark(paths.compare_json.exists())}   report: {mark(paths.report_dir.exists())}"]
-    summary: dict = {"seeds": {}}
+    if pilot is not None:
+        if not pilot["exists"]:
+            lines.append(f"pilot choice {pilot['file']}: missing (run `{_pilot_command(cfg, args)}`)")
+        else:
+            chosen = ", ".join(f"{family} " + ("-" if v is None else " ".join(f"{k} {x:g}" for k, x in v.items()))
+                               for family, v in pilot["settings"].items())
+            gate = "clear" if pilot["clear"] else "; ".join(pilot["blockers"] + pilot["pending"])
+            lines.append(f"pilot choice {pilot['file']}: {chosen} | gate: {gate}")
+    planned = {arm.name: cfg.arm_seeds(arm.name) for arm in cfg.arms}
+    lines.append("planned seeds: " + ", ".join(f"{name} {seeds}" for name, seeds in planned.items()))
+    summary: dict = {"pool": pool, "pilot": pilot, "planned": planned, "seeds": {}}
     for seed in cfg.seeds:
         done = {ph: paths.train_done(seed, ph).exists() for ph in (1, 2)}
         lines.append(f"seed {seed}: training phase 1 {mark(done[1])} phase 2 {mark(done[2])}")
         rows = {}
         for arm in cfg.arms:
+            if not cfg.planned(seed, arm.name):
+                lines.append(f"    {arm.name:<10} not planned for this seed")
+                continue
             row = {"weights": paths.weights(seed, arm.name).exists(), "eval": paths.eval_json(seed, arm.name).exists(),
                    "decompose": paths.decompose_json(seed, arm.name).exists(),
                    "paircheck": paths.paircheck_json(seed, arm.name).exists()}
@@ -266,7 +402,18 @@ def main(argv: list[str] | None = None) -> int:
         from .train import benchmark
 
         log(str(benchmark(_session(cfg, args), steps=args.steps)))
+    elif cmd == "pilot":
+        from .pilot import run_pilot
+
+        check_pilot_command(cfg, args)
+        choice = run_pilot(cfg, args.out, device=args.device, force=args.force)
+        gate = choice["gate"]
+        log(f"pilot choice written: {RunPaths.make(args.out, cfg.name).pilot_choice_json} | gate "
+            + ("clear" if gate["clear"] else "NOT clear: " + "; ".join(gate["blockers"])))
     elif cmd in SEED_STAGES:
+        if cmd == "train":
+            check_pilot_choice(cfg, args)
+            check_calibration(cfg, args)
         if many_gpus:
             fan_out(cmd, cfg, args, argv)
         else:
@@ -274,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == "compare":
         log(str(run_stage("compare", _session(cfg, args), cfg, args)))
     elif cmd in ("run-seeds", "run-all"):
+        check_pilot_choice(cfg, args)  # before any work, also before the token pool is built
+        check_calibration(cfg, args)
         if cmd == "run-all":
             # never skipped because a pool exists: prepare-data reuses a pool of this config without reading
             # the source, refuses a pool of another fingerprint (other data settings or an older pool

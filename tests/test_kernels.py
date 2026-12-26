@@ -239,16 +239,12 @@ design: {cap: A1, bias: A3, path: {1: A4r1}, capacity: {0: K0, 1: K1}, alt_cap: 
     assert [cfg.path_parameters(r, 1024, 64) for r in (0, 1, 2, 4, 8)] == [64, 1152, 2240, 4416, 8768]
 
 
-def test_design_pilot_groups_and_reference():
+def test_design_reference_and_calibration():
     from dauerfeuer.config import ConfigError, DesignCfg
 
-    cfg = _design_cfg(pilot_groups={"cap": ["A1", "K2"]}, reference={"kl_next": 0.0062, "tolerance_factor": 3},
-                      calibration="other_experiment")
+    cfg = _design_cfg(reference={"kl_next": 0.0062, "tolerance_factor": 3}, calibration="other_experiment")
     cfg.validate()
     assert cfg.design.reference == {"kl_next": 0.0062, "tolerance_factor": 3.0}
-    with pytest.raises(ConfigError):
-        _design_cfg(pilot_groups={"cap": ["A1", "missing"]}).validate()
-    with pytest.raises(ConfigError):
-        DesignCfg(pilot_groups={"cap": []})
+    assert cfg.design.calibration == "other_experiment"
     with pytest.raises(ConfigError):
         DesignCfg(reference={"kl_next": "small"})

@@ -13,7 +13,8 @@ The bundle
               path, capacity ({rank: arm} for the ranks 0, 1, 2, 4, 8); optional planned sizes:
               n_docs (D; without it, the documents of the cap arm's primary KL), n_seeds
               (checked by "Vollständigkeit" when given), n_draws (default 40), n_docs_subspace
-              (48), n_nb_f (10)
+              (48), n_nb_f (10); optional ``planned``: {arm: [seeds]}, every arm of the
+              configuration with the seeds it is planned for (see "The plan" below)
     arms      {arm: {"seeds": [...],
                      "kl": {reading: {m: [S, D]}},     per-document mean KL; readings "primary"
                                                         (window from 0), "shifted" (windows from
@@ -51,7 +52,10 @@ Everything optional may be missing; what cannot be computed establishes nothing.
 
 Missing values (section 4, "Fehlende Werte"): :func:`prepare` reads the bundle once at the entry
 of :func:`analyse` and :func:`chain_states`.  Seeds and ranks may come as integers, integral
-floats or digit strings, as keys and in lists; they become int.  Every quantity must be in its
+floats or digit strings, as keys and in lists; they become int.  The per-seed values of an arm
+(its KL and objective, its blocks, the neighbour draws of the budget arm, its numbers in the
+chain) may list its seeds in any order: they are put into the order of the bundle's seeds, so
+that two arms with the same seeds are paired seed by seed.  Every quantity must be in its
 planned form: one value for every seed of its arm, both measures, every reading that is used,
 all D documents (F: all n_docs_subspace), n_draws neighbour draws per seed, n_nb_f neighbour
 values of F per seed pair, and finite.  A quantity that is not is unknown and set aside: the
@@ -64,8 +68,46 @@ arm without both measures of its primary KL.  The exception are the stages of th
 in a seed without dense block, which are NaN by design (such a seed counts by the rules for
 seeds without block).  The result lists what was set aside, and the unknown values of a
 decomposition, under ``input_problems``.  Only a bundle whose sections have the wrong type,
-whose design does not name the cap and budget arm, or whose own seeds or keys of ranks and seeds
-are not integers (or name one integer twice), raises a ValueError.
+whose design does not name the cap and budget arm, whose own seeds or keys of ranks and seeds
+are not integers (or name one integer twice), or whose plan is malformed (see below), raises a
+ValueError.
+
+The plan (section 12)
+---------------------
+"Eine Kürzung steht in der Konfiguration des Hauptrasters (gekürzte Arme fehlen dort, gekürzte
+Seeds ebenso), und die Auswertung liest sie daraus. Ein geplanter Arm oder Seed ohne Ergebnisse
+ist nicht gelaufen, nicht gekürzt."  ``design["planned"]`` names every arm of the configuration
+with its planned seeds: a dict of arm names, each with a non-empty list of seeds of the bundle
+(integers, none twice); anything else raises.  A validated configuration cannot name an arm in
+its design that it does not have, so an arm it cuts is missing from the design's roles as well:
+the cuts are judged by ROLE (cap, budget, budget_dense_start, linear, alt_cap, alt_budget, and
+path and capacity of every rank), and a role the design does not name is not planned.  Section
+12 concerns the main grid only (:func:`main_grid`: the design names the path arm or the control
+of rank 8, which section 12 never cuts); in the design of another experiment nothing is cut and
+nothing is checked against section 12.  With a plan the analysis reads the cuts from it:
+
+* an arm counts as run only with results for exactly its planned seeds.  An arm entry for other
+  seeds (fewer, more or others) did not run, and the entry of an arm that is not planned (a cut
+  arm) is not used; both are set aside and named in ``input_problems``, as is every planned arm
+  without results;
+* the ranks 2 and 4 are cut iff none of their four roles (``design["path"]`` and
+  ``design["capacity"]`` of the ranks 2 and 4: A4r2, A4r4, K2, K4) is planned.  If some are
+  planned and some are not, the others are a cut that section 12 does not allow: no rank is
+  cut, and the rank of an unplanned role did not run (so r* stays unknown when it lies below the
+  smallest carrying rank, and the variant "Fenster" did not run, see :func:`_windows_plan_known`);
+* the 5 % pair runs with one seed (cut 1) iff both of its arms are planned for the same single
+  seed; the pair is then judged from that seed without the seed criterion.  Every arm of a
+  variant (A1c5, A2c5, A2dense) that ran with a single planned seed puts "Kontrolle mit einem
+  Seed" next to the verdict, whatever the reason for the single seed;
+* every cut that section 12 does not allow (a never-cut role missing from the design or the plan,
+  or planned for fewer seeds; the 5 % pair missing, cut apart or to more than one seed; the ranks
+  2 and 4 cut in part, or an arm of theirs planned for fewer seeds; cut 2 without cut 1) is
+  listed under ``plan["not_allowed"]`` of the result and in ``input_problems``.
+
+Without ``planned`` (older bundles) the cuts are inferred from the results as before: the ranks
+2 and 4 are cut when none of their four arms has results, and the 5 % pair runs with one seed
+when its budget arm has results for exactly one seed.  ``caveats_not_checked`` then carries
+:data:`CUTS_INFERRED`.
 """
 
 from __future__ import annotations
@@ -86,7 +128,15 @@ REQUIRED_RANKS = (0, 1, 8)                                   # never cut (sectio
 STAGES = ("intact", "none", "mean", "r1", "r2", "r4", "r8")  # leading stages of every kl_stage array
 STAGE_OF_RANK = {0: "mean", 1: "r1", 2: "r2", 4: "r4", 8: "r8"}
 READINGS = ("primary", "shifted", "late")                    # the KL readings of A1 and A2 that are used
-CUT_ARMS = {"path": (2, 4), "capacity": (2, 4)}              # what section 12 may cut: A4r2, A4r4, K2, K4
+CUT_RANKS = (2, 4)                                           # section 12, cut 2: "die Ränge 2 und 4"
+CUT_ARMS = {"path": CUT_RANKS, "capacity": CUT_RANKS}        # what section 12 may cut: A4r2, A4r4, K2, K4
+# section 12: "Nie gekürzt werden A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8 und LIN" (these roles
+# and the path arms and controls of REQUIRED_RANKS); cut 1, "A1c5 und A2c5 auf einen Seed", is the
+# only cut of seeds
+NEVER_CUT_ROLES = ("cap", "budget", "budget_dense_start", "linear")
+ONE_SEED_PAIR = ("alt_cap", "alt_budget")
+GRID_RANK = max(REQUIRED_RANKS)    # rank 8: its path arm or control marks the design of the main grid
+CUTS_INFERRED = "Kürzungen erschlossen, nicht aus der Konfiguration gelesen."
 
 # planned sizes (section 4, "Fehlende Werte"); the design may state them
 N_DRAWS = 40            # neighbour draws per seed
@@ -223,8 +273,10 @@ def _add_not_computable(fam: Family, key: str, null: float, n_seeds: int) -> Non
 
 
 def _criterion(a, b, one_seed_ok: bool = False) -> bool:
-    """Seed criterion for two paired series of seed values.  For a control arm that ran with one
-    seed after a cut the criterion is dropped (``one_seed_ok``)."""
+    """Seed criterion for two paired series of seed values.  With ``one_seed_ok`` it is dropped for
+    series of a single seed, which then count as met: for a variant's arm that runs with one seed
+    (section 6, "wird sein Zustand ohne Seed-Kriterium aus diesem Seed bestimmt") and for the
+    training objective (section 4, "bei einem Seed genügt ein höheres Trainingsziel")."""
     met = stats.seed_criterion(np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64))["met"]
     if met is None:
         return bool(one_seed_ok and len(np.atleast_1d(a)) == 1)
@@ -360,6 +412,147 @@ def _prepare_design(d) -> dict:
             if n < 1:
                 raise ValueError(f"design[{key!r}] must be positive")
             out[key] = n
+    return out
+
+
+def _prepare_planned(planned, seeds: list[int]) -> dict[str, list[int]]:
+    """``design["planned"]`` as ``{arm: [int seeds]}`` in the given order.  Raises for a plan that
+    is not a dict keyed by arm names, and for a list of seeds that is not one (an entry that is not
+    an integer, a seed twice), that is empty (a cut arm is absent from the plan, it is not planned
+    for no seed) or that names a seed the bundle does not have."""
+    if not isinstance(planned, dict):
+        raise ValueError("design['planned'] must be a dict {arm: [seeds]}")
+    out: dict[str, list[int]] = {}
+    for arm, raw in planned.items():
+        if not isinstance(arm, str):
+            raise ValueError(f"design['planned']: the key {arm!r} is not an arm name")
+        got = _seed_list(raw, f"design['planned'][{arm!r}]")
+        if not got:
+            raise ValueError(f"design['planned'][{arm!r}] names no seed (a cut arm is absent from the plan)")
+        foreign = [s for s in got if s not in seeds]
+        if foreign:
+            raise ValueError(f"design['planned'][{arm!r}] names the seeds {foreign}, which are not seeds of the bundle")
+        out[arm] = got
+    return out
+
+
+def _arms_of_the_plan(arms: dict, raw_arms: dict, planned: dict[str, list[int]], problems: list[str]) -> dict:
+    """The prepared arms that count as run under the plan (section 12): "gekürzte Arme fehlen
+    dort, gekürzte Seeds ebenso, und die Auswertung liest sie daraus. Ein geplanter Arm oder Seed
+    ohne Ergebnisse ist nicht gelaufen, nicht gekürzt."  So an arm that is not planned was cut
+    and its results are not used, and an arm with results for other seeds than its planned ones
+    (fewer, more or others; their order is not compared) did not run.  Both are set aside with a
+    message in ``problems``, as is a planned arm without any entry in ``bundle["arms"]`` (an entry
+    that :func:`_prepare_arm` rejected has its message already)."""
+    out = {}
+    for name, arm in arms.items():
+        if name not in planned:
+            problems.append(f"arms[{name}]: not in the plan of the configuration, so cut; its results are not used")
+        elif set(arm["seeds"]) != set(planned[name]):
+            problems.append(f"arms[{name}]: results for the seeds {list(arm['seeds'])}, planned for the seeds "
+                            f"{planned[name]}; the arm did not run")
+        else:
+            out[name] = arm
+    problems += [f"arms[{name}]: planned for the seeds {seeds}, no results; the arm did not run"
+                 for name, seeds in planned.items() if name not in raw_arms]
+    return out
+
+
+def main_grid(design: dict) -> bool:
+    """Is the design the plan of the main grid, the only one that section 12 cuts?  Section 12 never
+    cuts A4r8 and K8, the path arm and the control of rank 8, and the reduced designs of the other
+    experiments (``configs/smoke_pythia70m.yaml``: ranks up to 2; ``configs/pythia410m_checkpoints.yaml``:
+    cap and budget arm only) have neither.  So a design that names one of the two is the main
+    grid's: every other role of the main grid that it does not name was cut (a validated
+    configuration removes a cut arm from its design too).  A design that names neither is another
+    experiment's: it cuts nothing, and section 12 does not apply to it."""
+    return design["path"].get(GRID_RANK) is not None or design["capacity"].get(GRID_RANK) is not None
+
+
+def _role_arm(design: dict, role: str, rank: int | None = None) -> str | None:
+    """The arm the design names for a role (with ``rank`` for the roles path and capacity), or None."""
+    return design.get(role) if rank is None else design[role].get(rank)
+
+
+def _role_label(role: str, rank: int | None = None) -> str:
+    return role if rank is None else f"{role}[{rank}]"
+
+
+def _role_of(design: dict, role: str, rank: int | None = None) -> str:
+    """A role for a message: its arm, or the role followed by "(no arm)" if the design names none."""
+    name = _role_arm(design, role, rank)
+    return name if name is not None else f"{_role_label(role, rank)} (no arm)"
+
+
+def _cut_1_planned(design: dict) -> bool:
+    """Cut 1 of section 12 in the plan, "A1c5 und A2c5 auf einen Seed": both arms are planned, for
+    the same single seed."""
+    planned = design["planned"]
+    c5, b5 = (design.get(role) for role in ONE_SEED_PAIR)
+    return c5 in planned and b5 in planned and len(planned[c5]) == 1 and planned[c5] == planned[b5]
+
+
+def _cut_2_planned(design: dict) -> bool:
+    """Cut 2 of section 12 in the plan: none of the four roles of the ranks 2 and 4 (the design's
+    path arms and controls of :data:`CUT_RANKS`; a role the design does not name is not planned)
+    is planned."""
+    planned = design["planned"]
+    return not any(_role_arm(design, role, r) in planned for role, ranks in CUT_ARMS.items() for r in ranks)
+
+
+def cuts_not_allowed(design: dict, seeds: list[int]) -> list[str]:
+    """The cuts of the plan that section 12 does not allow, one message each; empty without a plan
+    and for a design that is not the main grid's (:func:`main_grid`).
+
+    Section 12 cuts, "in dieser Reihenfolge", "1. A1c5 und A2c5 auf einen Seed; 2. die Ränge 2
+    und 4 (A4r2, A4r4, K2, K4)", and "Nie gekürzt werden A1, A2, A2dense, A3, K0, A4r1, K1, A4r8,
+    K8 und LIN".  A cut arm is absent from the design's roles as well as from the plan, so the
+    roles are checked, a role the design does not name being a role that is not planned: every
+    never-cut role (:data:`NEVER_CUT_ROLES`, and path and capacity of :data:`REQUIRED_RANKS`) is
+    planned for every seed of the bundle; A1c5 and A2c5 are both planned, both for every seed or
+    both for the same single seed; the four roles of the ranks 2 and 4 are planned all, each for
+    every seed, or none; and the ranks 2 and 4 are cut only together with cut 1.  The messages only
+    report: what the analysis does follows from the plan alone (a cut arm is not used, a planned
+    arm without results for its planned seeds did not run, a rank cut in part did not run)."""
+    planned = design.get("planned")
+    if planned is None or not main_grid(design):
+        return []
+    every, out = set(seeds), []
+    never = [(role, None) for role in NEVER_CUT_ROLES] + [(role, r) for role in ("path", "capacity") for r in REQUIRED_RANKS]
+    for role, rank in never:
+        name, label = _role_arm(design, role, rank), _role_label(role, rank)
+        if name is None:
+            out.append(f"{label} has no arm in the configuration; section 12 never cuts it")
+        elif name not in planned:
+            out.append(f"{name} ({label}) is not in the plan; section 12 never cuts it")
+        elif set(planned[name]) != every:
+            out.append(f"{name} ({label}) is planned for the seeds {planned[name]}, not for every seed {seeds}; "
+                       f"section 12 never cuts it")
+    for role in ONE_SEED_PAIR:
+        name = design.get(role)
+        if name is None:
+            out.append(f"{role} has no arm in the configuration; section 12 cuts it only to one seed")
+        elif name not in planned:
+            out.append(f"{name} ({role}) is not in the plan; section 12 cuts it only to one seed")
+    c5, b5 = (design.get(role) for role in ONE_SEED_PAIR)
+    if c5 in planned and b5 in planned:
+        s5c, s5b = set(planned[c5]), set(planned[b5])
+        if not (s5c == s5b and (s5c == every or len(s5c) == 1)):
+            out.append(f"{c5} and {b5} are planned for the seeds {planned[c5]} and {planned[b5]}; section 12 "
+                       f"plans both for every seed or cuts both to the same single seed")
+    four = [(role, r) for role, ranks in CUT_ARMS.items() for r in ranks]
+    unplanned = [_role_of(design, role, r) for role, r in four if _role_arm(design, role, r) not in planned]
+    if 0 < len(unplanned) < len(four):
+        out.append(f"the ranks 2 and 4 are cut in part: {unplanned} not in the plan, "
+                   f"{[_role_arm(design, role, r) for role, r in four if _role_arm(design, role, r) in planned]} in "
+                   f"it; section 12 cuts the four arms only together, so the ranks of the arms not in the plan did "
+                   f"not run")
+    out += [f"{name} is planned for the seeds {planned[name]}, not for every seed {seeds}; section 12 cuts no "
+            f"seed of it" for name in (_role_arm(design, role, r) for role, r in four)
+            if name in planned and set(planned[name]) != every]
+    if _cut_2_planned(design) and not _cut_1_planned(design):
+        out.append(f"the ranks 2 and 4 are cut, but {_role_of(design, 'alt_cap')} and {_role_of(design, 'alt_budget')} "
+                   f"are not cut to one seed; section 12 cuts in this order")
     return out
 
 
@@ -657,6 +850,53 @@ def _prepare_chain(raw, arms: dict, seeds: list[int], design: dict, problems: li
     return out
 
 
+def _bundle_order(arm_seeds: list[int], seeds: list[int]) -> np.ndarray | None:
+    """The indices that put an arm's seeds into the order of the bundle's seeds, or None if they
+    are in that order already or name a seed that the bundle does not have (such an arm has other
+    seeds than every arm it would be paired with, so it is paired with none)."""
+    pos = {s: i for i, s in enumerate(seeds)}
+    if any(s not in pos for s in arm_seeds):
+        return None
+    idx = np.argsort(np.array([pos[s] for s in arm_seeds], dtype=np.int64), kind="stable")
+    return None if np.array_equal(idx, np.arange(len(arm_seeds))) else idx
+
+
+def _into_bundle_order(out: dict, seeds: list[int]) -> None:
+    """Put the per-seed values of every prepared arm into the order of the bundle's seeds, in place
+    (``out`` holds only arrays and dicts that :func:`prepare` made): the arm's seeds, KL and
+    objective, every definition of its block (``n_dense``, ``dc_num``, ``dc_den`` with one row per
+    seed, ``kl_stage``), for the budget arm the neighbour arrays, and its numbers in the chain
+    (``noise_arm``, ``credit_arith``, ``cap``, ``budget``; for the cap arm ``scale`` with one
+    value per seed).  Each of these has one row per seed of its arm, in the order of the arm's
+    list of seeds, as :func:`prepare` checked; afterwards two arms with the same seeds are paired
+    seed by seed whatever order their results listed them in."""
+    d, ch, nb = out["design"], out["chain"], out["neighbors"]
+    for name, arm in out["arms"].items():
+        idx = _bundle_order(arm["seeds"], seeds)
+        if idx is None:
+            continue
+        arm["seeds"] = [arm["seeds"][i] for i in idx]
+        arm["kl"] = {rd: {m: x[idx] for m, x in per_m.items()} for rd, per_m in arm["kl"].items()}
+        if arm["objective"] is not None:
+            arm["objective"] = arm["objective"][idx]
+        for blk in out["blocks"].get(name, {}).values():
+            blk["n_dense"], blk["dc_num"] = blk["n_dense"][idx], blk["dc_num"][idx]
+            if blk["dc_den"].ndim == 2:
+                blk["dc_den"] = blk["dc_den"][idx]
+            blk["kl_stage"] = {m: x[idx] for m, x in blk["kl_stage"].items()}
+        if name == d["budget"] and nb is not None:
+            for key in ("ka_damage", "uncovered_share"):
+                if nb[key] is not None:
+                    nb[key] = nb[key][idx]
+        for key in ("noise_arm", "cap", "budget"):
+            if name in ch[key]:
+                ch[key][name] = {f: x[idx] for f, x in ch[key][name].items()}
+        if name in ch["credit_arith"]:
+            ch["credit_arith"][name] = ch["credit_arith"][name][idx]
+        if name == d["cap"] and ch.get("scale") is not None:
+            ch["scale"] = {k: x[idx] if x.ndim == 1 else x for k, x in ch["scale"].items()}
+
+
 def prepare(bundle: dict) -> dict:
     """The bundle as the analysis reads it (section 4, "Fehlende Werte"); the input is not changed.
 
@@ -669,10 +909,14 @@ def prepare(bundle: dict) -> dict:
     values, and a variant that reads an unknown one did not run.  ``result[PREPARED]["problems"]``
     lists what was set aside and the unknown values of a decomposition that is read (see
     :func:`decomposition_unknown`).  An arm whose list of seeds holds an entry that is not an
-    integer, or a seed twice, did not run.  Calling it again on its own result returns that
-    result.  Raises only for a bundle that is malformed as a whole: a section of the wrong type,
-    a design without cap or budget arm, the bundle's seeds or keys of ranks and seeds that are
-    not integers or name one twice."""
+    integer, or a seed twice, did not run.  With a plan (``design["planned"]``, see the module
+    docstring) the arms are read against it (:func:`_arms_of_the_plan`), and every cut in it that
+    section 12 does not allow is listed (:func:`cuts_not_allowed`).  Last, the per-seed values of
+    every arm are put into the order of the bundle's seeds (:func:`_into_bundle_order`); the
+    messages above name the seeds of an arm as its results listed them.  Calling it again on its own
+    result returns that result.  Raises only for a bundle that is malformed as a whole: a section
+    of the wrong type, a design without cap or budget arm, the bundle's seeds or keys of ranks and
+    seeds that are not integers or name one twice, a malformed plan (:func:`_prepare_planned`)."""
     if not isinstance(bundle, dict):
         raise ValueError("the bundle must be a dict")
     if isinstance(bundle.get(PREPARED), dict):
@@ -684,6 +928,8 @@ def prepare(bundle: dict) -> dict:
     seeds = _seed_list(bundle.get("seeds"), "bundle['seeds']")
     if not seeds:
         raise ValueError("bundle['seeds'] names no seed")
+    if design.get("planned") is not None:
+        design["planned"] = _prepare_planned(design["planned"], seeds)
     problems: list[str] = []
     raw_arms = bundle.get("arms") or {}
     n_docs = _doc_count(raw_arms, design)
@@ -694,6 +940,9 @@ def prepare(bundle: dict) -> dict:
         got = _prepare_arm(name, entry, n_docs, problems)
         if got is not None:
             arms[name] = got
+    if design.get("planned") is not None:
+        arms = _arms_of_the_plan(arms, raw_arms, design["planned"], problems)
+        problems += [f"plan: {p}" for p in cuts_not_allowed(design, seeds)]
     out = {k: v for k, v in bundle.items() if k not in (*SECTIONS, "seeds")}
     out.update(seeds=seeds, design=design, arms=arms)
     out["blocks"] = _prepare_blocks(bundle.get("blocks") or {}, arms, n_docs, problems)
@@ -702,6 +951,7 @@ def prepare(bundle: dict) -> dict:
     out["links"] = _prepare_links(bundle.get("links") or {}, n_docs, problems)
     out["chain"] = _prepare_chain(bundle.get("chain"), arms, seeds, design, problems)
     out["training_gap"] = bundle.get("training_gap")
+    _into_bundle_order(out, seeds)
     out[PREPARED] = {"problems": problems, "n_docs": n_docs}
     return out
 
@@ -744,30 +994,32 @@ def parity_ok(bundle: dict, name: str | None) -> bool | None:
                 and np.all(b["active_ratio_eval"] <= CHAIN_LIMITS["active_ratio_eval"]))
 
 
-def _objective_higher(bundle: dict, name: str | None, than: str | None, one_seed_ok: bool = False) -> bool | None:
+def _objective_higher(bundle: dict, name: str | None, than: str | None) -> bool | None:
     """Is the held-out training objective of ``name`` higher than that of ``than``, with the
-    seed criterion met?  None if that is unknown: an arm missing, the two arms with other
-    seeds, or an objective that is not one finite value per seed."""
+    seed criterion met?  With one seed (both arms ran with the same single seed) a higher
+    objective suffices (section 4, "Gelaufen, austrainiert": "bei einem Seed genügt ein höheres
+    Trainingsziel").  None if that is unknown: an arm missing, the two arms with other seeds, or
+    an objective that is not one finite value per seed."""
     a, b = _arm(bundle, name), _arm(bundle, than)
     if a is None or b is None or not _same_seeds(bundle, name, than):
         return None
     oa, ob = a["objective"], b["objective"]
     if oa is None or ob is None:
         return None
-    return bool(oa.mean() > ob.mean() and _criterion(oa, ob, one_seed_ok))
+    return bool(oa.mean() > ob.mean() and _criterion(oa, ob, one_seed_ok=True))
 
 
-def usable(bundle: dict, name: str | None, cap: str, reading: str = "primary", one_seed_ok: bool = False) -> bool:
+def usable(bundle: dict, name: str | None, cap: str, reading: str = "primary") -> bool:
     """A path or capacity arm counts for its rank only if it ran (with both measures of the KL of
     the primary reading -- without them its result files are missing -- and of this reading),
-    its cap holds and it is trained out (its objective is known and not above the cap arm's by
-    the seed criterion).  A cap check without numbers counts as not passed."""
+    its cap holds and it is trained out (its objective is known and not above the cap arm's, see
+    :func:`_objective_higher`).  A cap check without numbers counts as not passed."""
     if any(_kl(bundle, name, rd, m) is None for rd in {"primary", reading} for m in MEASURES):
         return False
-    return counts_as_run(bundle, name, cap, one_seed_ok)
+    return counts_as_run(bundle, name, cap)
 
 
-def counts_as_run(bundle: dict, name: str | None, cap: str, one_seed_ok: bool = False) -> bool:
+def counts_as_run(bundle: dict, name: str | None, cap: str) -> bool:
     """An arm with a cap that ran with the cap arm's seeds, holds its cap and is trained out
     (section 4, "Gelaufen, austrainiert"; section 6, "Verfehlt sie ein Pfad-Arm oder eine
     Kapazitätskontrolle, gilt der Arm als nicht gelaufen")."""
@@ -775,29 +1027,55 @@ def counts_as_run(bundle: dict, name: str | None, cap: str, one_seed_ok: bool = 
         return False
     if cap_ok(bundle, name) is not True:
         return False
-    return _objective_higher(bundle, name, cap, one_seed_ok) is False
+    return _objective_higher(bundle, name, cap) is False
 
 
 def cut_ranks(bundle: dict) -> set[int]:
     """Ranks cut under section 12.  Only "die Ränge 2 und 4 (A4r2, A4r4, K2, K4)" can be cut, all
-    four arms together; the bundle shows the cut as none of the four with results."""
+    four together, and only in the main grid (:func:`main_grid`; any other design cuts nothing).
+    With a plan the cut is read from it: the ranks are cut iff none of the four roles is planned
+    (if some are, the others are a cut that section 12 does not allow, see
+    :func:`cuts_not_allowed`: nothing is cut, and their ranks did not run).  Without a plan it is
+    inferred: the ranks are cut iff none of the four arms has results."""
     d = bundle["design"]
+    if not main_grid(d):
+        return set()
+    if d.get("planned") is not None:
+        return set(CUT_RANKS) if _cut_2_planned(d) else set()
     names = [d[role].get(r) for role, ranks in CUT_ARMS.items() for r in ranks]
-    return {r for ranks in CUT_ARMS.values() for r in ranks} if all(_arm(bundle, a) is None for a in names) else set()
+    return set(CUT_RANKS) if all(_arm(bundle, a) is None for a in names) else set()
 
 
-def trained_out(bundle: dict, budget: str, cap: str, other_start: str | None = None,
-                one_seed_ok: bool = False) -> bool | None:
+def one_seed_pair(bundle: dict) -> bool:
+    """Does the 5 % pair (A1c5, A2c5) run with one seed (section 12, cut 1), so that it is judged
+    from that seed without the seed criterion (section 6)?  With a plan: both arms are planned
+    for the same single seed.  Without: inferred as the budget arm A2c5 having results for
+    exactly one seed."""
+    d = bundle["design"]
+    if d.get("planned") is not None:
+        return _cut_1_planned(d)
+    arm5 = _arm(bundle, d.get("alt_budget"))
+    return arm5 is not None and len(arm5["seeds"]) == 1
+
+
+def _planned_seeds(bundle: dict, name: str) -> list[int]:
+    """The seeds an arm is planned for: from the plan, or without one every seed of the bundle."""
+    planned = bundle["design"].get("planned")
+    return list(bundle["seeds"]) if planned is None else planned[name]
+
+
+def trained_out(bundle: dict, budget: str, cap: str, other_start: str | None = None) -> bool | None:
     """A budget arm contains its cap arm as a special case.  It is NOT trained out if its
-    held-out objective is above the cap arm's with the seed criterion met, or if the other
-    budget arm (same budget, other starting point) holds budget parity and reaches a lower
-    objective in that sense.  An arm that is not trained out refutes nothing.
+    held-out objective is above the cap arm's with the seed criterion met (with one seed: above
+    it), or if the other budget arm (same budget, other starting point) holds budget parity and
+    reaches a lower objective in that sense (:func:`_objective_higher`).  An arm that is not
+    trained out refutes nothing.
 
     None if it is unknown (section 4, "Fehlende Werte": "eine Voraussetzung, die von ihr abhängt
     (gelaufen, austrainiert, ...), gilt als nicht gegeben"): an objective is unknown, or the other
     arm's parity or objective is unknown while the other half of that clause does not already
     rule it out.  Like an arm that is not trained out, it then refutes nothing."""
-    higher = _objective_higher(bundle, budget, cap, one_seed_ok)
+    higher = _objective_higher(bundle, budget, cap)
     if higher is True:
         return False
     unknown = higher is None
@@ -824,7 +1102,7 @@ class Reading:
     block: str = "primary"
     other_start: str | None = None   # the other budget arm, for "trained out"
     neighbors: bool = False          # E4 with the specificity clause (main analysis only)
-    one_seed_ok: bool = False
+    one_seed_ok: bool = False        # the KL seed criteria of arms that run with one seed (section 6)
 
 
 def _block(bundle: dict, rd: Reading) -> dict | None:
@@ -875,8 +1153,8 @@ def add_tests(fam: Family, rd: Reading, bundle: dict, W: np.ndarray) -> None:
     # cannot be computed (section 4, "p-Wert")
     paths = {r: design["path"].get(r) for r in RANKS}
     ctrls = {r: design["capacity"].get(r) for r in RANKS}
-    path_ok = {r: usable(bundle, paths[r], rd.cap, rd.kl, rd.one_seed_ok) for r in RANKS}
-    ctrl_ok = {r: usable(bundle, ctrls[r], rd.cap, rd.kl, rd.one_seed_ok) for r in RANKS}
+    path_ok = {r: usable(bundle, paths[r], rd.cap, rd.kl) for r in RANKS}
+    ctrl_ok = {r: usable(bundle, ctrls[r], rd.cap, rd.kl) for r in RANKS}
     for m in MEASURES:
         k1, k2 = _kl(bundle, rd.cap, rd.kl, m), _kl(bundle, rd.budget, rd.kl, m)
         have = pair and k1 is not None and k2 is not None
@@ -921,7 +1199,7 @@ def reading_states(fam: Family, rd: Reading, bundle: dict) -> dict:
     has_block = None if blk is None else _has_block(blk)     # [S]
     # True, False, or None when it is unknown (section 4, "Fehlende Werte"); only True lets the
     # budget arm refute anything
-    trained = trained_out(bundle, rd.budget, rd.cap, rd.other_start, rd.one_seed_ok)
+    trained = trained_out(bundle, rd.budget, rd.cap, rd.other_start)
     out["details"]["budget_arm_trained_out"] = trained
 
     # ---- E1 Dauerfeuer
@@ -976,8 +1254,8 @@ def reading_states(fam: Family, rd: Reading, bundle: dict) -> dict:
     # ---- E3 recovery and capacity (need E2 met)
     wants_rec, wants_cap = "recovery" in rd.conditions, "beats_capacity" in rd.conditions
     if wants_rec or wants_cap:
-        path_ok = {r: usable(bundle, design["path"].get(r), rd.cap, rd.kl, rd.one_seed_ok) for r in RANKS}
-        ctrl_ok = {r: usable(bundle, design["capacity"].get(r), rd.cap, rd.kl, rd.one_seed_ok) for r in RANKS}
+        path_ok = {r: usable(bundle, design["path"].get(r), rd.cap, rd.kl) for r in RANKS}
+        ctrl_ok = {r: usable(bundle, design["capacity"].get(r), rd.cap, rd.kl) for r in RANKS}
         majority, below, beats, cannot, lead_small = {}, {}, {}, {}, {}
         for r in RANKS:
             if not (m_star and path_ok[r]):
@@ -1455,10 +1733,8 @@ def _main_reading(design: dict) -> Reading:
 def _variant_readings(bundle: dict) -> dict[str, list[Reading]]:
     d = bundle["design"]
     cap, budget, dense, c5, b5 = d["cap"], d["budget"], d.get("budget_dense_start"), d.get("alt_cap"), d.get("alt_budget")
-    arm5 = _arm(bundle, b5)
-    one = arm5 is not None and len(arm5["seeds"]) == 1
     return {
-        "cap5": [Reading("cap5", ("dauerfeuer", "gap", "few_components"), c5, b5, one_seed_ok=one)],
+        "cap5": [Reading("cap5", ("dauerfeuer", "gap", "few_components"), c5, b5, one_seed_ok=one_seed_pair(bundle))],
         "windows": [Reading("windows_shifted", ("gap", "recovery", "beats_capacity"), cap, budget, kl="shifted",
                             other_start=dense),
                     Reading("windows_late", ("gap",), cap, budget, kl="late", other_start=dense)],
@@ -1470,6 +1746,44 @@ def _variant_readings(bundle: dict) -> dict[str, list[Reading]]:
     }
 
 
+def _windows_plan_known(bundle: dict) -> bool:
+    """What the variant "Fenster" needs of the plan (section 6): "Die Variante Fenster liest zudem
+    jeden Pfad- und Kontroll-Arm des Plans, denn an ihnen hängt, ob E3 und die Kapazität dort
+    widerlegt sein können. Sie ist deshalb nur gelaufen, wenn die nie gekürzten unter ihnen
+    (Abschnitt 12) im Plan stehen, wenn jeder dieser Arme für jeden geplanten Seed KN und KA im
+    primären Fenster hat und wenn für jeden bekannt ist, ob er den Deckel hält und ob er
+    austrainiert ist."  The path arms and controls of the plan are those of every rank that
+    section 12 did not cut (:func:`cut_ranks`): a cut that section 12 does not allow takes no rank
+    out of the plan (section 12: "Ein geplanter Arm oder Seed ohne Ergebnisse ist nicht gelaufen,
+    nicht gekürzt"), whether the configuration still names its arms or not, so that the unknown
+    rank cannot carry a refutation in the windows.  True iff, for every rank that is not cut, the
+    path arm and the control each (1) are named by the design and, with a plan, planned, (2) have
+    results for exactly their planned seeds with both measures of the primary KL, (3) have a known
+    cap check (:func:`cap_ok` is not None) and (4) have a known answer to whether their objective
+    is above the cap arm's (:func:`_objective_higher` is not None; it is None also when the cap
+    arm's objective is unknown).  The ranks of :data:`REQUIRED_RANKS` are never cut, so a design
+    without the arms of rank 8 never meets (1).  A known failure is not checked here: an arm that
+    misses its cap or is not trained out counts as not run for its rank, "die Variante ist
+    trotzdem gelaufen"."""
+    d = bundle["design"]
+    planned, cut = d.get("planned"), cut_ranks(bundle)
+    for r in RANKS:
+        if r in cut:
+            continue
+        for role in ("path", "capacity"):
+            a = d[role].get(r)
+            if a is None or (planned is not None and a not in planned):
+                return False
+            arm = _arm(bundle, a)
+            if arm is None or set(arm["seeds"]) != set(_planned_seeds(bundle, a)):
+                return False
+            if any(_kl(bundle, a, "primary", m) is None for m in MEASURES):
+                return False
+            if cap_ok(bundle, a) is None or _objective_higher(bundle, a, d["cap"]) is None:
+                return False
+    return True
+
+
 def _variant_ran(bundle: dict, name: str, readings: list[Reading]) -> bool:
     """Did the variant run?  "Eine Variante ist gelaufen, wenn ihre eigenen Arme gelaufen sind
     (Deckel 5 %: A1c5 und A2c5, mit bestandenem „Deckel hält“ und „Budget-Parität“; Startpunkt:
@@ -1477,14 +1791,15 @@ def _variant_ran(bundle: dict, name: str, readings: list[Reading]) -> bool:
     (section 6).  So: the cap and budget arm of every reading ran with the same seeds and have
     both measures of the reading's KL; its blocks are decomposed, with every value that E1 and
     E4 read known (:func:`decomposition_unknown`: in a seed with a dense block all of them, in a
-    seed without one the credit denominator and the intact KL); and for the windows every path
-    arm and control that ran in the main analysis (primary KL, cap holds, trained out; after a
-    cut only those that exist) has both measures of the shifted KL.  The start variant also
-    needs A2dense's budget parity (a violated parity is the case of "gilt als gelaufen, ohne zu
-    widersprechen") and its objective against A2's ("Ein „widerlegt“ von A2dense zählt nur, wenn
-    sein Trainingsziel nicht höher ist als das von A2"; "Fehlen Ergebnisse von A2dense, ist die
-    Variante nicht gelaufen"): if either is unknown, the variant did not run (section 4, "Fehlende
-    Werte": "eine Variante, die sie braucht, ist nicht gelaufen")."""
+    seed without one the credit denominator and the intact KL); and for the windows the plan's
+    path arms and controls are known (:func:`_windows_plan_known`) and every one that counts in
+    the main analysis (primary KL, cap holds, trained out) has both measures of the shifted KL.
+    The cap5 variant also needs "Deckel hält" of A1c5 and the budget parity of A2c5 passed.  The
+    start variant also needs A2dense's budget parity (a violated parity is the case of "gilt als
+    gelaufen, ohne zu widersprechen") and its objective against A2's ("Ein „widerlegt“ von
+    A2dense zählt nur, wenn sein Trainingsziel nicht höher ist als das von A2"; "Fehlen Ergebnisse
+    von A2dense, ist die Variante nicht gelaufen"): if either is unknown, the variant did not run
+    (section 4, "Fehlende Werte": "eine Variante, die sie braucht, ist nicht gelaufen")."""
     d = bundle["design"]
     for rd in readings:
         if not _same_seeds(bundle, rd.cap, rd.budget):
@@ -1496,9 +1811,11 @@ def _variant_ran(bundle: dict, name: str, readings: list[Reading]) -> bool:
             if blk is None or decomposition_unknown(blk, _arm(bundle, rd.budget)["seeds"]):
                 return False
         if {"recovery", "beats_capacity"} & set(rd.conditions):
+            if not _windows_plan_known(bundle):
+                return False
             for r in RANKS:
                 for a in (d["path"].get(r), d["capacity"].get(r)):
-                    if usable(bundle, a, rd.cap, "primary", rd.one_seed_ok) and any(
+                    if usable(bundle, a, rd.cap) and any(
                             _kl(bundle, a, rd.kl, m) is None for m in MEASURES):
                         return False
     if name == "cap5":
@@ -1573,11 +1890,16 @@ def caveats_not_checked(bundle: dict, main_details: dict | None = None, sub: dic
     they do not change the verdict.  ``main_details``, ``sub``, ``seeds_with_block``, ``fam`` and
     ``readable``: the main reading's details, the subspace result, the seeds of A2 with a dense
     block, the main family and E5 per rank, for the caveats that need M*, r*, F, the dense credit
-    or E5.  The caveats on numbers of the measuring chain are checked on a prepared bundle only."""
+    or E5.  The caveats on numbers of the measuring chain are checked on a prepared bundle only,
+    and so is the plan: without ``design["planned"]`` the cuts of section 12 are inferred from the
+    results (:func:`cut_ranks`, :func:`one_seed_pair`), not read from the configuration as section
+    12 requires, and the list starts with :data:`CUTS_INFERRED`."""
     out = []
     main_details = main_details or {}
     if PREPARED in bundle:
         d, ch = bundle["design"], bundle.get("chain") or {}
+        if d.get("planned") is None:
+            out.append(CUTS_INFERRED)
         if (ch.get("calibration") or {}).get("outside_factor3") is None:
             out.append("Vorbehalt nicht prüfbar: Ob ein Kalibrierungswert außerhalb eines Faktors 3 der Quelle liegt, "
                        "ist unbekannt.")
@@ -1657,6 +1979,29 @@ def caveats(bundle: dict, fam: Family, main: dict, sub: dict, readable: dict) ->
     if parity_ok(bundle, d.get("budget_dense_start")) is False:
         notes.append("Der Startpunkt des Budget-Arms ist nicht geprüft.")
     return list(dict.fromkeys(notes))
+
+
+def plan_record(bundle: dict) -> dict:
+    """The plan and its cuts as the analysis took them (section 12): ``from_configuration``
+    (True: read from ``design["planned"]``; False: inferred from the results, see
+    :data:`CUTS_INFERRED`), ``main_grid`` (:func:`main_grid`: False for the design of another
+    experiment, which section 12 does not concern and which cuts nothing), ``one_seed_pair``
+    (cut 1, :func:`one_seed_pair`), ``ranks_cut`` (cut 2, :func:`cut_ranks`), ``not_allowed``
+    (:func:`cuts_not_allowed`; None without a plan and for a design that is not the main grid's:
+    nothing was checked against section 12) and ``without_results``: the planned arms, in the
+    plan's order, that did not run because the prepared bundle has no results of them for exactly
+    their planned seeds (no entry, an entry that :func:`_prepare_arm` rejects, or results for
+    other seeds); None without a plan (there is nothing to compare with)."""
+    d = bundle["design"]
+    planned, grid = d.get("planned"), main_grid(d)
+    return {
+        "from_configuration": planned is not None,
+        "main_grid": grid,
+        "one_seed_pair": one_seed_pair(bundle),
+        "ranks_cut": sorted(cut_ranks(bundle)),
+        "not_allowed": None if planned is None or not grid else cuts_not_allowed(d, list(bundle["seeds"])),
+        "without_results": None if planned is None else [a for a in planned if _arm(bundle, a) is None],
+    }
 
 
 def analyse(bundle: dict, *, reps: int = 100_000, reps_median: int = 10_000, boot_seed: int = 0) -> dict:
@@ -1741,5 +2086,6 @@ def analyse(bundle: dict, *, reps: int = 100_000, reps_median: int = 10_000, boo
         "literal_readings": literal_readings(bundle, main, sub),
         "bootstrap": {"reps": int(reps), "reps_median": int(min(reps_median, reps)), "seed": int(boot_seed),
                       "n_docs": None if n_docs is None else int(n_docs)},
+        "plan": plan_record(bundle),
         "input_problems": list(bundle[PREPARED]["problems"]),
     }
