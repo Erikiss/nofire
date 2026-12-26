@@ -147,7 +147,10 @@ Wörtlich nach der Quelle, gemessen auf den Auswertungsdokumenten im primären F
   auf den Schreibvektoren nach der Rotation. Terme des dichten Pfads zählen nicht mit.
 - **Credit**: Anteil eines Neurons an der positiven Masse eines Links,
   max(Σ_b C_ab, 0) / Σ_a′ max(Σ_b C_a′b, 0), gemittelt über alle starken Links der Schicht;
-  ebenso für die Key-Seite.
+  ebenso für die Key-Seite. Wie in der Quelle summiert sich der Credit einer Seite über ihre
+  Neuronen zu 1: Ein Link ohne positive Masse auf einer Seite zählt für deren Mittel nicht mit
+  (das kommt vor, weil der Link am nativen Head bestimmt wird, der Credit aber am Ersatz); die
+  Zahl solcher Links wird je Arm und Seite berichtet.
 - **Cancellation**: Σ|C_ab| / |Σ C_ab|, Median über die Links. **n80**: kleinste Zahl von
   Paaren, die 80 % der positiven Masse erklärt, Median über die Links.
 - **Next-Token-KL** (KN): KL(p_nativ ‖ p_Ersatz) der Next-Token-Verteilung, Mittel über alle
@@ -360,13 +363,15 @@ Für zwei Seeds und einen Head ist ⟨x, y⟩ die Kovarianz der beiden Logit-Bei
 Schlüsselpositionen, gewichtet mit dem nativen Attention-Muster und summiert über alle
 Query-Positionen. So gehen Abweichungen in zweiter Ordnung in die Attention-KL ein.
 F = Σ_h ⟨x_h, y_h⟩ / √(Σ_h ⟨x_h, x_h⟩ · Σ_h ⟨y_h, y_h⟩), summiert über die 16 Heads. Ein Head
-ohne dichten Teil trägt null bei. F hat ein Bootstrap-Intervall über die 48 Dokumente
+ohne dichten Teil trägt null bei; teilen sich Query-Heads einen Key-Head (Qwen3), hat ein
+Query-Head einen dichten Teil, wenn er dichte Query-Neuronen hat oder sein Key-Head dichte
+Key-Neuronen. F hat ein Bootstrap-Intervall über die 48 Dokumente
 (`stats.bootstrap_weights(48, 10 000, seed=0)`). Liefert eine Ziehung für F keinen Wert, hat F
 für dieses Seed-Paar kein Intervall, und der Teil ist dort unklar.
 
 | Zustand | Kriterium |
 |---|---|
-| erfüllt | Für jedes Seed-Paar liegt die untere Intervallgrenze von F bei mindestens 0,7, für den Block und für den Pfad, und F des Blocks liegt in jedem Seed-Paar über allen Werten der Nachbarn desselben Paars (Abschnitt 6). |
+| erfüllt | Für jedes Seed-Paar liegt die untere Intervallgrenze von F bei mindestens 0,7, für den Block und für den Pfad, und F des Blocks liegt in jedem Seed-Paar über allen Werten der Nachbarn desselben Paars, jeweils über dieselben Heads gerechnet (Abschnitt 6). |
 | widerlegt | Für jedes Seed-Paar liegt die obere Intervallgrenze von F bei höchstens 0,3, für den Block oder für den Pfad. |
 
 Voraussetzung für den Block: ein dichter Block in mindestens zwei Seeds; für den Block
@@ -444,24 +449,38 @@ gezogen; Neuronen, die auf den Dokumenten nie feuern, zählen nicht mit. Ihr Zie
 der kleinere von zwei Werten: Credit des Blocks, halber Credit der sparsamen Neuronen dieses
 Heads (Toleranz 10 %). Gezogen wird in zufälliger Reihenfolge, bis der Credit das Ziel
 erreicht; genommen wird die Menge, die dem Ziel am nächsten liegt, also die letzte darunter
-oder die erste darüber. Das erreichte Verhältnis und die Zahl der Neuronen ohne Credit in
-der Menge werden je Block ausgewiesen. Eine Ziehung besteht aus einer Menge für jeden Block; es gibt 40 je Seed, für
-die Attention-KL alle, für die Next-Token-KL die ersten 10.
+oder die erste darüber. Das erreichte Verhältnis, sein Mittel über die Ziehungen und die Zahl
+der Neuronen ohne Credit in der Menge werden je Block ausgewiesen. Ist das Ziel 0 (der Block
+oder die sparsamen Neuronen seines Heads tragen keinen Credit, etwa in einem Head ohne
+starken Link), bekommt der Block keine Menge. Eine Ziehung besteht aus je einer Menge für
+jeden Block, für den eine gefunden wird; es gibt 40 je Seed, für die Attention-KL alle, für
+die Next-Token-KL die ersten 10. Ein Head ist in einer Ziehung **gedeckt**, wenn jeder dichte
+Block, den er liest (sein Query-Block und der Key-Block seines Key-Heads), dort eine Menge
+hat; ein Head ohne dichten Block ist immer gedeckt. Verglichen wird je Ziehung nur über ihre
+gedeckten Heads: Die Werte der Ziehung und die der dichten Blöcke, mit denen sie verglichen
+werden, kommen aus denselben Heads (Attention-KL je Head, Logit-Beiträge je Head).
 
 - **Ersetzbarkeit (E4).** Eine Ziehung zählt, wenn ihr Entfernen die Attention-KL um mehr
-  als 0,1 % von KA(A2) erhöht und ihr Restschaden bei c(σ) bekannt ist. Die Ersetzbarkeit ist spezifisch, wenn über alle Seeds
-  weniger als 5 % und in keinem Seed mehr als 10 % der zählenden Ziehungen bei der Stufe
-  c(σ) einen Restschaden ρ_KA haben, der höchstens so groß ist wie der der dichten Blöcke.
+  als 0,1 % von KA(A2) erhöht, ihr Restschaden bei c(σ) bekannt ist und der Restschaden der
+  dichten Blöcke in denselben Heads bekannt ist (ihr Entfernungsschaden dort positiv). Die
+  Ersetzbarkeit ist spezifisch, wenn über alle Seeds weniger als 5 % und in keinem Seed mehr
+  als 10 % der zählenden Ziehungen bei der Stufe c(σ) einen Restschaden ρ_KA haben, der
+  höchstens so groß ist wie der der dichten Blöcke in denselben Heads.
   Zählt über die Seeds mit Block weniger als die Hälfte der geplanten Ziehungen oder in einem
-  dieser Seeds keine, ist c(σ) in einem Seed mit Block nicht definiert, oder haben in einem
-  Seed Blöcke mit mehr als der Hälfte seines dichten Credits keine Vergleichsmenge, ist die
-  Spezifität nicht prüfbar und E4 nicht erfüllt. Ein Block hat keine Vergleichsmenge, wenn in weniger als der Hälfte der
+  dieser Seeds keine, ist c(σ) in einem Seed mit Block nicht definiert, oder tragen in einem
+  Seed Blöcke ohne Vergleichsmenge mehr als die Hälfte seines dichten Credits oder mehr als
+  die Hälfte seines Schadens S_KA(nichts), ist die Spezifität nicht prüfbar und E4 nicht
+  erfüllt. Ein Block hat keine Vergleichsmenge, wenn in weniger als der Hälfte der
   Ziehungen eine Menge im Toleranzband seines Ziel-Credits gefunden wird (bis zu 200
-  Versuche je Block und Ziehung); der Anteil wird am gepoolten Credit der dichten Neuronen
-  beider Seiten gemessen. Fehlt diese Angabe für einen Seed mit Block, ist die Spezifität
-  nicht prüfbar.
+  Versuche je Block und Ziehung). Der Anteil am Credit wird am gepoolten Credit der dichten
+  Neuronen beider Seiten gemessen, der Anteil am Schaden an den Heads, die einen Block ohne
+  Vergleichsmenge lesen (Schaden S_KA(nichts) je Head, negative Werte als 0). Fehlt eine
+  dieser Angaben für einen Seed mit Block, ist die Spezifität nicht prüfbar.
 - **Funktion über Seeds (Unterraum).** F wird für die ersten 10 Ziehungen gerechnet,
-  Ziehung i des einen Seeds gegen Ziehung i des anderen.
+  Ziehung i des einen Seeds gegen Ziehung i des anderen, über die Heads, die in Ziehung i in
+  beiden Seeds gedeckt sind; F des Blocks, mit dem dieser Wert verglichen wird, über dieselben
+  Heads. Ist eines der beiden F dort nicht definiert (ein Teil ohne Beitrag), hat die Ziehung
+  keinen Wert.
 - **Berichtet** für Block und Nachbarn: Entfernungsschaden, Restschaden je Stufe und der
   Anteil der Varianz des Logit-Beitrags, den der relative Abstand erklärt.
 
@@ -520,11 +539,22 @@ ausgewiesen.
 Für 200 starke Links je Arm (A1 und A2) und ihr stärkstes Neuronenpaar: Das Token an der
 Key-Position wird durch 8 andere ersetzt, der übrige Kontext bleibt. Feuern beide Neuronen
 in mindestens der Hälfte der Ersetzungen trotzdem, gilt der Link als gemeinsamer Kontext.
-Daneben steht für jeden Link der Wert, der zu erwarten wäre, wenn beide Neuronen unabhängig
-mit ihren Feuerraten feuerten (Wahrscheinlichkeit, dass beide in mindestens 4 von 8
-Ersetzungen feuern), und die Anteile werden getrennt nach dicht × dicht, dicht × sparsam und
-sparsam × sparsam berichtet: Bei dichten Neuronen ist „beide feuern trotzdem“ schon wegen
-ihrer Raten häufig. Kein Query-Key-Paar wird im Befund als Mechanismus bezeichnet, ohne dass
+Gezogen wird ohne Zurücklegen, je Link zuerst ein Head gleichverteilt unter den Heads, die
+noch Links haben, dann einer seiner Links; die Anteile beschreiben damit eine nach Heads
+ausgeglichene Auswahl, und die Zahl der Links je Head steht daneben. Nicht eingeordnet werden
+Links ohne positives Paar, Links mit s = t (die Ersetzung träfe auch das Query-Token) und
+Links, deren Key-Neuron an s schweigt (es trägt durch sein Schweigen bei, „trotzdem feuern“
+hat dort keinen Bezug); die Anteile beziehen sich auf die eingeordneten Links, und die Zahl
+je Grund wird berichtet.
+
+Daneben steht für jeden Link der Wert, der zu erwarten wäre, wenn das Key-Neuron unabhängig
+mit seiner Feuerrate r_b feuerte: die Wahrscheinlichkeit, dass es in mindestens 4 der
+Ersetzungen feuert, in denen das Query-Neuron feuert, P(Bin(n_a, r_b) ≥ 4) mit n_a der Zahl
+dieser Ersetzungen. Das Query-Token bleibt beim Ersetzen stehen, das Query-Neuron feuert
+deshalb meist weiter; der Wert für zwei unabhängig feuernde Neuronen, P(Bin(8, r_a · r_b) ≥ 4),
+läge zu niedrig und steht nur zum Vergleich daneben. Die Anteile werden getrennt nach
+dicht × dicht, dicht × sparsam und sparsam × sparsam berichtet: Bei dichten Neuronen ist
+„beide feuern trotzdem“ schon wegen ihrer Raten häufig. Kein Query-Key-Paar wird im Befund als Mechanismus bezeichnet, ohne dass
 diese Prüfung daneben steht. Der „Auslöser“ ist hier das Token an der Key-Position; das ist eine Lesart
 der Vorgabe.
 
@@ -804,7 +834,7 @@ Entscheidung gilt die Vorgabe.
 | Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 14 % statt etwa 3 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. |
 | Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken: Bei einer Seed-Streuung von 5 % von KL(A1) mit gemeinsamem Anteil kam die Simulation mit fünf Seeds auf 47 statt 5 % Ja (Abschnitt 14). |
 | Kleinster relevanter Effekt | Eine belegte Lücke unter 10 % ist ein Nein. | Wortlaut: Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10“ in der Zeile „erfüllt“, und „widerlegt“ verlangt zusätzlich, dass die Zeile „erfüllt“ nicht gilt. |
-| Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor; ihr Anteil am dichten Credit steht als Vorbehalt neben einem Ja. |
+| Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor; ihr Anteil am dichten Credit und am Schaden S_KA(nichts) steht als Vorbehalt neben einem Ja. |
 | Block und Pfad | F zwischen Block und Pfad ist ein Vorbehalt. | F zwischen Block und Pfad von mindestens 0,5 in jedem Seed wird Teil der Bedingung Unterraum. |
 | Budget | Kürzungen ab 48 A100-Stunden | anderer Wert |
 
@@ -844,6 +874,15 @@ Entscheidung gilt die Vorgabe.
   Voraktivierung bleibt nach Mittelwert und bester linearer Näherung bei 7 % Feuerrate etwa
   76 % des Entfernungseffekts übrig, bei 20 % etwa 51 %, bei 50 % etwa 18 %, bei 80 % etwa
   3 %. Sparsame Mengen werden die Schwelle deshalb kaum je erreichen.
+- Ein dichter Block ohne Credit hat keine Nachbarn, etwa einer, der in einem Head ohne
+  starken Link nur die Attention auf den Sink regelt (Weg (b) von E1). Trägt solches
+  Dauerfeuer mehr als die Hälfte des Schadens, ist die Spezifität nicht prüfbar und E4 nicht
+  erfüllt: Ein Ja ist dann ausgeschlossen, auch wenn das Dauerfeuer so aussieht, wie die
+  Hypothese es erwartet (Alternative in Abschnitt 13).
+- Jede Nachbarmenge liegt im Toleranzband ihres Ziels, ihr Mittel über die Ziehungen aber
+  nicht genau auf dem Ziel: Bei klumpigem Credit (wenige sparsame Neuronen tragen fast alles)
+  lag es in konstruierten Fällen zwischen 0,94 und 1,03 des Ziels, bei glattem Credit
+  innerhalb von 1 ± 0,02.
 - Der Pilot wählt Lernrate und Koeffizient bei 20 % des Umfangs. Die beste Einstellung für
   den vollen Umfang kann eine andere sein.
 - F steigt mit dem Anteil, den ein Teil an der Funktion des Heads hat: Zwei Teile, die je
