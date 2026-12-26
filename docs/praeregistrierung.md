@@ -500,8 +500,8 @@ Eine Variante **widerspricht** einer Bedingung, wenn die Bedingung dort den
 entgegengesetzten Zustand hat (erfüllt gegen widerlegt). Für ein Ja genügt bei der Variante
 Deckel 5 % nicht, dass sie nicht widerspricht: Dort müssen E1, E2 und E4 erfüllt sein
 (Abschnitt 7, Regel 4), weil der Auftrag die Kernaussagen mit Deckel 5 % wiederholt sehen
-will. Ohne diese Forderung endete eine Simulation, in der der Deckel 5 % nichts kostet, in 3
-bis 24 % der Fälle mit einem Ja (Abschnitt 14).
+will. Ohne diese Forderung endete eine Simulation, in der der Deckel 5 % nichts kostet, in 5
+bis 19 % der Fälle mit einem Ja (Abschnitt 14).
 
 Eine Variante ist **gelaufen**, wenn ihre eigenen Arme gelaufen sind (Deckel 5 %: A1c5 und
 A2c5, mit bestandenem „Deckel hält“ und „Budget-Parität“; Startpunkt: A2dense) und jede
@@ -840,13 +840,13 @@ Entscheidung gilt die Vorgabe.
 
 | Punkt | Vorgabe | Alternative |
 |---|---|---|
-| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 14 % statt etwa 3 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. |
-| Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken: Bei einer Seed-Streuung von 5 % von KL(A1) mit gemeinsamem Anteil kam die Simulation mit fünf Seeds auf 47 statt 5 % Ja (Abschnitt 14). |
+| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 6 % ohne und 5 % mit gemeinsamem Anteil der Arme eines Seeds; dieselben Experimente mit ihren ersten drei Seeds: 1 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. Bei wahrer Hypothese stieg die Ja-Rate bei τ = 5 % mit fünf Seeds von 20 auf 56 % ohne und von 9 auf 13 % mit gemeinsamem Anteil (Abschnitt 14). |
+| Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken: Bei einer Seed-Streuung von 5 % von KL(A1) mit gemeinsamem Anteil kam die Simulation bei wahrer Hypothese mit fünf Seeds auf 56 statt 13 % Ja, mit drei Seeds auf 23 statt 9 %. Fällt A2 in einem von fünf Seeds aus, steigt das Risiko eines falschen Ja dafür von 5 auf 14 % (Abschnitt 14). |
 | Kleinster relevanter Effekt | Eine belegte Lücke unter 10 % ist ein Nein. | Wortlaut: Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10“ in der Zeile „erfüllt“, und „widerlegt“ verlangt zusätzlich, dass die Zeile „erfüllt“ nicht gilt. |
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor; ihr Anteil am dichten Credit und am Schaden S_KA(nichts) steht als Vorbehalt neben einem Ja. |
 | Block und Pfad | F zwischen Block und Pfad ist ein Vorbehalt. | F zwischen Block und Pfad von mindestens 0,5 in jedem Seed wird Teil der Bedingung Unterraum. |
 | Budget | Kürzungen ab 48 A100-Stunden | anderer Wert |
-| Zentrierung | Jede Seite ohne Pinning liest x − c (Abschnitt 2), in allen Armen. | Ohne Zentrierung: A2 bildet seine stärksten dichten Neuronen schneller, aber mit AdamW verstummt die Mehrheit der Query-Neuronen von A1 (Sondierung 2), was den Preis des Deckels aufbläht. Oder vorher A2 in voller Länge mit und ohne Zentrierung (Seed 0; zwei Läufe, nach der Schätzung in Abschnitt 12 zusammen etwa 1 bis 1,5 A100-Stunden): Holt A2 zentriert dort auf (Kriterien von Sondierung 3), bleibt die Zentrierung ohne Vorbehalt. |
+| Zentrierung | Jede Seite ohne Pinning liest x − c (Abschnitt 2), in allen Armen. | Ohne Zentrierung: A2 bildet seine stärksten dichten Neuronen schneller, aber mit AdamW verstummt die Mehrheit der Query-Neuronen von A1 (Sondierung 2), was den Preis des Deckels aufbläht. Oder vorher A2 in voller Länge mit und ohne Zentrierung, dazu A1, aus dem das Budget kommt (Seed 0; nach der Schätzung in Abschnitt 12 etwa 1 bis 2 A100-Stunden): Holt A2 zentriert dort auf (Kriterien von Sondierung 3), bleibt die Zentrierung ohne Vorbehalt. |
 
 ## 14. Grenzen, die vorab bekannt sind
 

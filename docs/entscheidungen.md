@@ -384,9 +384,9 @@ gelten nur unter diesen Annahmen.
   wichtigsten Folgen:
   - **Deckel 5 % muss für ein Ja erfüllt sein [Entscheidung, gemessen]**: Vorher genügte es,
     dass die Variante nicht widerspricht. In einer simulierten Welt, in der der Deckel 5 %
-    nichts kostet, endete die Regel dann in 3 bis 24 % der Fälle mit Ja, weil E2 dort nur
-    „unklar“ war. Mit der Forderung in keinem Fall; bei wahrer Hypothese blieb die Ja-Rate
-    unverändert. Der Auftrag verlangt die Kernaussagen auch mit Deckel 5 %.
+    nichts kostet, endete die Regel dann in 5 bis 19 % der Fälle mit Ja, weil E2 dort nur
+    „unklar“ war. Mit der Forderung in 1 von 3 240 Fällen; bei wahrer Hypothese blieb die
+    Ja-Rate unverändert (Kennlinie mit dem endgültigen Regelcode, `checks/kennlinie/`). Der Auftrag verlangt die Kernaussagen auch mit Deckel 5 %.
   - **Fehlende Werte [Entscheidung]**: Der Robustheits-Angriff fand 21 Stellen, an denen
     eine fehlende, gekürzte oder nicht endliche Größe still als „bestanden“ oder „widerlegt“
     zählte, etwa eine fehlende Angabe ungedeckter Blöcke (las sich als 0), ein NaN im
@@ -400,8 +400,9 @@ gelten nur unter diesen Annahmen.
     Rang gelaufen ist oder geplant gekürzt wurde. Sonst verschob ein fehlender Arm r* still
     auf einen größeren Rang, und der Unterraum verglich einen anderen Pfad.
   - **Seed-Kriterium nach Wortlaut bleibt [Entscheidung]**: Die Simulation zeigt, dass
-    Klausel (2) bei gemeinsam schwankenden Armen eines Seeds mit mehr Seeds nicht besser
-    wird (Präregistrierung, Abschnitt 14). Sie ist der Wortlaut des Auftrags; die
+    Klausel (2) bei gemeinsam schwankenden Armen eines Seeds mit mehr Seeds kaum besser
+    wird (bei wahrer Hypothese und τ = 5 %: Ja in 9 % mit drei und 13 % mit fünf Seeds;
+    ohne gemeinsamen Anteil 20 und 56 %; Präregistrierung, Abschnitt 14). Sie ist der Wortlaut des Auftrags; die
     Alternative steht in Abschnitt 13 zur Wahl.
 
 ## 10. Abweichungen vom Auftrag
