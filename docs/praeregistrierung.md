@@ -106,6 +106,12 @@ Batchgröße oder den Koeffizienten des Deckels. Gesetzt sind hier (Annahmen, be
   Pinning, den Keys, erreicht er nur die Schwelle: Das Pinning zieht dort das Batch-Mittel der
   Positionen ab 1 ab, die Gewichte verschieben das Mittel also nicht, und über alle Positionen
   gemittelt käme ihr Gradient allein von Position 0 (`docs/entscheidungen.md`, Abschnitt 2).
+  Sondierung 4 hat beide Wege für die Keys auf Pythia-410m verglichen, die Schwelle allein und
+  das Mittel über alle Positionen (`checks/sondierung_deckel/README.md`). Am Ende hielt der
+  Deckel in keiner der vier Varianten (je Weg Koeffizient 10 und 100; Abschnitt 14). Einen
+  durchgehenden Vorteil der Schwelle allein zeigte die Messung am Ende nicht: Über dem
+  1,15-Fachen des Deckels lagen auf der Key-Seite 2,7 gegen 3,3 % der Neuronen bei
+  Koeffizient 10 und 2,2 gegen 1,5 % bei Koeffizient 100.
   Budget-Arme: (r̄_h − Budget_h)² auf der mittleren
   Feuerrate r̄_h eines Heads, mal Zahl der Neuronen, in beide Richtungen: A2 soll pro Token
   so viele aktive Neuronen haben wie A1, nicht mehr und nicht weniger.
@@ -475,7 +481,9 @@ werden, kommen aus denselben Heads (Attention-KL je Head, Logit-Beiträge je Hea
 
 - **Ersetzbarkeit (E4).** Eine Ziehung zählt, wenn ihr Entfernen die Attention-KL um mehr
   als 0,1 % von KA(A2) erhöht, ihr Restschaden bei c(σ) bekannt ist und der Restschaden der
-  dichten Blöcke in denselben Heads bekannt ist (ihr Entfernungsschaden dort positiv). Die
+  dichten Blöcke in denselben Heads bekannt ist. Auch das Entfernen der dichten Blöcke muss
+  die Attention-KL in diesen Heads um mehr als 0,1 % von KA(A2) erhöhen, gemessen wie bei der
+  Ziehung; bei einem kleineren Schaden wäre ihr Restschaden ein Verhältnis aus Rauschen. Die
   Ersetzbarkeit ist spezifisch, wenn über alle Seeds weniger als 5 % und in keinem Seed mehr
   als 10 % der zählenden Ziehungen bei der Stufe c(σ) einen Restschaden ρ_KA haben, der
   höchstens so groß ist wie der der dichten Blöcke in denselben Heads.
@@ -920,6 +928,19 @@ Entscheidung gilt die Vorgabe.
   innerhalb von 1 ± 0,02.
 - Der Pilot wählt Lernrate und Koeffizient bei 20 % des Umfangs. Die beste Einstellung für
   den vollen Umfang kann eine andere sein.
+- Vielleicht findet der Pilot keine Einstellung, bei der der Deckel hält. Dann startet das
+  Hauptraster nicht ohne Rückfrage (Abschnitt 10, Regel 5). In Sondierung 4
+  (`checks/sondierung_deckel/README.md`) hielt der Deckel bei keiner der vier Varianten.
+  Geprüft wurden auf Pythia-410m zwei Wege für den Gradienten der Hinge auf der Key-Seite, über
+  die Schwelle allein und über das Mittel aller Positionen (Abschnitt 2), je mit Koeffizient 10
+  und 100. Am Ende lagen auf der Key-Seite 1,5 bis 3,3 % der Neuronen über dem 1,15-Fachen des
+  Deckels, auf der Query-Seite 1,2 bis 23,4 %. Erlaubt ist höchstens 1 %. Dichte Neuronen gab
+  es keine. Mit den Grundwerten aus Regel 5 (Lernraten-Faktor 1, Koeffizient 10) und der
+  Schwelle allein waren es 2,7 % auf der Key-Seite und 20,7 % auf der Query-Seite. Die
+  Sondierung lief 1 220 Schritte wie der Pilot, aber mit 2 statt 16 Sequenzen je Schritt, nur
+  mit Lernraten-Faktor 1 und mit einem Seed. Ihre 256 Trainingssequenzen kamen je etwa zehnmal
+  vor. Nach der Einschätzung vor dem Lauf macht das ein Halten dort eher schwerer als im
+  Piloten.
 - F steigt mit dem Anteil, den ein Teil an der Funktion des Heads hat: Zwei Teile, die je
   fast die ganze Funktion tragen, stimmen überein, was immer sie sonst unterscheidet.
   Deshalb der Vergleich mit den Nachbarn.

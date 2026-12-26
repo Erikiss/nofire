@@ -1,0 +1,106 @@
+{
+ "A1_new_c10": {
+  "carrier": "new",
+  "coef": 10.0,
+  "n_tokens": 262144,
+  "heldout_pattern_kl": 1.201688185843555,
+  "heldout_output_nmse": 0.5824026932953389,
+  "heldout_loss": 1.784090879138894,
+  "rates": {
+   "q": {
+    "rate_mean": 0.06571885943412781,
+    "rate_max": 0.14786911010742188,
+    "frac_over_cap": 0.20703125,
+    "n_dense": 0,
+    "n_neurons": 2048
+   },
+   "k": {
+    "rate_mean": 0.05737946555018425,
+    "rate_max": 0.13232803344726562,
+    "frac_over_cap": 0.02734375,
+    "n_dense": 0,
+    "n_neurons": 2048
+   }
+  },
+  "rule1_holds": false,
+  "train_seconds": 1518.7107615470886
+ },
+ "A1_new_c100": {
+  "carrier": "new",
+  "coef": 100.0,
+  "n_tokens": 262144,
+  "heldout_pattern_kl": 1.5744995161216027,
+  "heldout_output_nmse": 0.7225574406424918,
+  "heldout_loss": 2.2970569567640946,
+  "rates": {
+   "q": {
+    "rate_mean": 0.04665864631533623,
+    "rate_max": 0.15636062622070312,
+    "frac_over_cap": 0.01220703125,
+    "n_dense": 0,
+    "n_neurons": 2048
+   },
+   "k": {
+    "rate_mean": 0.057510508224368095,
+    "rate_max": 0.12405776977539062,
+    "frac_over_cap": 0.02197265625,
+    "n_dense": 0,
+    "n_neurons": 2048
+   }
+  },
+  "rule1_holds": false,
+  "train_seconds": 1519.4987304210663
+ },
+ "A1_old_c10": {
+  "carrier": "old",
+  "coef": 10.0,
+  "n_tokens": 262144,
+  "heldout_pattern_kl": 1.2200018473493885,
+  "heldout_output_nmse": 0.5918708547372574,
+  "heldout_loss": 1.8118727020866459,
+  "rates": {
+   "q": {
+    "rate_mean": 0.06684279628098011,
+    "rate_max": 0.16625595092773438,
+    "frac_over_cap": 0.234375,
+    "n_dense": 0,
+    "n_neurons": 2048
+   },
+   "k": {
+    "rate_mean": 0.058340298011898994,
+    "rate_max": 0.12984848022460938,
+    "frac_over_cap": 0.033203125,
+    "n_dense": 0,
+    "n_neurons": 2048
+   }
+  },
+  "rule1_holds": false,
+  "train_seconds": 1519.9532749652863
+ },
+ "A1_old_c100": {
+  "carrier": "old",
+  "coef": 100.0,
+  "n_tokens": 262144,
+  "heldout_pattern_kl": 1.6869919025884055,
+  "heldout_output_nmse": 0.764361629161213,
+  "heldout_loss": 2.4513535317496187,
+  "rates": {
+   "q": {
+    "rate_mean": 0.04878582805395126,
+    "rate_max": 0.146209716796875,
+    "frac_over_cap": 0.02099609375,
+    "n_dense": 0,
+    "n_neurons": 2048
+   },
+   "k": {
+    "rate_mean": 0.05560739152133465,
+    "rate_max": 0.09616851806640625,
+    "frac_over_cap": 0.01513671875,
+    "n_dense": 0,
+    "n_neurons": 2048
+   }
+  },
+  "rule1_holds": false,
+  "train_seconds": 1514.3743770122528
+ }
+}

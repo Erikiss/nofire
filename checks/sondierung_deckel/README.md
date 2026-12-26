@@ -264,3 +264,75 @@ Grenzen: ein Seed, 2 Sequenzen je Schritt statt 16, und die 256 zwischengespeich
 Trainingssequenzen kommen je etwa zehnmal vor. Die Raten auf dem zurückgehaltenen Strom
 streuen deshalb stärker als im Piloten. Das macht ein Halten in diesem Lauf eher schwerer
 als im Piloten.
+
+### Ergebnis von Lauf 4
+
+Gelaufen am 26.12.2026 auf der CPU, 2,5 Stunden (davon 15 Minuten für die
+Kalibrierungseingaben, die Basis und die Eingaben der Schicht und 21 Minuten für die Messung am
+Ende). Die Zahlen stehen in `sondierung4_L10.jsonl` (Messung während des Laufs, je Zeile ein
+Arm und ein Messschritt) und in `sondierung4_L10_final.json` (Messung am Ende). Skript, Paket
+und Konfiguration des Laufs haben die Prüfsummen aus `sondierung4_inputs.sha256`. Regel 1 hat
+das Skript am Ende selbst mit `gates.cap_holds` geprüft.
+
+Die Messung am Ende läuft über 262 144 Tokens. Je Seite sind es 2 048 Neuronen. Das
+Trainingsziel ist wie im Piloten der Treue-Fehler auf dem zurückgehaltenen Strom, ohne Hinge.
+
+| Variante | Query: über 1,15 × Deckel | Query: dicht (≥ 20 %) | Query: mittlere Rate | Key: über 1,15 × Deckel | Key: dicht (≥ 20 %) | Key: mittlere Rate | Trainingsziel (zurückgehaltener Strom) | Regel 1 |
+|---|---|---|---|---|---|---|---|---|
+| neuer Träger, Koeffizient 10 | 20,7 % | 0 | 6,6 % | 2,7 % | 0 | 5,7 % | 1,784 | hält nicht |
+| neuer Träger, Koeffizient 100 | 1,2 % | 0 | 4,7 % | 2,2 % | 0 | 5,8 % | 2,297 | hält nicht |
+| alter Träger, Koeffizient 10 | 23,4 % | 0 | 6,7 % | 3,3 % | 0 | 5,8 % | 1,812 | hält nicht |
+| alter Träger, Koeffizient 100 | 2,1 % | 0 | 4,9 % | 1,5 % | 0 | 5,6 % | 2,451 | hält nicht |
+
+Regel 1 hält bei keiner Variante, auf keiner der beiden Seiten. Erlaubt sind je Seite höchstens
+1 % der Neuronen über dem 1,15-Fachen des Deckels, also 20 von 2 048. Es waren auf der
+Query-Seite 424, 25, 480 und 43 Neuronen, auf der Key-Seite 56, 45, 68 und 31 (Reihenfolge der
+Tabelle). Dichte Neuronen gibt es auf keiner Seite. Dieser Teil der Regel hält überall. Auch
+die Key-Seite allein hielte bei keiner Variante.
+
+Folge nach der vorab festgelegten Regel: Es gilt der dritte Fall. „Hält sie bei keiner
+Variante, bleibt der neue Träger. Er beseitigt einen Mechanismus, den die Testmodelle zeigen.
+Die Präregistrierung nennt dann das Risiko, dass der Pilot keine Einstellung findet, bei der
+der Deckel hält (Regel 5: Das Hauptraster startet dann nicht ohne Rückfrage).“
+
+Nur berichtet: Beim alten Träger wächst der Anteil der Key-Neuronen über dem 1,15-Fachen des
+Deckels am Ende nicht von Koeffizient 10 zu 100, er fällt von 3,3 auf 1,5 %. Auf den
+Testmodellen war er am Ende ihres Laufs gestiegen. Nur während des Laufs wuchs er hier früh mit
+dem Koeffizienten: nach 50 Schritten von 87 % bei Koeffizient 10 auf 98 % bei Koeffizient 100.
+Von Schritt 50 bis 800 lag er bei Koeffizient 100 in jeder Messung während des Laufs höher als
+bei 10, danach wechselte die Reihenfolge.
+
+Verlauf während des Laufs, gemessen auf den ersten 16 Sequenzen des zurückgehaltenen Stroms.
+Diese Zahlen weichen von der Messung am Ende ab.
+
+- Beim Start lagen in allen Varianten 24,8 % der Key-Neuronen und 22,8 % der Query-Neuronen
+  über dem 1,15-Fachen des Deckels. Dicht waren 3 Key-Neuronen, die mittlere Key-Rate lag bei
+  7,2 %.
+- Mit altem Träger waren nach 50 Schritten 985 Key-Neuronen dicht (Koeffizient 10) und 1 893
+  (Koeffizient 100). Die mittlere Key-Rate lag in derselben Reihenfolge bei 24 und 47 %. Mit
+  neuem Träger waren es 4 und 6 dichte Key-Neuronen, bei einer mittleren Key-Rate von 7,3 %.
+- Ab Schritt 250 hatte die Key-Seite in jeder Messung höchstens 2 dichte Neuronen mit altem
+  Träger und höchstens 4 mit neuem.
+- Bei Schritt 1 220 lagen in allen Varianten 5,7 bis 6,7 % der Key-Neuronen über dem
+  1,15-Fachen des Deckels. In der Messung am Ende waren es 1,5 bis 3,3 %.
+- Auf der Query-Seite lag dieser Anteil bei Koeffizient 10 von Schritt 250 bis 550 zwischen 44
+  und 60 %, mit bis zu 84 dichten Neuronen. Bei Schritt 1 220 waren es 27 % (neuer Träger) und
+  29 % (alter Träger). Bei Koeffizient 100 waren es dort 2,3 und 3,4 %.
+
+Was die Zahlen zeigen, mit den Grenzen oben:
+
+- Am Ende zeigt der Lauf auf der Key-Seite keinen durchgehenden Vorteil des neuen Trägers: Bei
+  Koeffizient 10 lagen mit ihm weniger Neuronen über dem 1,15-Fachen des Deckels als mit dem
+  alten (2,7 gegen 3,3 %), bei Koeffizient 100 mehr (2,2 gegen 1,5 %). Der neue Träger bleibt
+  nach der vorab festgelegten Regel, weil er einen Mechanismus beseitigt, den die Testmodelle
+  zeigen, nicht wegen eines Ergebnisses auf Pythia-410m.
+- Der frühe Anstieg mit altem Träger hielt nicht an: Ab Schritt 250 waren höchstens 2
+  Key-Neuronen dicht, am Ende keines.
+- Die Messung während des Laufs bei Schritt 1 220 und die Messung am Ende sehen denselben Stand
+  des Trainings, die eine auf den ersten 16, die andere auf allen 256 Sequenzen des
+  zurückgehaltenen Stroms. Auf den 16 Sequenzen liegt der Key-Anteil über dem 1,15-Fachen des
+  Deckels zwei- bis knapp viermal so hoch wie am Ende, obwohl die mittlere Key-Rate dort in
+  jeder Variante niedriger ist (5,4 bis 5,6 % gegen 5,6 bis 5,8 %). Die Ursache ist nicht
+  geprüft.
+- Ob der Pilot mit 16 Sequenzen je Schritt und den übrigen Einstellungen seines Rasters eine
+  Einstellung findet, bei der der Deckel hält, zeigt dieser Lauf nicht.
