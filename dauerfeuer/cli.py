@@ -275,12 +275,10 @@ def main(argv: list[str] | None = None) -> int:
         log(str(run_stage("compare", _session(cfg, args), cfg, args)))
     elif cmd in ("run-seeds", "run-all"):
         if cmd == "run-all":
-            from .pool import TokenPool
-            from .session import data_tag
-
-            pool_dir = RunPaths.make(args.out, cfg.name).data_root / data_tag(cfg)
-            if args.force or not TokenPool.exists(pool_dir):
-                log(str(stage_prepare_data(cfg, args)))
+            # never skipped because a pool exists: prepare-data reuses a pool of this config without reading
+            # the source, refuses a pool of another fingerprint (other data settings or an older pool
+            # format) and rebuilds with --force
+            log(str(stage_prepare_data(cfg, args)))
         if many_gpus:
             fan_out("run-seeds", cfg, args, [cmd, *argv[1:]])
             sess = _session(cfg, args) if cmd == "run-all" else None

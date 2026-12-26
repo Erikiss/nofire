@@ -891,11 +891,6 @@ def test_load_pool_refuses_arrays_that_do_not_fit_the_config(source, tmp_path):
     assert D.load_pool(short, tmp_path / "short").n_train == 14
 
 
-@pytest.mark.xfail(raises=pytest.fail.Exception, strict=False,
-                   reason="dauerfeuer/session.py and dauerfeuer/cli.py (shared, not of this package) do not "
-                          "check a stored pool: open_session loads it without data.load_pool, and run-all skips "
-                          "prepare-data when a pool exists; see the report of the data package, shared-file "
-                          "requests")
 @pytest.mark.parametrize("stored", ["other_data_settings", "older_format"])
 def test_open_session_refuses_a_pool_of_other_data_settings(source, tmp_path, monkeypatch, stored):
     """Finding F1 of the wave-1 review, end to end: the pool of config A must not be used for

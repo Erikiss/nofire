@@ -22,11 +22,11 @@ diesem Lauf festgelegt worden. Ergebnis: **Schicht 10** (gezählt ab 0).
   und die Hashes stehen in `checks/charakterisierung/README.md`. Gespeichert wurden auch die
   Rohstatistiken: Summen je Abstand und je Schlüsselposition, Quadratsummen, Dokumente je
   Teil.
-- Aus den Rohstatistiken ist die Wahl mit einem eigenen Skript nachgerechnet
-  (`checks/charakterisierung/choose_layer_v3.py`). Es gibt dieselben R² wie die Tabelle
-  (größte Abweichung 0) und dieselbe Wahl. Die Nachrechnung über das Paket
-  (`python -m dauerfeuer.characterize heads.json raw_stats.npz`) steht noch aus. Sie folgt,
-  sobald die Integration des korrigierten Modells in `characterize.py` abgenommen ist.
+- Aus den Rohstatistiken ist die Wahl zweimal nachgerechnet: mit einem eigenen Skript
+  (`checks/charakterisierung/choose_layer_v3.py`) und mit dem Paket
+  (`python -m dauerfeuer.characterize heads.json raw_stats.npz`, Ausgabe in
+  `checks/charakterisierung/choose_layer_package.txt`). Beide geben dieselben R² wie die
+  Tabelle (größte Abweichung 0) und dieselbe Wahl.
 
 ## Regel, kurz
 

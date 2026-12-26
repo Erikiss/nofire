@@ -13,6 +13,7 @@ Abschnitt „Wahl der Schicht“. Dieser Ordner hält, was es zum Nachrechnen br
 | `run.log` | Protokoll des Laufs, ohne Fortschrittsbalken |
 | `char_patch_v3.py` | der Patch, mit dem der Lauf startete (korrigiertes Abstands-R², R²_pos, R²_key, Rohstatistiken) |
 | `choose_layer_v3.py`, `choose_layer_v3.txt` | unabhängige Nachrechnung der Wahl aus `heads.json` und den Rohstatistiken, mit Ausgabe |
+| `choose_layer_package.txt` | dieselbe Nachrechnung mit dem Paket (`python -m dauerfeuer.characterize`), Ausgabe |
 | `input_mean_ratio.py`, `input_mean_ratio.txt` | \|Mittel von x\| / Effektivwert von x am Eingang der Schichten 8 und 10, mit Ausgabe |
 
 ## Wie der Lauf gerechnet hat
@@ -55,9 +56,9 @@ Für die R² aus den Rohstatistiken braucht es `raw_stats.npz`. Die Datei ist zu
 Repository und lässt sich nicht komprimieren (Summen in float64). Ihr Hash steht in
 `raw_stats.sha256`.
 
-- Bis zur Übernahme schreibt sie der Patch (Befehl oben).
-- Danach schreibt sie ein neuer Lauf mit dem Paket:
-  `dauerfeuer characterize --config configs/pythia410m_characterize.yaml`.
+Ein neuer Lauf mit dem Paket schreibt sie neben `heads.json`
+(`dauerfeuer characterize --config configs/pythia410m_characterize.yaml`), ebenso der Patch,
+mit dem dieser Lauf startete (Befehl oben).
 
 Ein Lauf dauert auf der CPU etwa 3 Stunden, auf einer GPU Minuten. Nachgerechnet wird so:
 
@@ -66,5 +67,9 @@ python checks/charakterisierung/choose_layer_v3.py heads.json raw_stats.npz
 python -m dauerfeuer.characterize heads.json raw_stats.npz --out choice.json
 ```
 
-Die erste Zeile ist die unabhängige Nachrechnung. Die zweite ist der Weg des Pakets; sie
-geht erst nach der Übernahme.
+Die erste Zeile ist die unabhängige Nachrechnung, die zweite der Weg des Pakets. Für diesen
+Lauf geben beide Schicht 10 mit Score 5 und dieselben R² wie die Tabelle (größte Abweichung
+0). Die `heads.json` dieses Laufs stammt vom Patch und nennt weder den Hash der
+Rohstatistiken noch das Abstandsmodell. Das Paket nimmt das Paar trotzdem an, weil die
+Neurechnung jeden gespeicherten Wert auf 1e-9 trifft (hier exakt); sonst verlangt es
+`--accept-unverified-pair`.

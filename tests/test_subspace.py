@@ -163,22 +163,37 @@ def centre_by_hand(scores: torch.Tensor, mq: int) -> tuple[torch.Tensor, torch.T
 
 
 def brute_r2(c: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """2-fold (document parity) cross-validated R2 ``[H]`` of "one mean per distance" for
-    centred maps ``[N, H, T, T]``, by predicting every admissible entry."""
+    """2-fold (document parity) cross-validated R2 ``[H]`` of the distance model f(t - s) plus one
+    constant per document and query (the model of ``characterize.DistanceR2``), by explicit least
+    squares on the admissible entries of the centred maps ``[N, H, T, T]``: f is fitted on one
+    fold, the constants of a held-out document are fitted on that document."""
+    import numpy as _np
     N, H, T, _ = c.shape
-    idx = torch.arange(T)
-    dist = idx[:, None] - idx[None, :]
-    folds = torch.arange(N) % 2
-    sse, sst = torch.zeros(H, dtype=torch.float64), torch.zeros(H, dtype=torch.float64)
+    entries = [(t, s) for t in range(T) for s in range(T) if bool(mask[t, s])]
+    D = _np.zeros((len(entries), T))
+    for r, (t, s) in enumerate(entries):
+        D[r, t - s] = 1.0
+    queries = sorted({t for t, _ in entries})
+    Q = _np.zeros((len(entries), len(queries)))
+    for r, (t, _) in enumerate(entries):
+        Q[r, queries.index(t)] = 1.0
+    ti, si = (_np.array(v) for v in zip(*entries))
+    y = c.double().numpy()[:, :, ti, si]
+    folds = _np.arange(N) % 2
+    sst = (y ** 2).sum((0, 2))
+    sse = _np.zeros(H)
     for f in (0, 1):
-        train, test = c[folds != f], c[folds == f]
-        pred = torch.zeros(H, T, T, dtype=torch.float64)
-        for d in dist[mask].unique():
-            sel = mask & (dist == d)
-            pred[:, sel] = train[:, :, sel].mean((0, 2))[:, None]
-        sse += ((test - pred) ** 2)[:, :, mask].sum((0, 2))
-        sst += (test ** 2)[:, :, mask].sum((0, 2))
-    return 1.0 - sse / sst
+        train, test = _np.nonzero(folds != f)[0], _np.nonzero(folds == f)[0]
+        X = _np.hstack([_np.tile(D, (len(train), 1)), _np.kron(_np.eye(len(train)), Q)])
+        for h in range(H):
+            beta = _np.linalg.lstsq(X, y[train, h].reshape(-1), rcond=None)[0]
+            pred = D @ beta[: D.shape[1]]
+            for i in test:
+                resid = y[i, h] - pred
+                resid = resid - Q @ _np.linalg.lstsq(Q, resid, rcond=None)[0]
+                sse[h] += float((resid ** 2).sum())
+    with _np.errstate(invalid="ignore", divide="ignore"):
+        return torch.from_numpy(1.0 - sse / sst)
 
 
 def neuron_match_reference(za: np.ndarray, zb: np.ndarray, dense_a=None, dense_b=None) -> dict:

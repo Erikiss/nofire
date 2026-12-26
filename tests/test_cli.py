@@ -38,10 +38,12 @@ def test_revision_override_renames_the_experiment(cfg_file, tmp_path, monkeypatc
 
 
 def test_data_root_option_sets_the_pool_location(cfg_file, tmp_path, monkeypatch):
-    monkeypatch.delenv(DATA_ROOT_ENV, raising=False)
+    # the option sets the variable in os.environ (for processes started later); setting it here
+    # first makes monkeypatch put back the state from before the test at teardown
+    monkeypatch.setenv(DATA_ROOT_ENV, "set by the test, put back at teardown")
+    monkeypatch.delenv(DATA_ROOT_ENV)
     cfg = cli.resolve_config(_args(cfg_file, tmp_path, "--data-root", str(tmp_path / "local")))
     assert RunPaths.make(tmp_path / "out", cfg.name).data_root == tmp_path / "local"
-    monkeypatch.delenv(DATA_ROOT_ENV)
 
 
 def test_seed_subset_must_come_from_the_config(cfg_file, tmp_path):

@@ -84,7 +84,9 @@ def open_session(cfg: ExperimentCfg, out_root: str | Path, device: str | None = 
     dev = pick_device(device)
     model = tok = adapter = pool = None
     if need_pool:
-        pool = TokenPool.load(paths.data_root / data_tag(cfg))
+        from .data import load_pool  # data imports data_tag from this module at import time
+
+        pool = load_pool(cfg, paths.data_root / data_tag(cfg))  # refuses a pool of another fingerprint
     if need_model:
         model, tok = load_model(cfg.model.name, cfg.model.revision, dev)
         adapter = make_adapter(model, cfg.model.layer).to(dev)

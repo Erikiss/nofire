@@ -1,0 +1,35 @@
+# python -m dauerfeuer.characterize checks/charakterisierung/heads.json raw_stats.npz --out choice.json
+# (package code of the commit that adds this file, with the corrected distance model in characterize.py; run on 2026-12-26: exit 0, no warnings)
+rule: docs/praeregistrierung.md section 11: candidates n/4 <= L < 3n/4 (real-valued bounds); a head is positional if r2_dist >= 0.50, else content if r2_pos <= 0.10, else mixed (a NaN value meets neither condition); score(L) = min(#positional, #content); the largest score wins, ties: more strong links (n_links summed over the heads of the layer; links_per_1k summed for a table without n_links), then the smaller L; if no candidate scores 2: positional r2_dist >= its 0.75 quantile, content r2_pos <= its 0.25 quantile, both over all heads of the candidate layers (numpy linear interpolation, NaN left out), a head in both classes is positional
+chosen layer 10 (score 5, fallback used: False); candidates 6..17; tie-break: more strong links (n_links summed over the heads), then the smaller layer
+thresholds: positional r2_dist >= 0.5, content r2_pos <= 0.1
+head classes of layer 10: ['content', 'positional', 'mixed', 'content', 'content', 'positional', 'mixed', 'content', 'mixed', 'content', 'positional', 'positional', 'mixed', 'mixed', 'positional', 'mixed']
+non-candidate layers with a larger score: none
+choice stored in checks/charakterisierung/heads.json: layer 10 (score 5, fallback used: False, another or no recorded rule)
+refitted from raw_stats.npz (SHA-256 d5fde6a7…, see raw_stats.sha256); largest |stored - refitted|: r2_dist 0, r2_pos 0, r2_key 0, r2_dist_all 0, r2_dist_sink 0, static_r2_dist_mm 0
+the two files belong together according to the refit, which reproduces every stored R2 within 1e-09
+layer  positional content mixed score  n_links_sum  links_per_1k_sum  candidate
+    0           7       0     9     0       139168            2123.5         no
+    1           4       1    11     1       262174            4000.5         no
+    2           2       0    14     0       190084            2900.5         no
+    3           3       0    13     0       322827            4925.9         no
+    4           2       0    14     0       328349            5010.2         no
+    5          15       0     1     0       727247           11096.9         no
+    6           7       0     9     0       435978            6652.5        yes
+    7           5       2     9     2       507545            7744.5        yes
+    8           7       3     6     3       385974            5889.5        yes
+    9           6       3     7     3       434307            6627.0        yes
+   10           5       5     6     5       607560            9270.6        yes
+   11           5       4     7     4       644380            9832.5        yes
+   12           3       0    13     0       481150            7341.8        yes
+   13           2       0    14     0       627425            9573.7        yes
+   14           2       0    14     0       619224            9448.6        yes
+   15           8       2     6     2       619274            9449.4        yes
+   16           2       3    11     2       602447            9192.6        yes
+   17           3       3    10     3       681677           10401.6        yes
+   18           0       8     8     0       689835           10526.0         no
+   19           0       5    11     0       644286            9831.0         no
+   20           1       8     7     1       754708           11515.9         no
+   21           2       6     8     2       764133           11659.7         no
+   22           2       7     7     2       818287           12486.1         no
+   23           4       2    10     2       835237           12744.7         no
