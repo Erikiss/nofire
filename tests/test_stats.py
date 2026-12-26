@@ -111,7 +111,9 @@ def test_estimate_ratio_detects_a_clear_effect_and_keeps_a_null():
 def test_estimate_ratio_edge_cases():
     W = stats.bootstrap_weights(5, 200, seed=0)
     const = stats.estimate_ratio(np.zeros(5), np.ones(5), W, null=0.05)     # e.g. no dense credit at all
-    assert const.value == 0.0 and const.p == pytest.approx(2 / 201) and const.p == const.p_t
+    # standard error zero: the percentile p-value alone (section 4, "p-Wert")
+    assert const.value == 0.0 and const.p == pytest.approx(2 / 201) and const.p == const.p_percentile
+    assert np.isnan(const.p_t)
     assert np.isnan(stats.estimate_ratio(np.ones(5), np.zeros(5), W).p)      # no denominator
     assert np.isnan(stats.estimate_ratio(np.ones(5), None, W, null=float("nan")).p)
     with pytest.raises(ValueError, match="NaN"):
@@ -120,6 +122,56 @@ def test_estimate_ratio_edge_cases():
         stats.estimate_ratio(np.ones(4), None, W)
     with pytest.raises(ValueError, match="vector"):
         stats.estimate_ratio(np.ones((5, 2)), None, W)
+
+
+def test_standard_error_at_the_level_of_rounding_counts_as_zero():
+    # section 4, "p-Wert": "Ist der Standardfehler einer Größe null oder kleiner als 1e-12 des mittleren
+    # Betrags ihrer Dokumentwerte, gilt der Perzentil-p-Wert allein."  A constant mean and a ratio whose
+    # numerator is the same multiple of the denominator on every document, once exactly and once with
+    # rounding-sized wobble: the p-value must not depend on the rounding.
+    W = stats.bootstrap_weights(50, 400, seed=0)
+    rng = np.random.default_rng(3)
+    den = rng.uniform(0.5, 2.0, 50)
+    for wobble in (0.0, 1e-15, 1e-14):
+        x = np.full(50, 0.3) * (1 + wobble * rng.standard_normal(50))
+        mean = stats.estimate_ratio(x, None, W, null=0.10)
+        ratio = stats.estimate_ratio(0.3 * den * (1 + wobble * rng.standard_normal(50)), den, W, null=0.10)
+        for est in (mean, ratio):
+            assert est.value == pytest.approx(0.3, rel=1e-12)
+            assert est.p == est.p_percentile == pytest.approx(2 / 401) and np.isnan(est.p_t), wobble
+    # above the floor the bootstrap-t p-value takes part again (here: 1e-9 of the mean absolute value)
+    x = np.full(50, 0.3) * (1 + 1e-9 * rng.standard_normal(50))
+    est = stats.estimate_ratio(x, None, W, null=0.10)
+    assert np.isfinite(est.p_t) and est.p == max(est.p_percentile, est.p_t)
+    # the floor is relative to the mean absolute document value, on the scale of the quantity
+    se = np.sqrt(np.mean((x - x.mean()) ** 2) / 50)
+    assert se > stats.SE_FLOOR_REL * np.mean(np.abs(x))
+
+
+@pytest.mark.parametrize("rel_se", [1.1e-12, 1e-11, 1e-10, 1e-9, 1e-6])
+@pytest.mark.parametrize("ratio", [False, True], ids=["mean", "ratio"])
+def test_bootstrap_t_just_above_the_floor_does_not_depend_on_rounding(rel_se, ratio):
+    # section 4, "p-Wert": above 1e-12 of the mean absolute document value the bootstrap-t p-value takes part.
+    # Its replicate standard errors must be the ones of the exact formula, not rounding noise: a quantity
+    # 1/rel_se standard errors away from the null has the smallest bootstrap-t p-value, 2 / (reps + 1),
+    # as the per-replicate (two-pass) computation gives it.
+    n, reps = 200, 2000
+    W = stats.bootstrap_weights(n, reps, seed=0)
+    rng = np.random.default_rng(3)
+    z = rng.standard_normal(n)
+    z = (z - z.mean()) / z.std()
+    den = rng.uniform(1.0, 2.0, n) if ratio else np.ones(n)
+    num = 0.3 * den * (1 + rel_se * np.sqrt(n) * z)
+    est = stats.estimate_ratio(num, den if ratio else None, W, null=0.1)
+    theta = num.mean() / den.mean()
+    se = np.sqrt(np.mean((num - theta * den) ** 2) / n) / den.mean()
+    assert se > stats.SE_FLOOR_REL * np.mean(np.abs(num)) / den.mean()
+    tb = (W @ num) / (W @ den)
+    seb = np.sqrt((W * (num[None, :] - tb[:, None] * den[None, :]) ** 2).sum(axis=1) / n) / (W @ den)
+    t, t0 = (tb - theta) / seb, (theta - 0.1) / se
+    p_t = min(1.0, 2 * min((np.sum(t <= t0) + 1) / (reps + 1), (np.sum(t >= t0) + 1) / (reps + 1)))
+    assert p_t == pytest.approx(2 / (reps + 1))
+    assert est.p_t == pytest.approx(p_t) and est.p == pytest.approx(2 / (reps + 1)), (est.p_t, p_t)
 
 
 def test_bootstrap_t_guards_a_weak_denominator():

@@ -13,9 +13,14 @@ implementation and nothing else (how each state is computed lives in ``endpoints
     2. a variant that did not run                                   -> not decidable
     3. a refuted condition                                          -> "nein", as long as at least
        one refuted condition is contradicted by no variant; otherwise not decidable
-    4. all six conditions pass                                      -> "ja", as long as no variant
-       contradicts a condition; otherwise not decidable
+    4. all six conditions pass and E1, E2 and E4 also pass in      -> "ja", as long as no variant
+       every reading of the variant "Deckel 5 %"                       contradicts a condition;
+                                                                       otherwise not decidable
     5. anything else                                                -> not decidable
+
+For the "ja" of rule 4 it is not enough that the variant "Deckel 5 %" does not contradict: any
+other state of E1, E2 or E4 there (refuted, unclear, not evaluable, missing) takes the "ja" away.
+The "nein" of rule 3 does not need the variant.
 """
 
 from __future__ import annotations
@@ -39,6 +44,9 @@ VARIANTS = {
 # variants that can weaken a "nein" but never a "ja": for a "ja" the source's definition of
 # "dense" applies, and 10 % / 50 % only move what counts as dense
 NEVER_AGAINST_YES = ("dense_by_threshold",)
+# a "ja" needs these conditions MET in every reading of this variant (rule 4), not merely
+# uncontradicted: the brief wants the core statements repeated with a 5 % cap
+MUST_PASS_FOR_YES = ("cap5", VARIANTS["cap5"])
 
 LABELS = {
     "adapter": "Adapter reproduziert das native Modell",
@@ -91,6 +99,22 @@ def contradictions(conditions: dict[str, str], variants: dict[str, dict]) -> dic
     return out
 
 
+def not_met_for_yes(variants: dict[str, dict]) -> list[str]:
+    """Reasons why rule 4 withholds a "ja" because of the variant "Deckel 5 %": one per repeated
+    condition that is not met in every reading there (a reading without the condition, or a
+    variant without readings, counts as "fehlt")."""
+    name, conds = MUST_PASS_FOR_YES
+    readings = list((variants.get(name, {}).get("readings") or {}).values())
+    reasons = []
+    for cond in conds:
+        states = [r.get(cond) for r in readings] or [None]
+        bad = [s for s in states if s != PASS]
+        if bad:
+            label = ", ".join(dict.fromkeys(STATE_LABELS.get(s, "fehlt") for s in bad))
+            reasons.append(f"{LABELS[name]}: {LABELS[cond]} nicht erfüllt [{label}]")
+    return reasons
+
+
 def decide(chain: dict[str, str], conditions: dict[str, str], variants: dict[str, dict],
            notes: list[str] | None = None) -> dict:
     """Map the states to the verdict.
@@ -100,7 +124,8 @@ def decide(chain: dict[str, str], conditions: dict[str, str], variants: dict[str
                     a precondition is missing, which the rule treats like ``unclear``)
     ``variants``    variant -> ``{"ran": bool, "readings": {label: {condition: state}}}``.  A
                     variant has one reading per changed convention (e.g. "ab 10 %", "ab 50 %").
-                    A missing variant counts as not run.
+                    A missing variant counts as not run.  For a "ja", E1, E2 and E4 must pass
+                    in every reading of "cap5" (rule 4, :func:`not_met_for_yes`).
     ``notes``       caveats fixed in advance that stand next to the verdict without changing it
     """
     _check_states("chain", chain, CHAIN)
@@ -135,9 +160,11 @@ def decide(chain: dict[str, str], conditions: dict[str, str], variants: dict[str
                     for k in refuted if k in against]
         verdict = NEIN if standing else UNDECIDED
     elif not open_:
-        if against_yes:
+        cap5_missing = not_met_for_yes(variants)
+        if cap5_missing or against_yes:
             verdict = UNDECIDED
-            reasons = [f"eine Variante widerspricht ({', '.join(rs)}): {LABELS[k]}" for k, rs in against_yes.items()]
+            reasons = cap5_missing + [f"eine Variante widerspricht ({', '.join(rs)}): {LABELS[k]}"
+                                      for k, rs in against_yes.items()]
         else:
             verdict, reasons = JA, [f"erfüllt: {LABELS[k]}" for k in CONDITIONS]
     else:

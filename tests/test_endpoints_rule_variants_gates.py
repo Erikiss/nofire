@@ -278,6 +278,7 @@ def make_bundle(seeds=(0, 1, 2), n_docs: int = 200, *, levels: dict | None = Non
 
     chain = {
         "adapter_rel_err": 3e-6,
+        "adapter_kl": 6e-9,
         "data_ok": True,
         "identity_kl": {"KA": 1e-9, "KN": 1e-10},
         "scale": {"KN_mean_ablation": 20 * SCALE["KN"], "KA_uniform": 10 * SCALE["KA"]},
@@ -291,7 +292,7 @@ def make_bundle(seeds=(0, 1, 2), n_docs: int = 200, *, levels: dict | None = Non
         "calibration": {"passed": True, "outside_factor3": False},
     }
     bundle = {"seeds": seeds, "design": design, "arms": arms, "blocks": blk, "neighbors": neighbors,
-              "subspace": subspace, "links": links, "chain": chain, "training": {"gap_ratio_last_quarter": 0.9}}
+              "subspace": subspace, "links": links, "chain": chain, "training_gap": {"gap_75": 0.10, "gap_end": 0.09}}
     if mutate is not None:
         mutate(bundle)
     return bundle
@@ -496,6 +497,10 @@ CAP5_VIOLATIONS = {
 for _what, _mut in CAP5_VIOLATIONS.items():
     scenario(f"cap5_violation/{_what}", functools.partial(make_bundle, mutate=_mut))
 
+# ---- cap 5 %: E2 is neither met nor refuted there (gap of 40 % in seeds 0 and 1, -4 % in seed 2:
+# no seed criterion, "l < 0,10" not established); the main analysis is the clear "Ja"
+scenario("ja_cap5_gap_unclear", lambda: make_bundle(levels={"A2c5": [0.72, 0.72, 1.25]}))
+
 # ---- contradictions against a "Ja"
 # cap 5 %: the gap is refuted there (l_m = 0.02; A2c5 uses its budget, objective below A1c5's)
 scenario("ja_vs_cap5_gap", lambda: make_bundle(levels={"A2c5": 1.176}, objectives={"A2c5": 1.176}))
@@ -625,11 +630,11 @@ scenario("caveat/eval_budget", lambda: make_bundle(mutate=setitem("chain", "budg
 scenario("caveat/eval_budget_other_arms", lambda: make_bundle(mutate=mutations(
     setitem("chain", "budget", "A2c5", "active_ratio_eval", (1, 1), 1.08),
     setitem("chain", "budget", "A2dense", "active_ratio_eval", (1, 1), 1.08))))
-scenario("caveat/gap_shrinks", lambda: make_bundle(mutate=setitem("training", "gap_ratio_last_quarter", 0.4)))
+scenario("caveat/gap_shrinks", lambda: make_bundle(mutate=setitem("training_gap", "gap_end", 0.04)))
 scenario("caveat/several_next_to_nein", lambda: make_nein(mutate=mutations(
     setitem("chain", "calibration", "outside_factor3", True),
     setitem("chain", "budget", "A2", "active_ratio_eval", (1, 1), 1.07),
-    setitem("training", "gap_ratio_last_quarter", 0.4))))
+    setitem("training_gap", "gap_end", 0.04))))
 
 # ---- "Lesarten nach Wortlaut"
 # all four simple readings say "Nein": no dense neuron, a gap small against the spread of the
@@ -851,6 +856,52 @@ def test_adapter_threshold(value, passes):
     assert (chain_state("adapter", setitem("chain", "adapter_rel_err", value)) == PASS) is passes
 
 
+@pytest.mark.parametrize("rel_err, kl, state", [
+    (1.9e-4, 9.9e-7, PASS),         # both below their limits
+    (3e-6, 1e-6, FAIL),             # "Mit dem nachgebauten Block eingehängt liegt KN unter 1e-6": strictly
+    (3e-6, 2e-6, FAIL),             # KN fails alone
+    (2e-4, 6e-9, FAIL),             # the relative deviation fails alone
+    (None, 6e-9, NA),               # either number missing: the check is missing (section 7, rule 1)
+    (3e-6, None, NA),
+])
+def test_adapter_needs_both_its_criteria(rel_err, kl, state):
+    # section 6, Messkette, Adapter: "Der nachgebaute Attention-Block reproduziert die Ausgabe der Bibliothek
+    # (relative Abweichung unter 2e-4). Die Ausgabe der Bibliothek selbst, an derselben Stelle eingehängt, lässt
+    # die Logits unverändert (relative Abweichung unter 2e-4). Mit dem nachgebauten Block eingehängt liegt KN
+    # unter 1e-6."  The bundle carries the larger of the two deviations and KN.
+    def mutate(b):
+        for key, value in (("adapter_rel_err", rel_err), ("adapter_kl", kl)):
+            if value is None:
+                b["chain"].pop(key)
+            else:
+                b["chain"][key] = value
+    assert chain_state("adapter", mutate) == state
+
+
+def test_adapter_logit_deviation_is_reported_and_no_criterion():
+    # section 6: "Die größte relative Abweichung der Logits mit dem nachgebauten Block ist kein Kriterium. ...
+    # Sie wird mit diesem Vergleichswert berichtet."  (Pythia-410m: 5e-3 to 7e-3 at a KN of about 6e-9.)
+    b = copy.deepcopy(_base_bundle())
+    b["chain"].update(rel_err_logits=6e-3, rel_err_logits_noise=5e-3, kl_noise=5e-9)
+    states, info = endpoints.chain_states(b)
+    assert states["adapter"] == PASS
+    assert info["adapter"] == {"rel_err": 3e-6, "kl": 6e-9, "rel_err_logits": 6e-3, "rel_err_logits_noise": 5e-3,
+                               "kl_noise": 5e-9}
+
+
+def test_active_neuron_ratios_are_reported_per_side_also_below_one():
+    # section 6: "Das Verhältnis aktiver Neuronen von A2 zu A1 wird je Seite für Strom und
+    # Auswertungsdokumente berichtet, auch wenn es unter 1 liegt."  Planted: 0.99 on the stream, 1.0 on
+    # the evaluation documents; 0.93 for the key side of seed 1 on the evaluation documents.
+    b = copy.deepcopy(_base_bundle())
+    b["chain"]["budget"]["A2"]["active_ratio_eval"][1, 1] = 0.93
+    states, info = endpoints.chain_states(b)
+    assert states["budget_parity"] == PASS
+    assert info["budget_parity"]["active_ratio_stream_per_side"] == {"q": [0.99] * 3, "k": [0.99] * 3}
+    assert info["budget_parity"]["active_ratio_eval_per_side"] == {"q": [1.0] * 3, "k": [1.0, 0.93, 1.0]}
+    assert run("ja")["chain_details"]["budget_parity"]["active_ratio_stream_per_side"]["q"] == [0.99] * 3
+
+
 def test_data_check():
     # "Daten: Alle Ergebnisdateien stammen von derselben Konfiguration und denselben Tokens (Hashes). Kein
     # Auswertungstext kommt wörtlich im Trainingspool vor."
@@ -858,17 +909,12 @@ def test_data_check():
     assert chain_state("data", setitem("chain", "data_ok", False)) != PASS
 
 
-_PARTIAL_CHAIN_XFAIL = pytest.mark.xfail(strict=True, raises=KeyError, reason=(
-    "a chain entry measured for one measure only makes chain_states (and analyse) raise KeyError instead of "
-    "reporting the check as missing, which by section 7 step 1 means 'nicht entscheidbar'"))
-
-
 @pytest.mark.parametrize("kl, passes", [
     ({"KA": 9e-7, "KN": 9e-7}, True),
     ({"KA": 1e-6, "KN": 1e-9}, False),      # "KN < 1e-6 und KA < 1e-6": strictly below
     ({"KA": 1e-9, "KN": 2e-6}, False),
     ({"KA": 2e-6, "KN": 1e-9}, False),
-    pytest.param({"KA": 1e-9}, False, marks=_PARTIAL_CHAIN_XFAIL, id="KN not measured"),
+    pytest.param({"KA": 1e-9}, False, id="KN not measured"),
 ])
 def test_identity_threshold_holds_for_both_measures(kl, passes):
     # "bekannte Antwort, exakt: Die exakte Identitäts-Initialisierung ergibt KN < 1e-6 und KA < 1e-6."
@@ -945,7 +991,6 @@ def test_noise_floor_of_the_native_model(m, share, passes):
     assert (chain_state("noise_floor", setitem("chain", "noise_native", m, share * kl_a1)) == PASS) is passes
 
 
-@_PARTIAL_CHAIN_XFAIL
 @pytest.mark.parametrize("m", MEASURES)
 def test_noise_floor_of_the_native_model_needs_both_measures(m):
     # "... liegt für die Next-Token-Verteilung und für das Attention-Muster unter 0,1 % von KL_m(A1)":
@@ -953,7 +998,6 @@ def test_noise_floor_of_the_native_model_needs_both_measures(m):
     assert chain_state("noise_floor", lambda b: b["chain"]["noise_native"].pop(m)) != PASS
 
 
-@_PARTIAL_CHAIN_XFAIL
 def test_chain_check_measured_for_one_measure_only_is_not_decidable_end_to_end():
     # section 7, step 1: "Besteht eine Prüfung der Messkette nicht, oder fehlt sie: nicht entscheidbar."
     # The clear "Ja", but the native noise floor was measured for the attention pattern only.
@@ -1100,11 +1144,21 @@ def test_path_arm_that_misses_its_cap_counts_as_not_run():
 
 def test_control_that_misses_its_cap_counts_as_not_run():
     # Without K0 rank 0 cannot beat its control ("Ein Rang trägt, wenn sein Pfad-Arm den Großteil
-    # zurückholt und seine Kontrolle schlägt"); "r* ist der kleinste tragende Rang", now rank 1.
+    # zurückholt und seine Kontrolle schlägt"), so rank 1 is the smallest carrying rank.  But rank 0
+    # has not run ("Ein nicht austrainierter Pfad-Arm oder Kontroll-Arm zählt für seinen Rang als
+    # nicht gelaufen"; a control that misses its cap counts as not run) and can never be cut, so
+    # r* is not settled (section 5, Kapazität): "r* ist der kleinste tragende Rang. Er steht nur
+    # fest, wenn jeder kleinere Rang gelaufen und auswertbar ist oder nach Abschnitt 12 gekürzt
+    # wurde. Sonst ist r* unbekannt, und der Teil „Pfad“ der Bedingung Unterraum ist unklar."
+    # Kapazität stays met: "Mindestens ein Rang trägt."
     res = run("control_k0_misses_cap")
     assert_chain_passes(res)
-    assert res["verdict"] == JA, brief(res)
-    assert res["main"]["r_star"] == 1
+    assert res["main"]["r_star"] is None and res["main"]["r_star_unknown"] is True, brief(res)
+    assert res["main"]["carrying_ranks"] == [1, 2, 4, 8], brief(res)
+    assert res["conditions"]["beats_capacity"] == PASS, brief(res)
+    assert res["conditions"]["same_subspace"] == UNCLEAR, brief(res)
+    assert res["verdict"] == UNDECIDED, brief(res)
+    assert any("r*" in c for c in res["caveats_not_checked"]), res["caveats_not_checked"]
 
 
 # =========================================================================== variants
@@ -1114,7 +1168,10 @@ def test_variant_that_did_not_run_means_not_decidable(variant):
     res = run(f"not_run/{variant}")
     assert res["variants"][variant]["ran"] is False, brief(res)
     assert [v for v in VARIANTS if not res["variants"][v]["ran"]] == [variant], brief(res)
-    assert_chain_passes(res)
+    # the windows are readings of A1 and A2 themselves: without them A1 and A2 have not run as
+    # planned (section 4, "Fehlende Werte": "für jeden Seed des Arms, für beide Maße und jede
+    # benutzte Lesart"), so "Vollständigkeit: A1 und A2 sind gelaufen" fails as well
+    assert_chain_passes(res, except_for=("completeness",) if variant == "windows" else ())
     assert_all_met(res)
     assert res["verdict"] == UNDECIDED, brief(res)
 
@@ -1126,7 +1183,8 @@ def test_variant_with_a_missing_reading_did_not_run(variant):
     # which one reading is missing has not run as registered.
     res = run(f"partly_run/{variant}")
     assert res["variants"][variant]["ran"] is False, brief(res)
-    assert_chain_passes(res)
+    # as above: the late window is a reading of A1 and A2 ("jede benutzte Lesart")
+    assert_chain_passes(res, except_for=("completeness",) if variant == "windows" else ())
     assert res["verdict"] == UNDECIDED, brief(res)
 
 
@@ -1260,9 +1318,6 @@ def test_a2dense_without_budget_parity_runs_contradicts_nothing_and_leaves_a_cav
     assert res["notes"] == [C_START]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "when A2dense misses budget parity the start variant counts as run, but its readings are empty: the report "
-    "does not name the states of its conditions (section 7: 'in jeder Variante')"))
 def test_start_variant_without_parity_still_reports_its_states():
     # section 7: "Zu jedem Urteil nennt der Befund die Zustände aller Bedingungen in der Hauptanalyse und in jeder
     # Variante".  The start variant ran (section 6: "gilt die Variante als gelaufen, ohne zu widersprechen");
@@ -1271,6 +1326,27 @@ def test_start_variant_without_parity_still_reports_its_states():
     states = reading_states(res, "start", "start")
     assert states and set(states[0]) == REPEATED["start"], brief(res)
     assert states[0]["gap"] == FAIL, brief(res)
+    # the report names it as a reading that the rule does not count
+    assert res["variants"]["start"]["readings_not_counted"] == {"start": states[0]}, brief(res)
+    assert res["variants"]["start"]["note"]
+    assert res["contradictions"] == {} and res["verdict"] == JA, brief(res)
+    assert run("ja_vs_start_gap")["variants"]["start"]["readings_not_counted"] == {}
+
+
+def test_a_yes_needs_e1_e2_e4_met_with_cap_5_percent_end_to_end():
+    # section 7, rule 4: "Sind alle sechs erfüllt und sind E1, E2 und E4 auch in der Variante Deckel 5 %
+    # erfüllt: Ja ..."; section 6: "Für ein Ja genügt bei der Variante Deckel 5 % nicht, dass sie nicht
+    # widerspricht".  The clear "Ja" has the three met at 5 %; with E2 unclear there it is no "Ja".
+    assert reading_states(run("ja"), "cap5", "cap5") == [{c: PASS for c in REPEATED["cap5"]}]
+    res = run("ja_cap5_gap_unclear")
+    assert_all_met(res)
+    assert_chain_passes(res)
+    cap5 = reading_states(res, "cap5", "cap5")
+    assert cap5[0]["gap"] in UNKLAR and cap5[0]["dauerfeuer"] == PASS and cap5[0]["few_components"] == PASS, brief(res)
+    assert res["contradictions"] == {}, brief(res)
+    assert res["verdict"] == UNDECIDED, brief(res)
+    label = "unklar" if cap5[0]["gap"] == UNCLEAR else "nicht auswertbar"
+    assert res["reasons"] == [f"Deckel 5 %: der Deckel kostet Treue (Lücke zwischen A1 und A2) nicht erfüllt [{label}]"]
 
 
 @pytest.mark.parametrize("name", ["ja_vs_start_gap_objective_higher", "ja_vs_start_no_dense_objective_higher"])
@@ -1329,16 +1405,9 @@ def test_a2_that_is_not_trained_out_refutes_nothing_in_the_main_analysis():
     assert res["verdict"] == UNDECIDED, brief(res)
 
 
-_A2_NOT_TRAINED_OUT_XFAIL = pytest.mark.xfail(strict=True, reason=(
-    "A2 is not trained out (A2dense with budget parity reaches a lower objective, section 4) and so refutes "
-    "nothing, but the dense_by_window / dense_by_threshold readings of A2 still return 'widerlegt'"))
-
-
 @pytest.mark.parametrize("name, variant, label_part, condition", [
-    pytest.param("a2_not_trained_out/stream_not_replaceable", "dense_by_window", "stream", "few_components",
-                 marks=_A2_NOT_TRAINED_OUT_XFAIL),
-    pytest.param("a2_not_trained_out/thr10_no_dense", "dense_by_threshold", "10", "dauerfeuer",
-                 marks=_A2_NOT_TRAINED_OUT_XFAIL),
+    pytest.param("a2_not_trained_out/stream_not_replaceable", "dense_by_window", "stream", "few_components"),
+    pytest.param("a2_not_trained_out/thr10_no_dense", "dense_by_threshold", "10", "dauerfeuer"),
     pytest.param("a2_not_trained_out/late_gap", "windows", "late", "gap"),
 ])
 def test_a2_that_is_not_trained_out_refutes_nothing_in_the_variants_either(name, variant, label_part, condition):
@@ -1353,7 +1422,7 @@ def test_a2_that_is_not_trained_out_refutes_nothing_in_the_variants_either(name,
 
 
 @pytest.mark.parametrize("name", [
-    pytest.param("a2_not_trained_out/stream_not_replaceable", marks=_A2_NOT_TRAINED_OUT_XFAIL),
+    "a2_not_trained_out/stream_not_replaceable",
     "a2_not_trained_out/late_gap",
 ])
 def test_variant_reading_of_an_arm_that_is_not_trained_out_does_not_take_a_ja_away(name):
@@ -1911,12 +1980,14 @@ def _extended(make, best: dict, extra: set) -> list[dict]:
 @pytest.mark.parametrize("chosen, at_edge", [
     ((0.1, 10.0), True),        # in the new column: "Liegt die Wahl danach wieder am Rand, bleibt sie"
     ((0.1, 1.0), True),         # in a corner of the extended grid: no second extension
+    ((0.1, 100.0), True),       # on the edge of another direction too: the grid is extended only once
     ((0.3, 10.0), False),       # the old edge is now inside the grid
-    ((1.0, 100.0), True),       # on another edge: the grid is extended only once
-    ((3.0, 1.0), True),
-    ((1.0, 10.0), False),
+    ((1.0, 10.0), False),       # the centre: the column of 0.1 was not asked for, and it takes no part
 ])
 def test_rule_4_after_one_extension_the_choice_is_final_wherever_it_lies(chosen, at_edge):
+    # the choice on the base grid is (0.3, 10) (or the centre), so that the column of the
+    # learning-rate factor 0.1 is its extension; a base choice on another edge would ask for its
+    # own extension (test_rule_4_an_extension_in_another_direction_is_not_the_extension)
     new_column = {(0.1, 1.0), (0.1, 10.0), (0.1, 100.0)}
     arms = _extended(cap_arms, {(0.3, 10.0): 0.5, chosen: 0.1}, new_column)
     assert len(arms) == 12
@@ -1927,8 +1998,10 @@ def test_rule_4_after_one_extension_the_choice_is_final_wherever_it_lies(chosen,
 
 
 @pytest.mark.parametrize("chosen, at_edge", [((10.0, 1000.0), True), ((3.0, 100.0), False), ((10.0, 10.0), True),
-                                             ((0.3, 1.0), True)])
+                                             ((0.3, 1000.0), True)])
 def test_rule_4_after_a_corner_extension_the_choice_is_final(chosen, at_edge):
+    # the choice on the base grid is the corner (3, 100); after its extension the rule is applied
+    # again on the 16 settings, and the new choice stays wherever it lies
     extra = {(10.0, 1.0), (10.0, 10.0), (10.0, 100.0), (0.3, 1000.0), (1.0, 1000.0), (3.0, 1000.0), (10.0, 1000.0)}
     arms = _extended(budget_arms, {(3.0, 100.0): 0.5, chosen: 0.1}, extra)
     assert len(arms) == 16
@@ -1938,19 +2011,60 @@ def test_rule_4_after_a_corner_extension_the_choice_is_final(chosen, at_edge):
     assert out["at_edge"] is at_edge
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "rule 4 extends the grid by a whole row or column and only then applies the rule again; with one of the "
-    "three new settings trained, choose_setting already calls the choice final and asks for nothing more"))
+@pytest.mark.parametrize("best, other, expected", [
+    # the choice (0.3, 10) asks for the column of 0.1; the column of 10 ran instead
+    ((0.3, 10.0), {(10.0, 1.0), (10.0, 10.0), (10.0, 100.0)}, {(0.1, 1.0), (0.1, 10.0), (0.1, 100.0)}),
+    # the choice (1, 100) asks for the row of 1000; the column of 0.1 ran instead
+    ((1.0, 100.0), {(0.1, 1.0), (0.1, 10.0), (0.1, 100.0)}, {(0.3, 1000.0), (1.0, 1000.0), (3.0, 1000.0)}),
+    # the corner (0.3, 1) asks for the column of 0.1, the row of 0.1 and the new corner; the row of 1000 ran
+    ((0.3, 1.0), {(0.3, 1000.0), (1.0, 1000.0), (3.0, 1000.0)},
+     {(0.1, 1.0), (0.1, 10.0), (0.1, 100.0), (0.3, 0.1), (1.0, 0.1), (3.0, 0.1), (0.1, 0.1)}),
+])
+def test_rule_4_an_extension_in_another_direction_is_not_the_extension(best, other, expected):
+    # "4. Liegt eine Wahl am Rand des Rasters, wird es einmal in diese Richtung um eine Zeile oder Spalte
+    # erweitert ... Erweitert ist das Raster erst, wenn jede Einstellung der neuen Zeile oder Spalte gelaufen
+    # ist; vorher ist keine Wahl endgültig."  Settings trained in another direction are not that extension:
+    # complete as they are, the choice is not final, and although their objectives are the smallest they
+    # are not chosen (the rule is applied again on the base grid and its own extension).
+    arms = _extended(cap_arms, {best: 0.5, **{s: 0.1 for s in other}}, other)
+    out = gates.choose_setting(arms, holds=gates.cap_holds)
+    assert setting(out["chosen"]) == best
+    assert out["final"] is False and out["at_edge"] is True
+    assert settings(out["extend"]) == expected
+    assert settings(out["outside_grid"]) == other
+    # the pilot gate waits for the extension
+    gate = gates.pilot_gate(out, _choices()[1], 0.9 * out["chosen"]["objective"], 0.9 * out["chosen"]["objective"],
+                            CAP_KL, LIN_OK)
+    assert gate["clear"] is False and "Raster erweitern (der Deckel)" in gate["pending"], gate
+
+
 def test_rule_4_a_partly_trained_extension_is_not_yet_the_extended_grid():
     # "Liegt eine Wahl am Rand des Rasters, wird es einmal in diese Richtung um eine Zeile oder Spalte
-    # erweitert (Lernraten-Faktor 0,1 ...) und die Regel erneut angewandt."  The choice (0.3, 10) is on the
-    # edge; of the new column only (0.1, 10) has been trained.  (0.1, 1) and (0.1, 100) are still missing,
-    # and either could still have the smallest objective, so the choice is not final yet.
+    # erweitert (Lernraten-Faktor 0,1 ...) und die Regel erneut angewandt. ... Erweitert ist das Raster erst,
+    # wenn jede Einstellung der neuen Zeile oder Spalte gelaufen ist; vorher ist keine Wahl endgültig."
+    # The choice (0.3, 10) is on the edge; of the new column only (0.1, 10) has been trained.  (0.1, 1) and
+    # (0.1, 100) are still missing, and either could still have the smallest objective.
     arms = _extended(cap_arms, {(0.3, 10.0): 0.5}, {(0.1, 10.0)})
     out = gates.choose_setting(arms, holds=gates.cap_holds)
     assert setting(out["chosen"]) == (0.3, 10.0)
     assert out["final"] is False
     assert settings(out["extend"]) == {(0.1, 1.0), (0.1, 100.0)}
+
+
+def test_rule_4_in_a_corner_the_extension_is_complete_only_with_both_and_the_new_corner():
+    # "... in einer Ecke beides samt der neuen Ecke ... Erweitert ist das Raster erst, wenn jede Einstellung der
+    # neuen Zeile oder Spalte gelaufen ist; vorher ist keine Wahl endgültig."  The choice (0.3, 1) is in a
+    # corner; only the new column of the learning-rate factor 0.1 has been trained.
+    arms = _extended(cap_arms, {(0.3, 1.0): 0.5}, {(0.1, 1.0), (0.1, 10.0), (0.1, 100.0)})
+    out = gates.choose_setting(arms, holds=gates.cap_holds)
+    assert setting(out["chosen"]) == (0.3, 1.0)
+    assert out["final"] is False
+    assert settings(out["extend"]) == {(0.3, 0.1), (1.0, 0.1), (3.0, 0.1), (0.1, 0.1)}
+    # with the row and the new corner as well, the choice is final
+    arms = _extended(cap_arms, {(0.3, 1.0): 0.5}, {(0.1, 1.0), (0.1, 10.0), (0.1, 100.0), (0.3, 0.1), (1.0, 0.1),
+                                                   (3.0, 0.1), (0.1, 0.1)})
+    out = gates.choose_setting(arms, holds=gates.cap_holds)
+    assert setting(out["chosen"]) == (0.3, 1.0) and out["final"] is True and out["extend"] == []
 
 
 def test_nothing_holds_anywhere():
@@ -2166,9 +2280,105 @@ def test_calibration_factor_3_of_cancellation_is_taken_on_its_excess_over_one(va
     assert out["outside_factor3"] is outside
 
 
+@pytest.mark.parametrize("key, value", [
+    ("cancellation", 1.2), ("cancellation", 2.8), ("KN", 0.0062 * 3), ("KN", 0.0062 / 3),
+    ("KA", 0.2 * 3), ("KA", 0.2 / 3), ("n80", 322 * 3), ("n80", 322 / 3),
+])
+def test_calibration_value_on_a_bound_of_the_factor_3_window_is_not_outside(key, value):
+    # "Liegt ein Wert außerhalb eines Faktors 3 (Cancellation: ihr Überschuss über 1 außerhalb eines Faktors 3
+    # von 0,60), gilt der Vorbehalt": a value on the bound is not outside, whatever the rounding of 1.2 - 1
+    out = calibration(**{key: value})
+    assert out["passed"] is True and out["outside_factor3"] is False
+
+
+@pytest.mark.parametrize("key, value", [
+    ("cancellation", 1.06), ("cancellation", 7.0), ("KN", 0.00062), ("KN", 0.062), ("KA", 0.02), ("KA", 2.0),
+    ("n80", 32.2), ("n80", 3220.0),
+])
+def test_calibration_value_on_a_bound_of_the_factor_10_window_passes(key, value):
+    # "innerhalb eines Faktors 10", "Cancellation liegt zwischen 1,06 und 7,0"
+    assert calibration(**{key: value})["passed"] is True
+
+
+@pytest.mark.parametrize("gap, shrinks", [
+    ({"gap_75": 0.10, "gap_end": 0.049}, True),
+    ({"gap_75": 0.10, "gap_end": 0.05}, False),       # "kleiner ist als die Hälfte": exactly half is not
+    ({"gap_75": 0.10, "gap_end": -0.01}, True),
+    ({"gap_75": 0.10, "gap_end": 0.09}, False),
+    ({"gap_75": 0.0, "gap_end": -0.05}, False),       # "Ist die Lücke bei 75 % nicht positiv, entfällt er."
+    ({"gap_75": -0.02, "gap_end": -0.5}, False),
+    ({"gap_75": 0.10}, None),                         # without the numbers the trigger cannot be checked
+    ({}, None),
+    (None, None),
+])
+def test_training_gap_caveat_trigger(gap, shrinks):
+    # section 7, "Geglättet": "Die Lücke wird über die protokollierten Schritte der letzten 5 % vor 75 % und vor
+    # 100 % der Schritte gemittelt, dann über Seeds. Der Vorbehalt greift, wenn der Wert am Ende kleiner ist
+    # als die Hälfte des Werts bei 75 %. Ist die Lücke bei 75 % nicht positiv, entfällt er."
+    b = {} if gap is None else {"training_gap": gap}
+    assert endpoints.training_gap_shrinks(b) is shrinks
+    assert bool(endpoints.caveats_not_checked(b)) is (shrinks is None)
+
+
+def test_training_gap_caveat_end_to_end():
+    # the clear "Ja" carries a gap of 0.10 at 75 % and 0.09 at the end: no caveat, nothing unchecked;
+    # "caveat/gap_shrinks" has 0.04 at the end
+    assert run("ja")["notes"] == [] and run("ja")["caveats_not_checked"] == []
+    assert run("caveat/gap_shrinks")["notes"] == [C_GAP_SHRINKS]
+    res = analyse(make_bundle(mutate=lambda b: b.pop("training_gap")))
+    assert res["notes"] == [] and res["verdict"] == JA, brief(res)
+    assert len(res["caveats_not_checked"]) == 1 and "Trainingsziel" in res["caveats_not_checked"][0]
+
+
 def test_value_outside_a_factor_10_is_outside_a_factor_3_too():
     out = calibration(KA=3.0)
     assert out["passed"] is False and out["outside_factor3"] is True
+
+
+def test_calibration_fails_when_the_cap_held_at_no_setting_of_its_pilot():
+    # section 10, Kalibrierung: "Hält der Deckel im Pilot bei keiner Einstellung, ist die Kalibrierung verfehlt."
+    held = gates.choose_setting(cap_arms({(1.0, 10.0): 1.0}), holds=gates.cap_holds)
+    none_held = gates.choose_setting(cap_arms(n_dense=1), holds=gates.cap_holds)
+    assert held["chosen"] is not None and none_held["chosen"] is None
+    out = gates.calibration_check({**SOURCE, "cap_holds": True, "KN_mean_ablation": 1.0, "KA_uniform": 50.0}, held)
+    assert out["passed"] is True and out["checks"]["pilot_cap_held"] is True
+    out = gates.calibration_check({**SOURCE, "cap_holds": True, "KN_mean_ablation": 1.0, "KA_uniform": 50.0}, none_held)
+    assert out["passed"] is False and out["checks"]["pilot_cap_held"] is False
+    # without a chosen setting there is no calibration run to measure
+    out = gates.calibration_check(None, none_held)
+    assert out["passed"] is False and out["checks"] == {"pilot_cap_held": False}
+    assert chain_state("calibration", setitem("chain", "calibration", out)) != PASS
+
+
+def test_calibration_is_pending_while_the_choice_of_its_pilot_is_not_final():
+    # section 10: "Gewählt wird nach den Regeln 1 und 4 ... Dann folgt ein Lauf von Arm 1 mit der gewählten
+    # Einstellung"; rule 4: "solange eine Einstellung des Rasters nicht geliefert hat, ist keine Wahl
+    # endgültig" and "Erweitert ist das Raster erst, wenn jede Einstellung der neuen Zeile oder Spalte gelaufen
+    # ist; vorher ist keine Wahl endgültig."  Before the choice is final the calibration is neither passed
+    # nor failed.
+    values = {**SOURCE, "cap_holds": True, "KN_mean_ablation": 1.0, "KA_uniform": 50.0}
+    # (a) one setting of the pilot has not delivered and the cap holds at none of the others: that is not
+    # yet "Hält der Deckel im Pilot bei keiner Einstellung"
+    arms = [a for a in cap_arms(n_dense=1) if (a["lr_factor"], a["coef"]) != (1.0, 10.0)]
+    pilot = gates.choose_setting(arms, holds=gates.cap_holds)
+    assert pilot["chosen"] is None and pilot["final"] is False and len(pilot["missing"]) == 1
+    out = gates.calibration_check(None, pilot)
+    assert out["passed"] is None and out["pending"], out
+    # ... once it has delivered without holding, the calibration has failed
+    pilot = gates.choose_setting(cap_arms(n_dense=1), holds=gates.cap_holds)
+    assert gates.calibration_check(None, pilot)["passed"] is False
+    # (b) the choice lies in a corner and the extension has not run: the run of that setting, with values
+    # inside every window, is not yet the calibration
+    pilot = gates.choose_setting(cap_arms({(0.3, 1.0): 1.0}), holds=gates.cap_holds)
+    assert pilot["chosen"] is not None and pilot["final"] is False and len(pilot["extend"]) == 7
+    out = gates.calibration_check(values, pilot)
+    assert out["passed"] is None and out["outside_factor3"] is None and out["pending"], out
+    # the chain reads a pending calibration as not passed ("fehlt sie: nicht entscheidbar"), and its caveat
+    # as not checked
+    assert chain_state("calibration", setitem("chain", "calibration", out)) == NA
+    res = analyse(make_bundle(mutate=setitem("chain", "calibration", out)))
+    assert res["chain"]["calibration"] == NA and res["verdict"] == UNDECIDED, brief(res)
+    assert res["notes"] == [] and any("Kalibrierungswert" in c for c in res["caveats_not_checked"]), res
 
 
 def test_calibration_result_feeds_the_chain_and_the_caveat():

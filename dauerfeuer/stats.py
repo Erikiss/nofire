@@ -15,6 +15,12 @@ documents (a mean is a ratio with denominator 1).  For those, :func:`estimate_ra
 the LARGER of two p-values, the percentile p-value and the bootstrap-t p-value: the percentile
 test alone is too liberal for right-skewed per-document values at the small levels a Holm
 family needs, the bootstrap-t test alone fails when the denominator is weakly established.
+If the standard error of the quantity is zero, or smaller than 1e-12 of the mean absolute value
+of its document values, the percentile p-value applies alone (section 4, "p-Wert"); a standard
+error at the level of rounding therefore gives the same p-value as an exact zero.  Above that
+floor the standard error of every replicate is computed from the residuals around the estimate,
+so that it does not cancel to rounding noise: the bootstrap-t p-value of a small but real
+standard error is the one of the exact replicate values.
 """
 
 from __future__ import annotations
@@ -24,6 +30,9 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 PASS, FAIL, UNCLEAR, NA = "pass", "fail", "unclear", "na"
+
+# a standard error below this fraction of the mean absolute document value counts as zero
+SE_FLOOR_REL = 1e-12
 
 # two-sided 5 % critical values of Student's t for 1..30 degrees of freedom
 _T975 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
@@ -61,12 +70,12 @@ def boot_mean(per_doc: np.ndarray, weights: np.ndarray) -> np.ndarray:
     """Replicates of the mean over documents.  ``per_doc`` ``[n_docs, ...]`` -> ``[reps, ...]``.
 
     A quantity that is not defined on every document must be resampled as a ratio of sums
-    (:func:`boot_ratio`); a NaN here is an error."""
+    (:func:`boot_ratio`); a NaN or inf here is an error."""
     per_doc = np.asarray(per_doc, dtype=np.float64)
     if per_doc.shape[0] != weights.shape[1]:
         raise ValueError(f"{per_doc.shape[0]} documents but weights for {weights.shape[1]}")
-    if np.isnan(per_doc).any():
-        raise ValueError("NaN per document: resample as a ratio of sums")
+    if not np.isfinite(per_doc).all():
+        raise ValueError("NaN or inf per document: resample as a ratio of sums")
     return np.tensordot(weights, per_doc, axes=([1], [0]))
 
 
@@ -82,7 +91,9 @@ def boot_ratio(num_per_doc: np.ndarray, den_per_doc: np.ndarray, weights: np.nda
 class Estimate:
     """Point estimate on all documents, 95 % percentile interval and two-sided p-value against
     ``null``.  ``p`` is what a test uses; ``p_percentile`` and ``p_t`` are its two parts (``p_t``
-    is NaN for statistics without a bootstrap-t version).  ``n_invalid`` counts replicates
+    is NaN for statistics without a bootstrap-t version, and where the percentile p-value applies
+    alone because the standard error is zero or below ``SE_FLOOR_REL`` of the mean absolute
+    document value).  ``n_invalid`` counts replicates
     without a value; they are counted in BOTH tails, which can only raise ``p``.  A test that
     cannot be computed has ``p = NaN`` and ``n_boot = 0``."""
 
@@ -134,7 +145,12 @@ def estimate_ratio(num_per_doc: np.ndarray, den_per_doc: np.ndarray | None, weig
 
     ``p = max(percentile p, bootstrap-t p)``.  The standard error is the delta-method value
     ``sqrt(mean_d((num_d - theta den_d)^2) / n) / |mean_d(den)|``, recomputed in every replicate
-    with the replicate's own weights."""
+    with the replicate's own weights and estimate (expanded around ``theta``, so that it keeps
+    its accuracy when it is small against ``theta``).  If it is zero, or smaller than
+    ``SE_FLOOR_REL`` (1e-12) times the mean absolute document value
+    ``mean_d(|num_d|) / |mean_d(den)|`` (the document values of theta on its own scale; for a
+    plain mean ``mean_d |num_d|``), the percentile p-value applies alone and ``p_t`` is NaN
+    (section 4, "p-Wert")."""
     num = np.asarray(num_per_doc, dtype=np.float64)
     if num.ndim != 1:
         raise ValueError("per-document values must be a vector")
@@ -142,20 +158,27 @@ def estimate_ratio(num_per_doc: np.ndarray, den_per_doc: np.ndarray | None, weig
     den = np.ones(n) if den_per_doc is None else np.asarray(den_per_doc, dtype=np.float64)
     if den.shape != num.shape or weights.shape[1] != n:
         raise ValueError("numerator, denominator and weights disagree on the number of documents")
-    if np.isnan(num).any() or np.isnan(den).any():
-        raise ValueError("NaN per document: every document needs a numerator and a denominator")
+    if not (np.isfinite(num).all() and np.isfinite(den).all()):
+        # NaN and inf alike: an unknown document value makes the test not computable (section 4,
+        # "Fehlende Werte"); the caller decides that, this function refuses to guess
+        raise ValueError("NaN or inf per document: every document needs a finite numerator and denominator")
     reps = weights.shape[0]
     N, D = float(num.mean()), float(den.mean())
     if D == 0 or np.isnan(null):
         return not_computable(float("nan") if D == 0 else N / D, null)
     theta = N / D
     se = float(np.sqrt(np.mean((num - theta * den) ** 2) / n) / abs(D))
+    scale = float(np.mean(np.abs(num)) / abs(D))          # mean absolute document value of theta
 
     Nb, Db = weights @ num, weights @ den
     with np.errstate(divide="ignore", invalid="ignore"):
         tb = np.where(Db != 0, Nb / Db, np.nan)
-        # sum_d w_d (num_d - t den_d)^2, expanded so that it is three matrix products
-        ss = weights @ (num * num) - 2.0 * tb * (weights @ (num * den)) + tb * tb * (weights @ (den * den))
+        # sum_d w_d (num_d - t den_d)^2 with t = theta + delta, as three matrix products of the
+        # residuals c_d = num_d - theta den_d.  Expanded around theta, not around 0: the terms
+        # are then of the size of the result, so that it does not cancel to rounding noise when
+        # the standard error is small against theta (it stays accurate down to SE_FLOOR_REL)
+        c, delta = num - theta * den, tb - theta
+        ss = weights @ (c * c) - 2.0 * delta * (weights @ (c * den)) + delta * delta * (weights @ (den * den))
         seb = np.sqrt(np.clip(ss, 0.0, None) / n) / np.abs(Db)
         tstat = (tb - theta) / seb
     ok = np.isfinite(tb)
@@ -164,13 +187,12 @@ def estimate_ratio(num_per_doc: np.ndarray, den_per_doc: np.ndarray | None, weig
         return not_computable(theta, null)
     lo, hi = np.quantile(tb[ok], [(1 - level) / 2, 1 - (1 - level) / 2])
     p_perc = _two_sided(int(np.sum(tb[ok] <= null)), int(np.sum(tb[ok] >= null)), n_invalid, reps)
-    if se > 0:
-        t0 = (theta - null) / se
-        ok_t = np.isfinite(tstat)
-        p_t = _two_sided(int(np.sum(tstat[ok_t] <= t0)), int(np.sum(tstat[ok_t] >= t0)),
-                         int(reps - ok_t.sum()), reps)
-    else:  # constant per-document values: the estimate has no sampling error
-        p_t = p_perc
+    if se == 0 or se < SE_FLOOR_REL * scale:
+        # no sampling error beyond rounding: the percentile p-value applies alone
+        return Estimate(theta, float(lo), float(hi), p_perc, float(null), reps, p_perc, float("nan"), n_invalid)
+    t0 = (theta - null) / se
+    ok_t = np.isfinite(tstat)
+    p_t = _two_sided(int(np.sum(tstat[ok_t] <= t0)), int(np.sum(tstat[ok_t] >= t0)), int(reps - ok_t.sum()), reps)
     return Estimate(theta, float(lo), float(hi), max(p_perc, p_t), float(null), reps, p_perc, p_t, n_invalid)
 
 

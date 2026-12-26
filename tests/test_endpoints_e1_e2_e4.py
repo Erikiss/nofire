@@ -16,8 +16,8 @@ documents (``concentrate``) so that no document bootstrap can pin the mean down;
 ``test_planted_statements_are_far_from_the_decision_edge`` checks that no test of these three
 conditions sits near the 5 % level in any scenario.
 
-Tests marked ``xfail(strict=True)`` keep the expectation of the text where the code returns
-something else; their reason names the clause.
+Tests marked ``xfail(strict=True)`` (none at present) keep the expectation of the text where the
+code returns something else; their reason names the clause.
 
 ``analyse`` is called once per scenario (cached).  BLAS is limited to one thread while it runs:
 on a busy machine the threaded matrix products are slower by an order of magnitude.
@@ -212,6 +212,7 @@ def build(spec: dict, mutate=None) -> dict:
     cap_arms = ["A1", "A1c5"] + [PATH[r] for r in RANKS] + [CAPACITY[r] for r in RANKS]
     chain = {
         "adapter_rel_err": 3e-6,
+        "adapter_kl": 6e-9,
         "data_ok": True,
         "identity_kl": {m: 1e-9 for m in MEASURES},
         "scale": {"KN_mean_ablation": 100 * BASE["KN"], "KA_uniform": 100 * BASE["KA"]},
@@ -228,7 +229,7 @@ def build(spec: dict, mutate=None) -> dict:
         "design": {"cap": "A1", "budget": "A2", "budget_dense_start": "A2dense", "linear": "LIN",
                    "alt_cap": "A1c5", "alt_budget": "A2c5", "path": dict(PATH), "capacity": dict(CAPACITY)},
         "arms": arms, "blocks": blocks, "neighbors": neighbors, "subspace": subspace, "links": links,
-        "chain": chain, "training": {"gap_ratio_last_quarter": 0.9},
+        "chain": chain, "training_gap": {"gap_75": 0.10, "gap_end": 0.09},
     }
     if mutate is not None:
         mutate(bundle)
@@ -427,6 +428,19 @@ def _e1_small_small_one_seed_without_dense(spec):
     spec["block"]["dc"][:] = (0.01, 0.01)
     plant_damage(spec, 0.03)
     drop_dense(spec, 2)
+
+
+@scenario("e1_small_credit_small_damage_one_seed_without_dense_but_numbers")
+def _e1_small_small_one_seed_without_dense_but_numbers(spec):
+    _e1_small_small_one_seed_without_dense(spec)
+
+    def mutate(bundle):
+        # seed 2 has no dense neuron, but its arrays hold a credit of 30 % and a doubled KL at every stage
+        for blk in bundle["blocks"]["A2"].values():
+            blk["dc_num"][2] = 0.30 * blk["dc_den"]
+            for m in MEASURES:
+                blk["kl_stage"][m][2, 1:] = 2.0 * blk["kl_stage"][m][2, 0]
+    return mutate
 
 
 @scenario("e1_small_credit_small_damage_no_dense_query_neuron")
@@ -810,6 +824,11 @@ def _nb_too_few_draws_count(spec):
     plant_hits(spec, (0, 0, 0), counting=(15, 15, 15))           # 45 of 120 count
 
 
+@scenario("nb_no_draw_counts_in_one_seed")
+def _nb_no_draw_counts_in_one_seed(spec):
+    plant_hits(spec, (0, 0, 0), counting=(40, 40, 0))            # 80 of 120 count, none in seed 2
+
+
 @scenario("nb_exactly_half_of_draws_count")
 def _nb_exactly_half_of_draws_count(spec):
     plant_hits(spec, (0, 0, 0), counting=(20, 20, 20))           # 60 of 120 count
@@ -836,6 +855,13 @@ def _nb_block_residual_differs_between_seeds(spec):
 @scenario("nb_most_dense_credit_without_comparison")
 def _nb_most_dense_credit_without_comparison(spec):
     spec["neighbors"]["uncovered_share"][:] = 0.60
+
+
+@scenario("nb_uncovered_share_missing")
+def _nb_uncovered_share_missing(spec):
+    def mutate(bundle):
+        del bundle["neighbors"]["uncovered_share"]
+    return mutate
 
 
 @scenario("nb_half_of_dense_credit_without_comparison")
@@ -1150,17 +1176,38 @@ def test_pooled_credit_share_counts_a_seed_without_dense_neuron_as_zero():
         assert table[f"main:DC_{side}"]["per_seed"] == pytest.approx([0.01, 0.01, 0.0], rel=1e-9)
 
 
-@pytest.mark.xfail(strict=True, reason="section 4 p-value: with zero spread the bootstrap-t draws have no value, "
-                                       "count in both tails, p = 1; the code drops the bootstrap-t p (text ambiguous)")
-def test_e1_open_when_one_side_has_no_dense_neuron_at_all():
-    # Section 4, "p-Wert": p is the larger of the percentile and the bootstrap-t p-value, and
-    # "Liefert eine Ziehung keinen Wert, zählt sie in beiden Rändern."  No seed has a dense query
-    # neuron, so DC_Q = 0 on every document: the standard error is zero in every draw, the
-    # t-statistic has no value, and "DC_Q < 0,05" is not established.  E1 "widerlegt" needs it for
-    # "beide Seiten" (DC_K = 0.01 and the damage of 3 % are established).
-    f = Facts("e1_small_credit_small_damage_no_dense_query_neuron")
+def test_a_seed_without_dense_neuron_counts_as_zero_whatever_its_arrays_hold():
+    # Section 3: "In einem Seed ohne dichtes Neuron ist DC = 0 und jeder Schaden S = 0."  The same bundle
+    # as "e1_small_credit_small_damage_one_seed_without_dense", but the arrays of seed 2 hold a credit and
+    # a damage anyway: every estimate is that of the clean bundle.
+    clean, unclean = ("e1_small_credit_small_damage_one_seed_without_dense",
+                      "e1_small_credit_small_damage_one_seed_without_dense_but_numbers")
+    blk = bundle(unclean)["blocks"]["A2"]["primary"]
+    assert blk["n_dense"][2].sum() == 0 and blk["dc_num"][2].any()
+    assert (blk["kl_stage"]["KA"][2, 1] > blk["kl_stage"]["KA"][2, 0]).all()
+    a, b = result(clean)["tests"]["main"], result(unclean)["tests"]["main"]
+    for key in ("main:DC_q", "main:DC_k", *(f"main:{t}_{m}" for t in ("S", "SK", "rho8") for m in MEASURES)):
+        assert b[key]["value"] == pytest.approx(a[key]["value"], rel=1e-12), key
+        assert b[key]["p"] == pytest.approx(a[key]["p"], rel=1e-12), key
+    assert b["main:DC_q"]["per_seed"][2] == 0.0 and b["main:S_KA"]["per_seed"][2] == 0.0
+    for condition in (E1, E4):
+        assert state(unclean, condition) == state(clean, condition)
+    assert state(unclean, E1) == FAIL
+
+
+def test_e1_refuted_when_one_side_has_no_dense_neuron_at_all():
+    # Section 4, "p-Wert": "Ist der Standardfehler einer Größe null oder kleiner als 1e-12 des mittleren
+    # Betrags ihrer Dokumentwerte, gilt der Perzentil-p-Wert allein."  No seed has a dense query neuron,
+    # so DC_Q = 0 on every document: its standard error is zero, the percentile p-value applies alone
+    # and "DC_Q < 0,05" is established.  With DC_K = 0.01 and the damage of 3 % established as well,
+    # E1 is refuted by its second alternative ("beide Seiten").
+    name = "e1_small_credit_small_damage_no_dense_query_neuron"
+    f = Facts(name)
     assert f.has_dense().all() and not f.block["dc_num"][:, 0].any()
-    assert state("e1_small_credit_small_damage_no_dense_query_neuron", E1) in OPEN
+    row = result(name)["tests"]["main"]["main:DC_q"]
+    assert row["value"] == 0.0 and row["p"] == row["p_percentile"] and np.isnan(row["p_t"])
+    assert row["reject"] is True
+    assert state(name, E1) == FAIL
 
 
 def test_e1_not_refuted_without_dense_neuron_when_a2_is_not_trained_out():
@@ -1773,15 +1820,15 @@ def test_e4_not_fulfilled_without_neighbours():
     assert state("e4_no_neighbors", E4) in OPEN
 
 
-@pytest.mark.xfail(strict=True, reason="section 4 p-value: with zero spread the bootstrap-t draws have no value, "
-                                       "count in both tails, p = 1; the code drops the bootstrap-t p (text ambiguous)")
-def test_e4_stays_open_when_no_seed_has_a_dense_neuron():
-    # Section 4, "p-Wert": p is the larger of the percentile and the bootstrap-t p-value, and
-    # "Liefert eine Ziehung keinen Wert, zählt sie in beiden Rändern."  Without any dense neuron
-    # S = 0 on every document (section 3), the standard error is zero in every draw and the
-    # t-statistic has no value: "S_m(nichts) / KL_m(A2) < 0,10" is then not established, and neither
-    # row of E4 applies.  (E1 is refuted in this bundle by its own first alternative.)
-    assert state("e1_no_dense_anywhere", E4) in OPEN
+def test_e4_refuted_as_dispensable_when_no_seed_has_a_dense_neuron():
+    # Section 5, E4: "Hat A2 in keinem Seed ein dichtes Neuron, ist jeder Schaden null (Abschnitt 3), und
+    # E4 ist widerlegt (verzichtbar)."  Section 4, "p-Wert": with S = 0 on every document the standard
+    # error is zero and the percentile p-value applies alone, so "S_m(nichts) / KL_m(A2) < 0,10" is
+    # established for both measures.  (E1 is refuted in this bundle by its own first alternative.)
+    name = "e1_no_dense_anywhere"
+    assert not Facts(name).has_dense().any()
+    assert few(name)["dispensable"] is True
+    assert state(name, E4) == FAIL
 
 
 # --------------------------------------------------------------------------- E4, neighbours
@@ -1835,6 +1882,8 @@ def test_the_block_residual_of_a_draw_is_that_of_its_own_seed():
 @pytest.mark.parametrize("name", [
     "nb_too_few_draws_count",                       # 45 of 120 draws count: "weniger als die Hälfte"
     "nb_most_dense_credit_without_comparison",      # 60 % of the dense credit without comparison set
+    "nb_uncovered_share_missing",                   # "Fehlt diese Angabe, ist die Spezifität nicht prüfbar."
+    "nb_no_draw_counts_in_one_seed",                # 80 of 120 count, but "in einem dieser Seeds keine"
 ])
 def test_e4_not_fulfilled_when_the_specificity_cannot_be_tested(name):
     nb = few(name)["neighbors"]

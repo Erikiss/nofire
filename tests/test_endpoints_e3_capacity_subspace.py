@@ -238,6 +238,7 @@ def make_bundle(seeds=SEEDS3, n_docs: int = 200, *, gap=0.30, recovery=None, doc
 
     chain = {
         "adapter_rel_err": 3e-6,
+        "adapter_kl": 6e-9,
         "data_ok": True,
         "identity_kl": {m: 1e-9 for m in MEASURES},
         "scale": {"KN_mean_ablation": 20 * BASE["KN"], "KA_uniform": 20 * BASE["KA"]},
@@ -346,6 +347,14 @@ def set_neighbor(pair: str, draw: int, value: dict):
 def neighbor_equals_block(pair: str, draw: int):
     def apply(bundle: dict) -> None:
         bundle["subspace"]["neighbors"][pair][draw] = copy.deepcopy(bundle["subspace"]["block"][pair])
+    return apply
+
+
+def n80_undefined(arm: str):
+    """No link of ``arm`` has positive mass: n80 is defined nowhere, its change cannot be computed."""
+    def apply(bundle: dict) -> None:
+        for link in bundle["links"][arm].values():
+            link["n80"] = np.full(link["n80"].shape, np.nan)
     return apply
 
 
@@ -483,6 +492,13 @@ SCENARIOS = {
                                              link_change={"A3": {"cancellation": 1.3}}),
     "e3_refuted_all_worse": lambda: make_bundle(recovery=LOW, link_change=ALL_WORSE),
 }
+# A2 is not trained out (objective above A1's by the seed criterion); E3 / Kapazität refuted by the path arms
+SCENARIOS["e3_refuted_A2_not_trained_out"] = lambda: make_bundle(recovery=LOW, mutate=not_trained_out("A2"))
+SCENARIOS["cap_refuted_A2_not_trained_out"] = lambda: make_bundle(recovery=CAP_REFUTED, mutate=not_trained_out("A2"))
+# E5 of A3 with n80 defined on no link: cancellation 30 % up in one bundle, unchanged in the other
+SCENARIOS["e5_worse_n80_not_computable"] = lambda: make_bundle(link_change={"A3": {"cancellation": 1.3}},
+                                                                mutate=n80_undefined("A3"))
+SCENARIOS["e5_unchanged_n80_not_computable"] = lambda: make_bundle(mutate=n80_undefined("A3"))
 for _arm in ("A3", "A4r1", "A4r8"):          # the path arms a refutation of E3 needs (section 4)
     SCENARIOS[f"e3_refuted_without_{_arm}"] = lambda arm=_arm: make_bundle(recovery=LOW, absent=(arm,))
     SCENARIOS[f"e3_refuted_{_arm}_not_trained_out"] = lambda arm=_arm: make_bundle(
@@ -875,6 +891,48 @@ def test_e3_refuted_when_only_a_cuttable_path_arm_is_not_trained_out(name):
     res = result(name)
     assert res["conditions"]["recovery"] == FAIL
     assert res["verdict"] == NEIN
+
+
+@pytest.mark.parametrize("name, condition", [("e3_refuted_A2_not_trained_out", "recovery"),
+                                             ("cap_refuted_A2_not_trained_out", "beats_capacity")])
+def test_a2_that_is_not_trained_out_leaves_refutations_of_e3_and_capacity_standing(name, condition):
+    # 4, "Gelaufen, austrainiert": "Ist A2 nicht austrainiert, sind E1, E2, E4 und der Teil „Block“ von
+    # Unterraum nicht widerlegt ... E3, Kapazität und der Teil „Pfad“ hängen nur an den dort genannten Armen:
+    # Ein schlechter trainiertes A2 macht die Lücke kleiner und R_m und d_m damit größer, eine Widerlegung
+    # dort gilt also erst recht."
+    arms = bundle_of(name)["arms"]
+    assert seed_criterion(arms["A2"]["objective"], arms["A1"]["objective"])
+    assert np.all(arms["A2"]["objective"] > arms["A1"]["objective"])
+    res = result(name)
+    assert res["main"]["budget_arm_trained_out"] is False
+    assert res["conditions"]["gap"] == PASS              # "erfüllt" does not ask for a trained-out arm
+    assert res["conditions"][condition] == FAIL
+    assert res["main"]["refutations_withdrawn_not_trained_out"] == []
+    assert refuted(name) == [condition]
+    assert res["verdict"] == NEIN and res["rests_on"] == [condition]
+
+
+@pytest.mark.parametrize("name, rank", [("e3_refuted_A4r2_not_trained_out", 2), ("e3_one_arm_fails_cap", 8),
+                                        ("e3_refuted_A4r8_two_seeds", 8)])
+def test_tests_of_an_arm_that_counts_as_not_run_cannot_be_computed(name, rank):
+    # 4, "p-Wert": "Die Tests eines Arms, der nicht gelaufen ist oder in einer Lesart als nicht gelaufen zählt,
+    # lassen sich dort nicht rechnen."  "Ein Test, der sich nicht rechnen lässt, bleibt in seiner Familie und
+    # belegt nichts."  The arm's files exist, but it is not trained out, misses its cap check, or lacks a
+    # seed: its tests of E3, Kapazität and E5 stay in the family of 52 without a p-value.
+    res = result(name)
+    table = res["tests"]["main"]
+    assert res["family_sizes"]["main"] == 52 and len(table) == 52
+    keys = ([f"main:{t}_{m}_r{rank}" for t in ("R", "D", "d") for m in MEASURES]
+            + [f"E5:{q}_r{rank}" for q in ("cancellation", "n80")])
+    for key in keys:
+        assert np.isnan(table[key]["p"]) and table[key]["reject"] is False, key
+    assert res["readability"][rank] == E5_OPEN
+    assert all(np.isfinite(table[f"main:R_{m}_r{r}"]["p"]) for m in MEASURES for r in RANKS if r != rank)
+    # the same in the variant "Fenster", whose family keeps its 38 planned tests
+    windows = res["tests"]["windows"]
+    assert res["family_sizes"]["windows"] == 38
+    for key in [f"windows_shifted:{t}_{m}_r{rank}" for t in ("R", "D", "d") for m in MEASURES]:
+        assert np.isnan(windows[key]["p"]), key
 
 
 def test_e3_refuted_when_the_objective_is_higher_without_the_seed_criterion():
@@ -1435,14 +1493,12 @@ def test_subspace_refuted_through_the_block_when_r_star_does_not_exist():
     assert res["verdict"] == NEIN
 
 
-@pytest.mark.xfail(strict=True, reason="text ambiguous on the seed pairs of a block present in two of three seeds; "
-                                       "code needs every pair for 'erfüllt' but only pairs with a block for 'widerlegt'")
 def test_subspace_with_a_block_in_two_of_three_seeds_met():
-    # 5, Unterraum: "Voraussetzung für den Block: ein dichter Block in mindestens zwei Seeds."  Seeds 0 and 1
+    # 5, Unterraum: "Voraussetzung für den Block: ein dichter Block in mindestens zwei Seeds; für den Block
+    # zählen in beiden Zeilen die Seed-Paare, in denen beide Seeds einen dichten Block haben."  Seeds 0 and 1
     # have a block and agree (F = 0.95, above all neighbour values of their pair); the path agrees in all
-    # three pairs.  Read: with the precondition met, "für jedes Seed-Paar" are the pairs of seeds with a block
-    # (F of the block does not exist for a seed without one: "Ein Head ohne dichten Teil trägt null bei"),
-    # for "erfüllt" as for "widerlegt" (the code uses that reading for "widerlegt", see the next test).
+    # three pairs.  So "für jedes Seed-Paar" are the pairs of seeds with a block, for "erfüllt" as for
+    # "widerlegt" (see the next test).
     res = result("sub_block_in_two_seeds_same")
     assert list(res["subspace"]["block"]) == ["0-1"] and res["subspace"]["block"]["0-1"]["lo"] >= 0.7
     assert res["conditions"]["same_subspace"] == PASS
@@ -1523,6 +1579,21 @@ def test_e5_uses_the_links_defined_in_both_arms():
     res = result("e5_common_links")
     assert res["tests"]["main"]["E5:n80_r2"]["value"] == pytest.approx(0.0, abs=1e-9)
     assert res["readability"][2] == NOT_WORSE
+
+
+def test_e5_less_readable_through_one_quantity_when_the_other_cannot_be_computed():
+    # 5, E5: "Ein Pfad-Arm ist schlechter lesbar, wenn für eine der beiden Größen ein Anstieg über 10 % belegt
+    # ist, und nicht schlechter lesbar, wenn für beide belegt ist, dass der Anstieg unter 10 % liegt."  A3 has
+    # no link with positive mass, so its change of n80 cannot be computed (it stays in the family).
+    worse = result("e5_worse_n80_not_computable")
+    assert np.isnan(worse["tests"]["main"]["E5:n80_r0"]["p"])
+    assert worse["tests"]["main"]["E5:cancellation_r0"]["value"] == pytest.approx(0.30, abs=0.01)
+    assert worse["readability"][0] == WORSE
+    plain = result("e5_unchanged_n80_not_computable")
+    assert np.isnan(plain["tests"]["main"]["E5:n80_r0"]["p"])
+    assert plain["readability"][0] == E5_OPEN           # "für beide" cannot be established
+    assert plain["readability"][8] == NOT_WORSE
+    assert len(plain["tests"]["main"]) == 52
 
 
 def lower_median(values: np.ndarray) -> float:
