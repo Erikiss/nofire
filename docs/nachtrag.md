@@ -44,9 +44,11 @@ Warum: Eriks Nachricht in der Arbeitssitzung am 26.12.2026, vor dem Festschreibe
 Wirkung auf die Auswertung: keine; die Konfiguration bleibt bei den Vorgaben. Die Freigabe
 gilt für den Weg ohne Blocker. Meldet das Tor des Piloten einen Blocker (Abschnitt 10,
 Regeln 5 und 6) oder ist die Kalibrierung verfehlt oder steht sie aus, startet das
-Hauptraster erst nach Eriks Entscheidung über diesen Blocker (Notebook 04:
-`PILOT_BLOCKER_AKZEPTIERT`, `KALIBRIERUNG_AKZEPTIERT`). Dass er die Präregistrierung gelesen
-hat, bestätigt er in Notebook 04 (`PRAEREGISTRIERUNG_GELESEN`).
+Hauptraster erst nach Eriks Entscheidung über diesen Blocker (Notebooks 04 und 08:
+`PILOT_BLOCKER_AKZEPTIERT`, `KALIBRIERUNG_AKZEPTIERT`; Launcher `python -m dauerfeuer.launch
+main-grid`: `--accept-pilot-blockers`, `--accept-calibration`). Dass er die Präregistrierung
+gelesen hat, bestätigt er in den Notebooks 04 und 08 (`PRAEREGISTRIERUNG_GELESEN`); mit dem
+Launcher dadurch, dass er `main-grid` selbst startet.
 
 ## Abweichungen nach dem Festschreiben
 
