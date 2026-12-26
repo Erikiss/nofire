@@ -5,7 +5,8 @@ Every expectation is derived from ``docs/praeregistrierung.md`` (sections 3 to 7
 implementation; ``endpoints.py`` is used only through its interface (bundle layout, ``analyse`` and
 the keys of its result), except in ``test_r3_the_bound_is_half_the_gap_exactly``, which needs a
 removal damage of exactly half the gap and sets it on a prepared bundle (document means of a
-planted scenario are exact only up to rounding).  A scenario is a synthetic bundle in which the
+planted scenario are exact only up to rounding; the two scenarios ``a2_*_half_the_gap_e2_fails_by_parity``
+set dyadic numbers instead, whose means are exact).  A scenario is a synthetic bundle in which the
 planted numbers make the state of a condition known by construction; the test then asks
 ``endpoints.analyse`` for that state.
 Each test quotes the clause it checks and, where the answer rests on point estimates, first asserts
@@ -38,7 +39,7 @@ import pytest
 import test_endpoints_rule_variants_gates as T
 from dauerfeuer import endpoints
 from dauerfeuer.stats import FAIL, NA, PASS, UNCLEAR
-from dauerfeuer.verdict import JA, NEIN
+from dauerfeuer.verdict import JA, NEIN, UNDECIDED
 
 try:
     from threadpoolctl import threadpool_limits
@@ -638,7 +639,7 @@ def _baseline_eval_unknown(spec):
 
 
 # ---- the removal damage against the gap (wave 3b R.3, section 5, E1 and E4: "für jedes Maß in M* gilt in
-# jedem Seed S_m(nichts, σ) < 0,5 · L_m(σ)")
+# jedem Seed S_m(nichts, σ) < 0,5 · L_m(σ)"; since wave 3e A.2 M_L, the measures whose gap is shown, in place of M*)
 GAP_11 = 0.11
 
 
@@ -686,6 +687,96 @@ def _r3_damage_half_the_gap_irreplaceable_seed_2_without_block(spec):
     plant_damage(spec, 0.07)
     plant_profile(spec, None, IRREPLACEABLE)
     drop_dense(spec, 2)
+
+
+# ---- the clause measured against the gaps that are shown (wave 3e A.2: M_L instead of M*).  The world of
+# "r3_damage_half_the_gap_in_every_seed" (S = 0.566 L in every seed, E2 met there), in which E2 fails for one
+# reason that is not the gap itself: the gap stays shown, and the removal still costs more than half of it.
+@scenario("a2_half_the_gap_e2_fails_by_parity")         # A2 at 110 % of A1's active neurons on the eval documents
+def _a2_half_the_gap_e2_fails_by_parity(spec):
+    _gap_11(spec)
+    plant_damage(spec, 0.07)
+    return _eval_ratio(1.10)
+
+
+@scenario("a2_half_the_gap_e2_eval_unknown")            # A2's active neurons on the eval documents unknown in one
+def _a2_half_the_gap_e2_eval_unknown(spec):              # seed and side
+    _gap_11(spec)
+    plant_damage(spec, 0.07)
+    return _eval_ratio(np.nan, 1, 1)
+
+
+@scenario("a2_half_the_gap_on_ka_e2_fails_by_the_lock")  # KA: the gap of 11 %; KN: A2 30 % worse than A1
+def _a2_half_the_gap_on_ka_e2_fails_by_the_lock(spec):
+    _gap_11(spec)
+    plant_gap(spec, SEED_LEVEL[:3], 1.30 * SEED_LEVEL[:3], measures=("KN",))
+    plant_damage(spec, 0.07)
+
+
+@scenario("a2_no_gap_shown")                            # the gap of 11 % in the seeds 0 and 1, A2 2 % worse than
+def _a2_no_gap_shown(spec):                              # A1 in seed 2: L_m > 0 holds in no measure in every seed
+    _gap_11(spec)
+    plant_gap(spec, SEED_LEVEL[:3], np.array([0.89, 0.89, 1.02]) * SEED_LEVEL[:3])
+    plant_damage(spec, 0.07)
+
+
+# ---- the bound itself in the whole analysis (review of wave 3e, A-2): the world of
+# "a2_half_the_gap_e2_fails_by_parity" (E2 fails by the evaluation ratio alone: M* empty, M_L = {KA, KN}) with
+# S_m(nichts, σ) = 0,5 · L_m(σ) exactly in every seed, and 2^-40 below it.  Document means of a planted scenario are
+# exact only up to rounding, so the primary KL of A1 and A2 and the stages of A2's blocks are set to dyadic numbers,
+# whose document means, gap and half gap are exact in binary floating point: KL_m(A1, σ) = EXACT_BASE[m] ·
+# EXACT_LEVEL[σ] and KL_m(A2, σ) = (1 - 7/64) times that, so l_m(σ) = 7/64 (above 0.10), each with a document pattern
+# of ±1/64 of KL_m(A1, σ) that sums to zero; every block of A2 is KL(A2) intact, intact + S_m(nichts, σ) + a pattern of
+# ±1/4 of it with the block removed, and intact + REPLACEABLE times such a damage at the residual stages (c = 2).
+# S_m(nichts, σ) / KL_m(A2, σ) = 3.5 / 57 ≈ 0.061 and the credit is 1 % on each side, so that E1 "widerlegt" and E4
+# "verzichtbar" turn on the clause against the gap alone.
+EXACT_LEVEL = np.array([1.0, 1.03125, 0.96875])          # 1, 33/32, 31/32
+EXACT_BASE = {"KA": 0.203125, "KN": 0.009765625}          # 13/64, 5/512
+EXACT_GAP = 0.109375                                      # 7/64: L_m(σ) / KL_m(A1, σ)
+JUST_BELOW = 2.0 ** -40
+
+
+def _zero_sum(pattern, n_docs: int) -> np.ndarray:
+    """``pattern`` repeated over the documents; it sums to zero over them."""
+    assert n_docs % len(pattern) == 0 and sum(pattern) == 0
+    return np.resize(np.asarray(pattern, dtype=np.float64), n_docs)
+
+
+def _dyadic_half_the_gap(below: float):
+    """A ``mutate``: the numbers above, with S_m(nichts, σ) = 0,5 · L_m(σ) - ``below`` in every seed."""
+    def mutate(bundle):
+        n_docs = bundle["arms"]["A1"]["kl"]["primary"]["KA"].shape[1]
+        p_a1, p_a2, p_none = (_zero_sum(p, n_docs) for p in ([1, -1, 1, -1], [1, 1, -1, -1], [1, -1, -1, 1]))
+        p_rest = _zero_sum([1, 1, -1, -1, -1, -1, 1, 1], n_docs)
+        for m in MEASURES:
+            a1 = EXACT_BASE[m] * EXACT_LEVEL
+            gap = EXACT_GAP * a1
+            kl1 = a1[:, None] + (a1 / 64)[:, None] * p_a1
+            kl2 = (a1 - gap)[:, None] + (a1 / 64)[:, None] * p_a2
+            bundle["arms"]["A1"]["kl"]["primary"][m] = kl1
+            bundle["arms"]["A2"]["kl"]["primary"][m] = kl2
+            s = (0.5 * gap - below)[:, None]
+            for definition in bundle["blocks"]["A2"].values():
+                stage = np.repeat(kl2[:, None, :], len(STAGES), axis=1)
+                stage[:, 1] = kl2 + s + (s / 4) * p_none
+                for j, rho in enumerate(REPLACEABLE):
+                    stage[:, 2 + j] = kl2 + rho * (s + (s / 4) * p_rest)
+                definition["kl_stage"][m] = stage
+    return mutate
+
+
+@scenario("a2_exactly_half_the_gap_e2_fails_by_parity")
+def _a2_exactly_half_the_gap_e2_fails_by_parity(spec):
+    _gap_11(spec)
+    plant_damage(spec, 0.07)               # the blocks of A2c5 and A2dense, as in "a2_half_the_gap_e2_fails_by_parity"
+    return T.mutations(_eval_ratio(1.10), _dyadic_half_the_gap(0.0))
+
+
+@scenario("a2_just_below_half_the_gap_e2_fails_by_parity")
+def _a2_just_below_half_the_gap_e2_fails_by_parity(spec):
+    _gap_11(spec)
+    plant_damage(spec, 0.07)
+    return T.mutations(_eval_ratio(1.10), _dyadic_half_the_gap(JUST_BELOW))
 
 
 @scenario("e2_small_gap_a2_objective_above_a1")
@@ -1672,13 +1763,14 @@ def test_e2_needs_the_budget_arm_within_5_percent_of_a1_on_the_evaluation_docume
 
 
 def test_r3_the_removal_damage_is_compared_with_half_the_gap_seed_by_seed():
-    # wave 3b R.3: the details hold per measure in M* and per seed [S_m(nichts, σ), L_m(σ)], by hand from the
-    # bundle: S the mean over documents of KL_m with the block removed minus KL_m intact (A2, primary block), L
-    # the mean KL_m of A1 minus that of A2.  In "r3_damage_half_the_gap_in_one_seed" seed 2 has S = 0.566 L,
-    # the seeds 0 and 1 S = 0.405 L: neither "in jedem Seed S < 0,5 L" nor "in jedem Seed S ≥ 0,5 L".
+    # wave 3b R.3: the details hold per measure in M_L (wave 3e A.2; here M_L = M*, E2 is met) and per seed
+    # [S_m(nichts, σ), L_m(σ)], by hand from the bundle: S the mean over documents of KL_m with the block removed
+    # minus KL_m intact (A2, primary block), L the mean KL_m of A1 minus that of A2.  In
+    # "r3_damage_half_the_gap_in_one_seed" seed 2 has S = 0.566 L, the seeds 0 and 1 S = 0.405 L: neither "in
+    # jedem Seed S < 0,5 L" nor "in jedem Seed S ≥ 0,5 L".
     name = "r3_damage_half_the_gap_in_one_seed"
     f, half = Facts(name), result(name)["main"]["removal_against_gap"]
-    assert half["M_star"] == ["KA", "KN"]
+    assert half["M_L"] == ["KA", "KN"]
     for m in MEASURES:
         np.testing.assert_allclose(np.asarray(half["per_seed"][m]), np.column_stack([f.damage(m), f.gap(m)]),
                                    rtol=1e-12)
@@ -1712,14 +1804,15 @@ def test_r3_a_removal_damage_of_half_the_gap_is_neither_small_nor_dispensable(na
     assert all((f.damage_ratio_seed(m) < 0.10).all() and (f.dc_seed(side) < 0.05).all()
                for m in MEASURES for side in (0, 1))
     assert res["conditions"][E2] == PASS and res["main"]["gap"]["M_star"] == ["KA", "KN"], res["conditions"]
+    assert res["main"]["gap"]["M_L"] == ["KA", "KN"], res["main"]["gap"]
     assert res["conditions"][E1] == e1 and res["conditions"][E4] == e4, res["conditions"]
     det = res["main"]["few_components"]
     assert det["M_D"] == m_d and det["dispensable"] is (name == "r3_damage_below_half_the_gap"), det
     if e4 == PASS:
         assert det["replaceable"] is True and det["c_per_seed"] == [2, 2, 2], det
-    # the dense set by window has no E2 of its own: it reads M* of the main analysis (R.3)
+    # the dense set by window has no E2 of its own: it reads M_L of the main analysis (R.3, wave 3e A.2)
     win = res["variants"]["dense_by_window"]["details"]["dense_win512"]["removal_against_gap"]
-    assert win["M_star"] == ["KA", "KN"], win
+    assert win["M_L"] == ["KA", "KN"], win
     assert res["variants"]["dense_by_window"]["readings"]["dense_win512"] == {E1: e1, E4: e4}, res["variants"]["dense_by_window"]
 
 
@@ -1742,7 +1835,7 @@ def test_r3_m_d_grows_over_the_seeds_with_a_dense_block():
                                    rtol=1e-12)
         assert f.damage(m)[2] == 0.0
         np.testing.assert_allclose(f.damage(m)[:2] / f.gap(m)[:2], 0.07 * 0.89 / 0.11, rtol=0.03)
-    assert half["M_star"] == ["KA", "KN"] and half["at_least_half_gap"] == ["KA", "KN"], half
+    assert half["M_L"] == ["KA", "KN"] and half["at_least_half_gap"] == ["KA", "KN"], half
     assert half["below_half_gap"] is False and half["below_half_gap_with_block"] is False, half
     det = res["main"]["few_components"]
     assert det["M_D"] == ["KA", "KN"] and det["irreplaceable"] is True and det["dispensable"] is False, det
@@ -1792,6 +1885,133 @@ def test_r3_the_bound_is_half_the_gap_exactly(damage, below, below_with_block, a
             np.testing.assert_allclose(got[:, 0], want, rtol=1e-12, atol=0)
     assert half["below_half_gap"] is below and half["below_half_gap_with_block"] is below_with_block, half
     assert half["at_least_half_gap"] == at_least, half
+
+
+# The clause of E1 "widerlegt" and E4 "verzichtbar" and the growth of M_D measure the removal damage against the
+# gaps that are shown, M_L, not against M* (wave 3e A.2, review of wave 3b R.3, spec concern 2): M_L holds every
+# measure whose gap passes the test that E2 applies to the gap ("L_m > 0 belegt" in every seed, and the seed
+# criterion of the rule in force), without E2's further conditions (the budget arm's active neurons on the
+# evaluation documents, the lock "L_m < 0 belegt", SESOI).  M* is empty whenever E2 is not met, so with M* a removal
+# that costs more than half of a gap that is shown counted as small as soon as E2 failed for another reason.
+A2_E2_FAILS_FOR_ANOTHER_REASON = {
+    # name: (the measures of M_L, the reason E2 is not met)
+    "a2_half_the_gap_e2_fails_by_parity": (["KA", "KN"], "eval_ratio_above_105"),
+    "a2_half_the_gap_e2_eval_unknown": (["KA", "KN"], "eval_ratio_unknown"),
+    "a2_half_the_gap_on_ka_e2_fails_by_the_lock": (["KA"], "lock"),
+}
+
+
+@pytest.mark.parametrize("name", list(A2_E2_FAILS_FOR_ANOTHER_REASON))
+def test_a2_removal_of_half_a_shown_gap_is_not_small_when_e2_fails_for_another_reason(name):
+    # The world of "r3_damage_half_the_gap_in_every_seed" (gap 11 %, S = 0.566 L in every seed, 1 % of the credit on
+    # each side, removal damage 7 % of KL(A2)), with E2 not met for one reason that is not the gap:
+    # - A2 has 110 % of A1's active neurons on the evaluation documents in every seed and side: above the 105 % of
+    #   E2 "erfüllt" (section 5, E2: "liegt es darüber, ist E2 höchstens unklar"), within the 110 % of the budget
+    #   parity, so the chain holds;
+    # - that number is unknown in one seed and side: E2 is unclear, and the chain's budget parity cannot be checked
+    #   (the verdict is "nicht entscheidbar" for the chain; the states are those of the rule all the same);
+    # - on KN A2 is 30 % worse than A1 (L_KN < 0 belegt, the lock of E2); KA keeps its gap of 11 %.
+    # M* is empty, M_L is not.  Before wave 3e E1 was refuted as small and E4 as dispensable in all three ("für
+    # jedes Maß in M* ..." held for an empty M*), and M_D stayed empty.  Now the removal costs at least half of a gap
+    # that is shown, in every seed: E1 is not refuted (unclear: the credit is small and the damage is below 10 %, so
+    # the row "erfüllt" does not hold either), E4 is not refuted as dispensable, and every measure of M_L joins M_D,
+    # whose residual at rank 8 is 2 % (REPLACEABLE): E4 is met.
+    measures, why = A2_E2_FAILS_FOR_ANOTHER_REASON[name]
+    f, res = Facts(name), result(name)
+    # the states first (before wave 3e: E1 and E4 refuted, M_D empty)
+    det = res["main"]["few_components"]
+    assert res["conditions"][E1] == UNCLEAR and res["conditions"][E4] == PASS, res["conditions"]
+    assert det["M_D"] == measures and det["dispensable"] is False, det
+    assert det["replaceable"] is True and det["c_per_seed"] == [2, 2, 2], det
+    gap = res["main"]["gap"]
+    assert res["conditions"][E2] == UNCLEAR and gap["M_star"] == [], (res["conditions"], gap)
+    assert gap["M_L"] == measures, gap
+    if why == "eval_ratio_above_105":
+        assert (f.chain["budget"]["A2"]["active_ratio_eval"] == 1.10).all() and f.parity("A2"), f.chain["budget"]["A2"]
+        assert gap["eval_ratio_ok"] is False and gap["negative_gap_established"] == [], gap
+        assert res["chain"]["budget_parity"] == PASS, res["chain"]
+    elif why == "eval_ratio_unknown":
+        assert gap["eval_ratio_ok"] is None and gap["negative_gap_established"] == [], gap
+        assert res["chain"]["budget_parity"] == NA and res["verdict"] == UNDECIDED, res["chain"]
+    else:
+        assert gap["eval_ratio_ok"] is True and gap["negative_gap_established"] == ["KN"], gap
+        assert (f.gap("KN") < 0).all(), f.gap("KN")
+    # the other clauses of E1 "widerlegt" (small credit) and of "verzichtbar" (small damage) hold in every seed
+    assert all((f.damage_ratio_seed(m) < 0.10).all() and (f.dc_seed(side) < 0.05).all()
+               for m in MEASURES for side in (0, 1))
+    half = res["main"]["removal_against_gap"]
+    assert half["M_L"] == measures and half["at_least_half_gap"] == measures, half
+    assert half["below_half_gap"] is False and half["below_half_gap_with_block"] is False, half
+    for m in measures:                                   # S_m(nichts, σ) ≥ 0,5 · L_m(σ) > 0 in every seed
+        np.testing.assert_allclose(np.asarray(half["per_seed"][m]), np.column_stack([f.damage(m), f.gap(m)]),
+                                   rtol=1e-12)
+        assert (f.gap(m) > 0).all() and (f.damage(m) >= 0.5 * f.gap(m)).all(), (f.damage(m), f.gap(m))
+    # the dense set by window has no E2 of its own and reads M_L of the main analysis: neither refutation there
+    window = res["variants"]["dense_by_window"]
+    assert window["details"]["dense_win512"]["removal_against_gap"]["M_L"] == measures, window["details"]
+    assert window["readings"]["dense_win512"] == {E1: UNCLEAR, E4: PASS}, window["readings"]
+
+
+def test_a2_without_a_gap_that_is_shown_the_clause_holds_as_before():
+    # The same block (S / KL(A2) = 7 %, 1 % of the credit on each side), but A2 is 2 % worse than A1 in seed 2: the
+    # gap of 11 % in the seeds 0 and 1 is shown in no measure (not positive in every seed), so M_L is empty and the
+    # clause is dropped ("Ist M_L leer, entfällt die Klausel"), although S ≥ 0.5 L in the seeds 0 and 1.  E1 is
+    # refuted as small and E4 as dispensable, as before wave 3e (wave 3e A.2: the clause holds as before).
+    name = "a2_no_gap_shown"
+    f, res = Facts(name), result(name)
+    for m in MEASURES:
+        assert (f.damage(m)[:2] >= 0.5 * f.gap(m)[:2]).all() and f.gap(m)[2] < 0, (f.damage(m), f.gap(m))
+    assert all((f.damage_ratio_seed(m) < 0.10).all() and (f.dc_seed(side) < 0.05).all()
+               for m in MEASURES for side in (0, 1))
+    # the states (the same before wave 3e), then the details that name M_L
+    assert res["conditions"][E1] == FAIL and res["conditions"][E4] == FAIL, res["conditions"]
+    det = res["main"]["few_components"]
+    assert det["M_D"] == [] and det["dispensable"] is True, det
+    assert res["verdict"] == NEIN and res["rests_on"] == [E1, E4], (res["verdict"], res["reasons"])
+    half = res["main"]["removal_against_gap"]
+    assert half["per_seed"] == {} and half["at_least_half_gap"] == [], half
+    assert half["below_half_gap"] is True and half["below_half_gap_with_block"] is True, half
+    gap = res["main"]["gap"]
+    assert gap["M_star"] == [] and gap["M_L"] == [] and half["M_L"] == [], (gap, half)
+
+
+@pytest.mark.parametrize("name, exactly_half", [("a2_exactly_half_the_gap_e2_fails_by_parity", True),
+                                                ("a2_just_below_half_the_gap_e2_fails_by_parity", False)])
+def test_a2_the_bound_is_half_a_shown_gap_exactly_in_the_whole_analysis(name, exactly_half):
+    # Review of wave 3e, A-2: the bound itself, through the whole rule, where E2 fails by parity alone (A2 at 110 %
+    # of A1's active neurons on the evaluation documents; M* empty, M_L = {KA, KN}).  Section 5 (wave 3b R.3, M_L by
+    # wave 3e A.2): E1 "widerlegt" and E4 "widerlegt (verzichtbar)" need "für jedes Maß in M_L gilt in jedem Seed
+    # S_m(nichts, σ) < 0,5 · L_m(σ)", and "Zu M_D gehört außerdem jedes Maß in M_L, für das in jedem Seed
+    # S_m(nichts, σ) ≥ 0,5 · L_m(σ) gilt".  At S = 0,5 · L exactly ("<" fails, "≥" holds): neither refutation stands,
+    # both measures join M_D, whose residual at rank 8 is 2 % (c = 2 in every seed): E4 is met, E1 unclear (small
+    # credit, small damage: the row "erfüllt" does not hold either).  2^-40 below it the clause holds: E1 is refuted
+    # as small, E4 as dispensable, M_D is empty, and the verdict is "Nein".  Before wave 3e the clause read M*, which
+    # is empty here, so both worlds had E1 and E4 refuted (fails on the baseline at the bound).
+    f, res = Facts(name), result(name)
+    for m in MEASURES:                                    # the planted numbers are exact (dyadic)
+        assert (f.gap(m) == EXACT_GAP * EXACT_BASE[m] * EXACT_LEVEL).all(), f.gap(m)
+        assert (f.damage(m) == 0.5 * f.gap(m) - (0.0 if exactly_half else JUST_BELOW)).all(), (f.damage(m), f.gap(m))
+        assert (f.damage_ratio_seed(m) < 0.07).all() and (f.dc_seed(0) < 0.05).all() and (f.dc_seed(1) < 0.05).all()
+    gap = res["main"]["gap"]
+    assert res["conditions"][E2] == UNCLEAR and gap["eval_ratio_ok"] is False, (res["conditions"], gap)
+    assert gap["M_star"] == [] and gap["M_L"] == ["KA", "KN"], gap
+    half = res["main"]["removal_against_gap"]
+    for m in MEASURES:                                    # [S_m(nichts, σ), L_m(σ)] per seed, compared bit for bit
+        assert half["per_seed"][m] == np.column_stack([f.damage(m), f.gap(m)]).tolist(), half["per_seed"]
+    det = res["main"]["few_components"]
+    if exactly_half:
+        assert half["below_half_gap"] is False and half["below_half_gap_with_block"] is False, half
+        assert half["at_least_half_gap"] == ["KA", "KN"], half
+        assert det["M_D"] == ["KA", "KN"] and det["dispensable"] is False, det
+        assert det["replaceable"] is True and det["c_per_seed"] == [2, 2, 2], det
+        assert res["conditions"][E1] == UNCLEAR and res["conditions"][E4] == PASS, res["conditions"]
+    else:
+        assert half["below_half_gap"] is True and half["below_half_gap_with_block"] is True, half
+        assert half["at_least_half_gap"] == [], half
+        assert det["M_D"] == [] and det["dispensable"] is True, det
+        assert res["conditions"][E1] == FAIL and res["conditions"][E4] == FAIL, res["conditions"]
+        # (the blocks of A2c5 and A2dense keep the planted numbers, so the variants cap5 and start need not agree on E4)
+        assert res["verdict"] == NEIN and E1 in res["rests_on"], (res["verdict"], res["reasons"])
 
 
 def test_e2_not_refuted_when_the_objective_of_a2_is_above_a1():

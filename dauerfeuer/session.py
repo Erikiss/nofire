@@ -166,8 +166,8 @@ def cuts_not_allowed(cfg: ExperimentCfg) -> list[str]:
     """Why section 12 of docs/praeregistrierung.md does not allow the plan of the main grid
     ``cfg`` (one English line each; empty if it does): ``endpoints.cuts_not_allowed`` of the
     design of the analysis (``collect.design_of(cfg)``, with the planned seeds of every arm)
-    and the seeds of the experiment.  Section 12 cuts only when the projection is above 48 A100
-    hours, and then the ranks 2 and 4 (A4r2, A4r4, K2, K4); it never cuts A1, A2, A2dense, A3,
+    and the seeds of the experiment.  Section 12 cuts only when the projection is above 48 hours on
+    the GPU of the main grid, and then the ranks 2 and 4 (A4r2, A4r4, K2, K4); it never cuts A1, A2, A2dense, A3,
     K0, A4r1, K1, A4r8, K8, LIN, A1c5 and A2c5 (the rule itself is ``endpoints.cuts_not_allowed``).
     A design without cap or budget arm has no such design: then the line says that section 12
     never cuts these two roles."""
@@ -249,9 +249,9 @@ def _refuse_plan(cfg: ExperimentCfg, paths: RunPaths, changes: list[str] | None)
         what = f"the cut of the main grid ({'; '.join(changes)})" if changes else "the plan of the main grid"
         raise RuntimeError(
             f"{paths.root}: {what} is not one that docs/praeregistrierung.md, section 12 allows, so it is not "
-            f"recorded: {'; '.join(refused)}. Section 12 cuts only when the projection is above 48 A100 hours, and "
-            "then the ranks 2 and 4 (A4r2, A4r4, K2, K4); it never cuts A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8, "
-            "LIN, A1c5 or A2c5")
+            f"recorded: {'; '.join(refused)}. Section 12 cuts only when the projection is above 48 hours on the "
+            "GPU of the main grid, and then the ranks 2 and 4 (A4r2, A4r4, K2, K4); it never cuts A1, A2, A2dense, A3, "
+            "K0, A4r1, K1, A4r8, K8, LIN, A1c5 or A2c5")
 
 
 def derive_session(sess: Session, cfg: ExperimentCfg) -> Session:

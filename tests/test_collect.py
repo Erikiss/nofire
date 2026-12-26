@@ -486,6 +486,8 @@ class Synthetic:
         arrays["nb_kl_attn_doc_head"] = nb_arr.astype(np.float32)
         arrays["nb_stage_names"] = np.asarray(self.nb_stage_names)
         arrays["nb_covered_head"] = covered.astype(bool)
+        # the planted world takes its covered heads as the valid ones (covered and reading a dense block)
+        arrays["nb_valid_head"] = covered.astype(bool)
         # "Block und Nachbarn" (module docstring): raw next-token KL of the first draws, distance R²
         n_logit = min(int(cfg.eval.neighbor_sets_logits), nb.shape[0])
         matched = np.arange(nb.shape[0]) % 4 != 3
@@ -2770,9 +2772,10 @@ def test_block_and_neighbours_by_hand(tmp_path):
     arm: two query heads, four neighbour draws, KA(A2) = 2, KN(A2) = 0.5).  Per draw j the sums
     run over its covered heads V_j and are divided by the two heads; a ratio residual / removal
     counts only where the removal lies above the floor (0.1 % of KA(A2), of KN(A2)).  Draw 0
-    covers both heads, draw 1 head 0, draw 2 head 1, draw 3 none: E4 never counts draw 3 (its
-    sums over an empty V_j are 0), so it enters no spread, and the seed counts it
-    (``n_uncovered_draws`` 1 of ``n_draws`` 4; W3c G.3: it used to enter the damages as 0, with
+    covers both heads, draw 1 head 0, draw 2 head 1, draw 3 none; both heads read a dense block,
+    so the valid heads (``nb_valid_head``) are the covered ones and draw 3 has none: E4 never
+    counts draw 3 (its sums over an empty V_j are 0), so it enters no spread, and the seed counts
+    it (``n_uncovered_draws`` 1 of ``n_draws`` 4; W3c G.3: it used to enter the damages as 0, with
     n = 4).  An uncovered head carries 9, which must not count.  The residual of draw j at stage
     k is its removal times f_j m_k (f = 0.5, 0.2, 0.45, 0.9; m = 1, 0.9, 0.8, 0.7, 0.6 for mean to
     r8); the dense blocks remove 0.3 and 0.1 and keep 0.3 d_k and 0.02 (d = 0.7, 0.6, 0.5, 0.4,
@@ -2792,12 +2795,13 @@ def test_block_and_neighbours_by_hand(tmp_path):
     nan = np.nan
     r2 = {"names": ["dd", "ss"], "block": np.array([[0.4, 0.1], [0.6, nan]]),
           "draws": np.array([[[0.3, 0.1], [0.5, 0.7]], [[0.2, 0.9], [nan, nan]], [[nan, nan], [nan, 0.9]]])}
+    covered = np.array([[True, True], [True, False], [False, True], [False, False]])
     dec = {"blocks": {"primary": {"kl_stage": {"KA": np.full((7, 4), 2.0)}, "n_dense": np.array([3, 1])}},
-           "neighbors": {"ka_damage": np.zeros((4, 6)), "ka_damage_head": head,
-                         "covered": np.array([[True, True], [True, False], [False, True], [False, False]]),
+           "neighbors": {"ka_damage": np.zeros((4, 6)), "ka_damage_head": head, "covered": covered,
                          "ka_dense_head": dense},
            "descriptive": {"kn_intact": 0.5, "kn_block": np.array([0.2, 0.1, 0.08, 0.06, 0.04, 0.02]),
-                           "kn_draws": kn_draws, "kn_reason": None, "r2": r2, "r2_reason": None}}
+                           "kn_draws": kn_draws, "kn_reason": None, "valid": covered.copy(), "r2": r2,
+                           "r2_reason": None}}
     c.runs[("A2", 0)] = collect._Run(seed=0, arm="A2", meta={}, ev={}, eval_npz_sha256="0" * 64, readings={}, dec=dec)
     tab = c._block_neighbor_table({})
     assert tab["reference"] == {"KA": 2.0, "KN": 0.5, "floor": {"KA": 0.002, "KN": 0.0005}, "seeds": [0]}
@@ -2840,7 +2844,8 @@ def test_block_and_neighbours_by_hand(tmp_path):
 
 def uncovered_table(tmp_path) -> dict:
     """``_block_neighbor_table`` on three seeds of the budget arm with draws that cover no query
-    head (two query heads; KA(A2) = 2, KN(A2) = 0.5; residual half the removal at every stage):
+    head (two query heads, both reading a dense block, so the valid heads are the covered ones;
+    KA(A2) = 2, KN(A2) = 0.5; residual half the removal at every stage):
 
         seed 0   three draws; draws 0 and 2 cover no head (their damages, 5 per head, do not
                  count), draw 1 head 0 (removal 0.6, the dense blocks 0.2 there); the next-token
@@ -2848,7 +2853,7 @@ def uncovered_table(tmp_path) -> dict:
                  0.4, draw 1 0.1 (half kept); distance R² of the block dd 0.5 and 0.3 per head,
                  of the draws 0.2 and 0.4 (draw 0), 0.1 and 0.8 (draw 1)
         seed 1   two draws, neither covers a head
-        seed 2   two draws, which heads they cover is not known (``covered`` None)"""
+        seed 2   two draws, which heads they cover is not known (``covered`` and ``valid`` None)"""
     cfg = syn_cfg()
     c = collect._Collector(cfg, tmp_path)
     stage = np.array([1.0, 0.5, 0.5, 0.5, 0.5, 0.5])
@@ -2861,7 +2866,8 @@ def uncovered_table(tmp_path) -> dict:
                               "covered": None if covered is None else np.array(covered),
                               "ka_dense_head": np.array([[0.2, 0.4]]) * stage[:, None]},
                 "descriptive": {"kn_intact": 0.5, "kn_block": 0.2 * stage, "kn_draws": np.asarray(kn_draws),
-                                "kn_reason": None, "r2": r2, "r2_reason": None}}
+                                "kn_reason": None, "valid": None if covered is None else np.array(covered), "r2": r2,
+                                "r2_reason": None}}
     r2 = {"names": ["dd"], "block": np.array([[0.5, 0.3]]), "draws": np.array([[[0.2, 0.4]], [[0.1, 0.8]]])}
     decs = {0: dec([[False, False], [True, False], [False, False]], [[5.0, 5.0], [0.6, 7.0], [5.0, 5.0]],
                    [0.4 * stage, 0.1 * stage], r2),
@@ -2901,8 +2907,8 @@ def test_block_and_neighbours_leave_out_draws_without_a_covered_head(tmp_path):
                               "n": {"dd": 1}, "n_left_out": {"dd": 1}}
     assert tab["seeds"][1] == {"status": "unknown", "reason": collect.NB_UNCOVERED_REASON, "n_draws": 2,
                                "n_uncovered_draws": 2}
-    assert collect.NB_UNCOVERED_REASON == ("in keiner Nachbarziehung des Seeds ist ein Query-Head gedeckt; E4 zählt "
-                                           "keine solche Ziehung")
+    assert collect.NB_UNCOVERED_REASON == ("in keiner Nachbarziehung des Seeds ist ein Query-Head gedeckt, der einen "
+                                           "dichten Block liest; E4 zählt keine solche Ziehung")
     row = tab["seeds"][2]
     assert (row["status"], row["n_draws"], row["n_uncovered_draws"]) == ("known", 2, None)
     assert (row["KA"], row["KA_reason"], row["r2_dist"], row["r2_reason"]) == (
@@ -2910,45 +2916,80 @@ def test_block_and_neighbours_leave_out_draws_without_a_covered_head(tmp_path):
     assert row["KN"]["neighbors"]["none"] == single(0.2) and row["KN"]["n_fully_matched"] == 1
 
 
-def test_block_and_neighbours_with_heads_that_read_no_dense_block(tmp_path):
-    """Coverage as the decomposition gives it (``nb_covered_head``; section 6: "ein Head ohne
-    dichten Block ist immer gedeckt"): four query heads, each reading its own key head; dense
-    query blocks in heads 0 and 1, no dense block in heads 2 and 3.  Draws 0 and 1 find a set for
-    both blocks (every head covered); in draws 2 and 3 no block finds one, so heads 0 and 1 are
-    uncovered (their 9 must not count) and ``V_j`` = {2, 3}: not empty, so W3c G.3, which leaves
-    out a draw whose ``V_j`` is empty, leaves out none (``n_uncovered_draws`` 0).  Nothing is
-    replaced in heads 2 and 3, so draws 2 and 3 enter every spread with 0 for the neighbours and
-    for the block over the same heads, although E4 never counts them (removal 0, below the floor).
-    Known answers (KA(A2) = 1, sums over ``V_j`` / 4 heads): neighbours removed 0.4 and 0.6 per
-    head in draws 0 and 1, kept half of it at every stage; the dense blocks 0.5 per head, half
-    kept.  Removal 0.2, 0.3, 0, 0: median 0.1 [0; 0.3]; residual at mean 0.1, 0.15, 0, 0: median
-    0.05; residual / removal 0.5 over draws 0 and 1 only (above the floor); the dense blocks 0.25,
-    0.25, 0, 0: median 0.125, residual 0.0625."""
-    cfg = syn_cfg()
-    c = collect._Collector(cfg, tmp_path)
-    stage = np.array([1.0, 0.5, 0.5, 0.5, 0.5, 0.5])
-    covered = np.array([[True, True, True, True], [True, True, True, True],
-                        [False, False, True, True], [False, False, True, True]])
-    removal = np.array([[0.4, 0.4, 0.0, 0.0], [0.6, 0.6, 0.0, 0.0], [9.0, 9.0, 0.0, 0.0], [9.0, 9.0, 0.0, 0.0]])
-    dec = {"blocks": {"primary": {"kl_stage": {"KA": np.full((7, 4), 1.0)}, "n_dense": np.array([2, 0])}},
-           "neighbors": {"ka_damage": np.zeros((4, 6)), "ka_damage_head": removal[:, None, :] * stage[None, :, None],
-                         "covered": covered, "ka_dense_head": np.array([[0.5, 0.5, 0.0, 0.0]]) * stage[:, None]},
-           "descriptive": {"kn_intact": 0.5, "kn_block": 0.2 * stage, "kn_draws": None, "kn_reason": "Felder fehlen",
-                           "r2": None, "r2_reason": "Felder fehlen"}}
+def densefree_table(tmp_path, has_block_q, matched_q, head, dense) -> dict:
+    """``_block_neighbor_table`` on seed 0 of the budget arm with four query heads, each reading
+    its own key head, no dense key block; ``has_block_q`` ``[4]``: the heads with a dense query
+    block; ``matched_q`` ``[4 draws, 4]``: the blocks that found a neighbour set in the draw.
+    Coverage as the decomposition gives it (``decompose._head_coverage``: ``nb_covered_head``
+    and ``nb_valid_head``); ``head`` ``[4, 6, 4]`` the attention damages of the draws per stage
+    and head, ``dense`` ``[6, 4]`` those of the dense blocks; KA(A2) = 1, KN(A2) = 0.5."""
+    from dauerfeuer import decompose
+
+    has_block = {"q": np.array(has_block_q), "k": np.zeros(4, bool)}
+    matched = {"q": np.array(matched_q), "k": np.zeros((4, 4), bool)}
+    covered, valid = decompose._head_coverage(matched, has_block, [0, 1, 2, 3])
+    c = collect._Collector(syn_cfg(), tmp_path)
+    dec = {"blocks": {"primary": {"kl_stage": {"KA": np.full((7, 4), 1.0)},
+                                  "n_dense": np.array([int(np.sum(has_block_q)), 0])}},
+           "neighbors": {"ka_damage": np.zeros((4, 6)), "ka_damage_head": np.asarray(head, dtype=np.float64),
+                         "covered": covered, "ka_dense_head": np.asarray(dense, dtype=np.float64)},
+           "descriptive": {"kn_intact": 0.5, "kn_block": np.full(6, 0.1), "kn_draws": None,
+                           "kn_reason": "Felder fehlen", "valid": valid, "r2": None, "r2_reason": "Felder fehlen"}}
     c.runs[("A2", 0)] = collect._Run(seed=0, arm="A2", meta={}, ev={}, eval_npz_sha256="0" * 64, readings={}, dec=dec)
-    row = c._block_neighbor_table({})["seeds"][0]
-    assert (row["status"], row["n_draws"], row["n_uncovered_draws"], row["KA_reason"]) == ("known", 4, 0, None)
+    return c._block_neighbor_table({})
+
+
+def test_block_and_neighbours_leave_out_draws_whose_covered_heads_read_no_dense_block(tmp_path):
+    """W3e B.2 (review of W3c G.3; section 6: "ein Head ohne dichten Block ist immer gedeckt"):
+    a draw without a valid head -- one that is covered and reads a dense block,
+    ``nb_valid_head[j].any()`` false -- enters no spread and is counted as uncovered, although
+    its covered heads ``V_j`` are not empty.  Dense query blocks in heads 0 and 1, none in heads 2
+    and 3: draws 0 and 1 find a set for both blocks (every head covered, heads 0 and 1 valid);
+    in draws 2 and 3 no block finds one, so heads 0 and 1 are uncovered (their 9 must not count)
+    and ``V_j`` = {2, 3}, where nothing is replaced (damage 0): E4 never counts them (removal 0,
+    below the floor).  W3c G.3 left out only a draw with ``V_j`` empty, so draws 2 and 3 entered
+    every spread with 0 for the neighbours and for the block over the same heads (``n`` 4,
+    ``n_uncovered_draws`` 0).  Known answers (KA(A2) = 1, sums over ``V_j`` / 4 heads; the
+    reviewer's world): the neighbours remove 0.4 and 0.6 per head in draws 0 and 1 (0.3 and 0.5 at
+    mean, 0.05 and 0.1 at r8): 0.2 and 0.3, median 0.25 [0.2; 0.3]; at mean 0.15 and 0.25, median
+    0.2; residual / removal at mean 0.75 and 5 / 6; the dense blocks 0.5 per head (0.4 at mean,
+    0.05 at r8): 0.25 in both draws, 0.2 at mean, ratio 0.8 -- each over n = 2, two draws
+    uncovered."""
+    head = np.zeros((4, 6, 4))
+    head[0, :, :2] = np.array([0.4, 0.3, 0.2, 0.15, 0.1, 0.05])[:, None]
+    head[1, :, :2] = np.array([0.6, 0.5, 0.4, 0.3, 0.2, 0.1])[:, None]
+    head[2:, :, :2] = 9.0
+    dense = np.zeros((6, 4))
+    dense[:, :2] = np.array([0.5, 0.4, 0.3, 0.2, 0.1, 0.05])[:, None]
+    matched = [[True, True, False, False], [True, True, False, False], [False] * 4, [False] * 4]
+    row = densefree_table(tmp_path, [True, True, False, False], matched, head, dense)["seeds"][0]
+    assert (row["status"], row["n_draws"], row["n_uncovered_draws"], row["KA_reason"]) == ("known", 4, 2, None)
 
     def spread(median, low, high, n):
-        return {"median": pytest.approx(median, rel=1e-12), "min": pytest.approx(low, abs=1e-15),
+        return {"median": pytest.approx(median, rel=1e-12), "min": pytest.approx(low, rel=1e-12),
                 "max": pytest.approx(high, rel=1e-12), "n": n}
     ka = row["KA"]
-    assert ka["neighbors"]["none"] == spread(0.1, 0.0, 0.3, 4)
-    assert ka["neighbors"]["mean"] == ka["neighbors"]["r8"] == spread(0.05, 0.0, 0.15, 4)
-    assert ka["neighbors_ratio"]["mean"] == ka["neighbors_ratio"]["r8"] == spread(0.5, 0.5, 0.5, 2)
-    assert ka["block"]["none"] == spread(0.125, 0.0, 0.25, 4)
-    assert ka["block"]["mean"] == spread(0.0625, 0.0, 0.125, 4)
-    assert ka["block_ratio"]["mean"] == spread(0.5, 0.5, 0.5, 2)
+    assert ka["neighbors"]["none"] == spread(0.25, 0.2, 0.3, 2)
+    assert ka["neighbors"]["mean"] == spread(0.2, 0.15, 0.25, 2)
+    assert ka["neighbors"]["r8"] == spread(0.0375, 0.025, 0.05, 2)
+    assert ka["neighbors_ratio"]["mean"] == spread((0.75 + 5 / 6) / 2, 0.75, 5 / 6, 2)
+    assert ka["block"]["none"] == spread(0.25, 0.25, 0.25, 2)
+    assert ka["block"]["mean"] == spread(0.2, 0.2, 0.2, 2)
+    assert ka["block_ratio"]["mean"] == spread(0.8, 0.8, 0.8, 2)
+    assert ka["block_ratio"]["r8"] == spread(0.1, 0.1, 0.1, 2)
+
+
+def test_block_and_neighbours_of_a_seed_whose_dense_block_never_finds_a_set_are_unknown(tmp_path):
+    """W3e B.2: one dense query block (head 0) that finds a neighbour set in no draw, heads 1 to 3
+    reading no dense block: every draw covers heads 1 to 3 (``V_j`` never empty) but has no valid
+    head, so E4 counts none and the seed is unknown with :data:`collect.NB_UNCOVERED_REASON`, all
+    four draws uncovered -- not a spread of zeros over four draws (the reviewer's world; W3c G.3
+    gave the block 0 [0; 0] and the neighbours 0 [0; 0] with n = 4)."""
+    dense = np.zeros((6, 4))
+    dense[:, 0] = [0.5, 0.4, 0.3, 0.2, 0.1, 0.05]
+    tab = densefree_table(tmp_path, [True, False, False, False], [[False] * 4] * 4, np.zeros((4, 6, 4)), dense)
+    assert tab["seeds"][0] == {"status": "unknown", "reason": collect.NB_UNCOVERED_REASON, "n_draws": 4,
+                               "n_uncovered_draws": 4}
 
 
 def _spread_of(values) -> dict:
@@ -3061,6 +3102,78 @@ def test_block_and_neighbours_without_their_arrays_are_unknown(tmp_path, change,
     assert res["tables"]["block_neighbors"]["seeds"][0] == base["seeds"][0]
 
 
+# what stays unknown without nb_valid_head, as the problem names it (review of wave 3e, B-3: not "Block und Nachbarn
+# sind dort nicht beschrieben", since the next-token KL and the distance R² stay)
+NB_VALID_UNKNOWN = ("in Block und Nachbarn bleiben damit der Teil KA und die Zahl der Nachbarziehungen ohne gedeckten "
+                    "Query-Head, der einen dichten Block liest, unbekannt (Next-Token-KL und Abstands-R² brauchen es "
+                    "nicht).")
+
+
+@pytest.mark.parametrize("change, problem", [
+    ("drop", f"A2, Seed 2: der Zerlegung fehlt das Feld nb_valid_head; {NB_VALID_UNKNOWN}"),
+    ("int", f"A2, Seed 2: nb_valid_head der Zerlegung hat nicht die geplante Form [40, 2] (bool); {NB_VALID_UNKNOWN}"),
+    ("narrow", f"A2, Seed 2: nb_valid_head der Zerlegung hat nicht die geplante Form [40, 2] (bool); {NB_VALID_UNKNOWN}"),
+])
+def test_block_and_neighbours_without_the_valid_heads_are_unknown(tmp_path, change, problem):
+    """W3e B.2 (as W3c G.4 for ``nb_covered_head``): without ``nb_valid_head`` in the planned form
+    ``[n_draws, Hq]`` bool it is unknown which draws are covered, so the attention part of the
+    seed and its number of uncovered draws are unknown with the reason
+    (:data:`collect.NB_VALID_MISSING`), never a number over every draw, and the decomposition's
+    problem is named once; the next-token part (a fully matched draw is covered) and the distance
+    R² (over the covered heads) stay as they were, and so do the other seeds.  The problem names
+    just what stays unknown (review of wave 3e, B-3; it used to say that block and neighbours are
+    not described there)."""
+    syn = write_world(tmp_path)
+    base = collect.collect(syn.cfg, tmp_path)["tables"]["block_neighbors"]
+    assert base["seeds"][2]["n_uncovered_draws"] == 0 and base["seeds"][2]["KA"] is not None
+
+    def edit(arrays):
+        if change == "drop":
+            del arrays["nb_valid_head"]
+        elif change == "int":
+            arrays["nb_valid_head"] = arrays["nb_valid_head"].astype(np.int8)
+        else:
+            arrays["nb_valid_head"] = arrays["nb_valid_head"][:, :1]
+    record(syn, syn.paths.decompose_json(2, "A2"), npz_sha256=rewrite_npz(syn, syn.paths.decompose_npz(2, "A2"), edit))
+    res = collect.collect(syn.cfg, tmp_path)
+    assert res["problems"].count(problem) == 1
+    assert sum("nb_valid_head" in p for p in res["problems"]) == 1
+    tab = res["tables"]["block_neighbors"]
+    row, was = tab["seeds"][2], base["seeds"][2]
+    assert (row["status"], row["n_draws"], row["n_uncovered_draws"], row["KA"], row["KA_reason"]) == (
+        "known", was["n_draws"], None, None, collect.NB_VALID_MISSING)
+    assert collect.NB_VALID_MISSING == ("welche Heads in den Nachbarziehungen gedeckt sind und einen dichten Block "
+                                        "lesen, fehlt (nb_valid_head)")
+    assert (row["KN"], row["KN_reason"], row["r2_dist"], row["r2_reason"]) == (
+        was["KN"], was["KN_reason"], was["r2_dist"], was["r2_reason"])
+    assert tab["seeds"][0] == base["seeds"][0] and tab["seeds"][1] == base["seeds"][1]
+    assert tab["reference"] == base["reference"]
+
+
+def test_block_and_neighbours_name_a_missing_valid_head_apart_from_other_arrays(tmp_path):
+    """Review of wave 3e, B-3: a decomposition without ``nb_valid_head`` and without
+    ``nb_kl_next_doc`` names each once -- the next-token KL of the neighbours among the missing
+    fields that leave block and neighbours undescribed, ``nb_valid_head`` with what it leaves
+    unknown (the part KA, the uncovered draws) --; the next-token part is unknown for its own
+    missing field, the distance R² stays."""
+    syn = write_world(tmp_path)
+    base = collect.collect(syn.cfg, tmp_path)["tables"]["block_neighbors"]
+
+    def edit(arrays):
+        del arrays["nb_valid_head"], arrays["nb_kl_next_doc"]
+    record(syn, syn.paths.decompose_json(2, "A2"), npz_sha256=rewrite_npz(syn, syn.paths.decompose_npz(2, "A2"), edit))
+    res = collect.collect(syn.cfg, tmp_path)
+    named = [p for p in res["problems"] if p.startswith("A2, Seed 2: ")]
+    assert named == ["A2, Seed 2: der Zerlegung fehlen die Felder nb_kl_next_doc; Block und Nachbarn sind dort nicht "
+                     "beschrieben (bleiben unbekannt).",
+                     f"A2, Seed 2: der Zerlegung fehlt das Feld nb_valid_head; {NB_VALID_UNKNOWN}"], named
+    row, was = res["tables"]["block_neighbors"]["seeds"][2], base["seeds"][2]
+    assert (row["status"], row["n_uncovered_draws"], row["KA"], row["KA_reason"]) == (
+        "known", None, None, collect.NB_VALID_MISSING)
+    assert (row["KN"], row["KN_reason"]) == (None, "Felder der Nachbarziehungen für die Next-Token-KL fehlen")
+    assert (row["r2_dist"], row["r2_reason"]) == (was["r2_dist"], was["r2_reason"]) and was["r2_dist"] is not None
+
+
 def test_block_and_neighbours_of_a_seed_without_a_dense_block_or_without_a_run(tmp_path):
     """A seed of the budget arm without a dense neuron under the primary definition has nothing
     to describe ("no_block"); a run of the budget arm that did not run is unknown with the reason,
@@ -3083,3 +3196,258 @@ def test_block_and_neighbours_of_a_seed_without_a_dense_block_or_without_a_run(t
                                                               "Grund steht bei den Problemen)"}
     assert tab["seeds"][0] == tab["seeds"][1] == {"status": "unknown", "reason": collect.NB_ABSENT_REASON}
     assert tab["reference"]["seeds"] == [0, 1]
+
+
+# =========================================================================== wave 3e: GPU types (W3d H)
+GPU_A, GPU_B = "NVIDIA A100-SXM4-80GB", "NVIDIA H100 80GB HBM3"
+
+
+def plant_gpu(syn: Synthetic, path: Path, gpu) -> None:
+    """Write into the result file ``path`` the provenance ``utils.provenance`` records in a process
+    on the GPU ``gpu`` (``cuda`` true and the device's name), in one without CUDA (``gpu`` None:
+    ``cuda`` false, no name), one with CUDA whose name is missing (``gpu`` True), or no provenance
+    at all (``gpu`` False).  Commit and time stay."""
+    obj = json.loads(path.read_text())
+    if gpu is False:
+        obj.pop("provenance", None)
+    else:
+        prov = {k: v for k, v in obj["provenance"].items() if k not in ("cuda", "gpu")}
+        obj["provenance"] = {**prov, "cuda": gpu is not None, **({} if gpu is None or gpu is True else {"gpu": gpu})}
+    syn.put_json(path, obj)
+
+
+def gpu_files(syn: Synthetic) -> dict[str, list[tuple]]:
+    """The result files of the world whose GPU the collector gathers, by stage (W3d H.1): ``(arm,
+    seed, path)``, arm and seed None for the baselines and the comparison."""
+    p, cfg = syn.paths, syn.cfg
+    out: dict[str, list[tuple]] = {"baselines": [(None, None, p.baselines_json)], "training": [], "evaluation": [],
+                                   "decomposition": [], "paircheck": [], "comparison": [(None, None, p.compare_json)]}
+    for spec in cfg.arms:
+        for seed in cfg.arm_seeds(spec.name):
+            for stage, path in (("training", p.arm_meta(seed, spec.name)), ("evaluation", p.eval_json(seed, spec.name)),
+                                ("decomposition", p.decompose_json(seed, spec.name)),
+                                ("paircheck", p.paircheck_json(seed, spec.name))):
+                if path.exists():
+                    out[stage].append((spec.name, seed, path))
+    return out
+
+
+def gpu_world(root, pick, cfg=None) -> tuple[Synthetic, dict]:
+    """The planted world whose result files record the GPU ``pick(stage, arm, seed)`` (as
+    :func:`plant_gpu`), and its files by stage (:func:`gpu_files`)."""
+    syn = write_world(root, cfg)
+    files = gpu_files(syn)
+    for stage, items in files.items():
+        for arm, seed, path in items:
+            plant_gpu(syn, path, pick(stage, arm, seed))
+    return syn, files
+
+
+def gpu_stages(syn: Synthetic, files: dict, pick) -> dict:
+    """The table ``gpus["stages"]`` the collector must give for the world of :func:`gpu_world`."""
+    out = {}
+    for stage, items in files.items():
+        by_gpu: dict[str, list[str]] = {}
+        for arm, seed, path in items:
+            got = pick(stage, arm, seed)
+            name = collect.GPU_UNKNOWN if got is False or got is True else collect.GPU_CPU if got is None else got
+            by_gpu.setdefault(name, []).append(path.relative_to(syn.root).as_posix())
+        out[stage] = {gpu: sorted(paths) for gpu, paths in sorted(by_gpu.items())}
+    return out
+
+
+def same_but_gpus(got: dict, want: dict) -> None:
+    """Bundle, problems, pilot, calibration and every table but ``gpus`` agree: the GPU types
+    change nothing else (W3d H.2)."""
+    def text(x):
+        return json.dumps(collect.jsonable(x), sort_keys=True)
+    assert got["problems"] == want["problems"]
+    for key in ("bundle", "pilot", "calibration"):
+        assert text(got[key]) == text(want[key]), key
+    assert set(got["tables"]) == set(want["tables"])
+    for key in got["tables"]:
+        if key != "gpus":
+            assert text(got["tables"][key]) == text(want["tables"][key]), key
+
+
+def test_gpu_of_reads_the_provenance():
+    """W3d H.1: the GPU of a result file is ``provenance.gpu`` (``utils.provenance``: the name of
+    the process's CUDA device), "CPU" when ``provenance.cuda`` is false, "unbekannt" when the
+    file has no provenance or no GPU in it."""
+    assert collect.gpu_of({"provenance": {"git": GIT, "cuda": True, "gpu": GPU_A}}) == GPU_A
+    assert collect.gpu_of({"provenance": {"cuda": True, "gpu": "  NVIDIA   A100\tPCIe "}}) == "NVIDIA A100 PCIe"
+    assert collect.gpu_of({"provenance": {"gpu": GPU_B}}) == GPU_B
+    assert collect.gpu_of({"provenance": {"git": GIT, "cuda": False}}) == "CPU"
+    assert collect.gpu_of({"provenance": {"cuda": False, "gpu": GPU_A}}) == "CPU"
+    for obj in ({}, {"provenance": None}, {"provenance": "GPU"}, {"provenance": {"git": GIT}},
+                {"provenance": {"cuda": True}}, {"provenance": {"cuda": True, "gpu": ""}},
+                {"provenance": {"cuda": True, "gpu": 3}}, {"provenance": {"cuda": None, "gpu": None}}):
+        assert collect.gpu_of(obj) == "unbekannt", obj
+    assert (collect.GPU_CPU, collect.GPU_UNKNOWN) == ("CPU", "unbekannt")
+    assert collect.GPU_STAGES == ("baselines", "training", "evaluation", "decomposition", "paircheck", "comparison")
+
+
+def test_gpu_types_of_a_main_grid_on_one_type(tmp_path):
+    """W3d H.1, known answers: every result file of the planted main grid records the same GPU:
+    per stage one type with its files -- the baselines, per seed and arm the training
+    (``meta.json``) and the evaluation, the decomposition of the budget arms, the pair check of
+    the cap and the budget arm, and the comparison --, one type, no caveat.  Bundle, problems and
+    every other table are those of the world without a GPU in its provenance; there every file is
+    "unbekannt", which is no type either, so whether the caveat is triggered is unknown (section 7;
+    review of wave 3e, B-1)."""
+    syn, files = gpu_world(tmp_path / "a", lambda stage, arm, seed: GPU_A)
+    res = collect.collect(syn.cfg, tmp_path / "a")
+    gpus = res["tables"]["gpus"]
+    assert gpus == {"stages": gpu_stages(syn, files, lambda stage, arm, seed: GPU_A), "types": [GPU_A],
+                    "caveat": None, "not_checked": None}
+    n_runs = sum(len(syn.cfg.arm_seeds(a.name)) for a in syn.cfg.arms)
+    assert [len(gpus["stages"][s][GPU_A]) for s in collect.GPU_STAGES] == [1, n_runs, n_runs, 9, 6, 1]
+    assert gpus["stages"]["paircheck"][GPU_A] == sorted(syn.paths.paircheck_json(s, a).relative_to(tmp_path / "a")
+                                                         .as_posix() for a in ("A1", "A2") for s in (0, 1, 2))
+    plain = write_world(tmp_path / "b")
+    base = collect.collect(plain.cfg, tmp_path / "b")
+    same_but_gpus(res, base)
+    # there the provenance names no GPU: every file "unbekannt", 1 + 2 * n_runs + 9 + 6 of them in the main grid
+    assert base["tables"]["gpus"] == {
+        "stages": gpu_stages(plain, gpu_files(plain), lambda *_: False), "types": [], "caveat": None,
+        "not_checked": ("Vorbehalt nicht prüfbar: Ob die Baselines und die Läufe des Hauptrasters alle auf einem "
+                        f"GPU-Typ liefen, ist unbekannt ({1 + 2 * n_runs + 15} Ergebnisdatei(en) ohne GPU-Angabe).")}
+
+
+def test_gpu_types_with_the_training_on_two_types_give_the_caveat(tmp_path):
+    """W3d H.1 and H.2, known answers: the training of seed 2 (every arm) ran on a second type:
+    the training stage has both types with their files, the types of the main grid are both, and
+    the caveat of section 12 names them; it is not a failure of the chain, and bundle, problems and
+    every other table are those of the world on one type."""
+    def pick(stage, arm, seed):
+        return GPU_B if stage == "training" and seed == 2 else GPU_A
+    syn, files = gpu_world(tmp_path / "a", pick)
+    res = collect.collect(syn.cfg, tmp_path / "a")
+    gpus = res["tables"]["gpus"]
+    assert gpus["stages"] == gpu_stages(syn, files, pick)
+    assert sorted(gpus["stages"]["training"]) == [GPU_A, GPU_B]
+    assert all(f.startswith("runs/syn/seed2/") for f in gpus["stages"]["training"][GPU_B])
+    assert gpus["types"] == [GPU_A, GPU_B]
+    assert gpus["caveat"] == ("Messaufbau: Das Hauptraster lief auf mehreren GPU-Typen (NVIDIA A100-SXM4-80GB, NVIDIA "
+                              "H100 80GB HBM3). Abschnitt 12 verlangt einen.")
+    assert gpus["not_checked"] is None
+    one, _ = gpu_world(tmp_path / "b", lambda *_: GPU_A)
+    same_but_gpus(res, collect.collect(one.cfg, tmp_path / "b"))
+
+
+@pytest.mark.parametrize("stage", ["baselines", "evaluation", "decomposition", "paircheck"])
+def test_gpu_types_with_one_file_on_cpu_give_the_caveat(tmp_path, stage):
+    """W3d H.2: CPU counts as a type: one result file of the main grid computed without CUDA (the
+    first of its stage) makes two types and the caveat, whichever stage it is."""
+    syn = write_world(tmp_path)
+    files = gpu_files(syn)
+    first = files[stage][0]
+
+    def pick(st, arm, seed):
+        return None if (st, arm, seed) == (stage, *first[:2]) else GPU_A
+    for st, items in files.items():
+        for arm, seed, path in items:
+            plant_gpu(syn, path, pick(st, arm, seed))
+    gpus = collect.collect(syn.cfg, tmp_path)["tables"]["gpus"]
+    assert gpus["stages"] == gpu_stages(syn, files, pick)
+    assert gpus["stages"][stage]["CPU"] == [first[2].relative_to(tmp_path).as_posix()]
+    assert gpus["types"] == ["CPU", GPU_A]
+    assert gpus["caveat"] == ("Messaufbau: Das Hauptraster lief auf mehreren GPU-Typen (CPU, NVIDIA A100-SXM4-80GB). "
+                              "Abschnitt 12 verlangt einen.")
+
+
+def test_gpu_types_leave_out_the_comparison_and_unknown_files(tmp_path):
+    """W3d H.2: the comparison may run on CPU (it is no type of the main grid), and a file
+    without provenance is "unbekannt" (no type): with the comparison on CPU, the evaluation of
+    A3, seed 1 without provenance and every other file on one GPU, the table names them and the
+    main grid has one type, no caveat -- whose trigger, with one file of the main grid that names
+    no GPU, cannot be checked (section 7; review of wave 3e, B-1)."""
+    def pick(stage, arm, seed):
+        if stage == "comparison":
+            return None
+        if (stage, arm, seed) == ("evaluation", "A3", 1):
+            return False
+        return GPU_A
+    syn, files = gpu_world(tmp_path, pick)
+    gpus = collect.collect(syn.cfg, tmp_path)["tables"]["gpus"]
+    assert gpus["stages"]["comparison"] == {"CPU": [syn.paths.compare_json.relative_to(tmp_path).as_posix()]}
+    assert gpus["stages"]["evaluation"]["unbekannt"] == [syn.paths.eval_json(1, "A3").relative_to(tmp_path).as_posix()]
+    assert gpus["stages"] == gpu_stages(syn, files, pick)
+    assert (gpus["types"], gpus["caveat"]) == ([GPU_A], None)
+    assert gpus["not_checked"] == collect.GPU_NOT_CHECKED.format(n=1)
+
+
+def test_gpu_types_of_a_run_that_did_not_run_and_of_other_experiments(tmp_path):
+    """W3d H.1 and H.2: a run that did not run (its ``meta.json`` records ``diverged``) has its
+    training on the table (the training ran until it diverged), and no evaluation; the caveat
+    belongs to the main grid alone -- an exploratory experiment on two types names them, without
+    the caveat of section 12."""
+    def pick(stage, arm, seed):
+        return GPU_B if (stage, arm, seed) == ("training", "A3", 1) else GPU_A
+    syn, files = gpu_world(tmp_path / "a", pick)
+    record(syn, syn.paths.arm_meta(1, "A3"), diverged={"step": 7, "error": "nan loss"})
+    for path in (syn.paths.weights(1, "A3"), syn.paths.eval_json(1, "A3"), syn.paths.eval_npz(1, "A3")):
+        path.unlink()
+    gpus = collect.collect(syn.cfg, tmp_path / "a")["tables"]["gpus"]
+    assert gpus["stages"]["training"][GPU_B] == [syn.paths.arm_meta(1, "A3").relative_to(tmp_path / "a").as_posix()]
+    evaluated = [syn.paths.eval_json(s, a.name).relative_to(tmp_path / "a").as_posix() for a in syn.cfg.arms
+                 for s in syn.cfg.arm_seeds(a.name) if (a.name, s) != ("A3", 1)]
+    assert gpus["stages"]["evaluation"] == {GPU_A: sorted(evaluated)}
+    assert gpus["types"] == [GPU_A, GPU_B] and gpus["caveat"] is not None and gpus["not_checked"] is None
+    cfg = syn_cfg(calibration=None)
+    assert cfg.design.kind == "exploratory"
+    syn, files = gpu_world(tmp_path / "b", lambda stage, arm, seed: GPU_B if seed == 0 else GPU_A, cfg)
+    gpus = collect.collect(cfg, tmp_path / "b")["tables"]["gpus"]
+    assert gpus["types"] == [GPU_A, GPU_B] and gpus["caveat"] is None and gpus["not_checked"] is None
+    assert gpus["stages"] == gpu_stages(syn, files, lambda stage, arm, seed: GPU_B if seed == 0 else GPU_A)
+    # nor is the caveat "not checkable" there: a file without a GPU in an exploratory experiment
+    syn, files = gpu_world(tmp_path / "c", lambda stage, arm, seed: True if seed == 0 else GPU_A, cfg)
+    gpus = collect.collect(cfg, tmp_path / "c")["tables"]["gpus"]
+    assert (gpus["types"], gpus["caveat"], gpus["not_checked"]) == ([GPU_A], None, None)
+
+
+GPU_NOT_CHECKED_WORLDS = {
+    # world: (pick(stage, arm, seed), types, number of files of the main grid without a GPU, or None: no line)
+    # the evidence of the review of wave 3e, B-1: baselines.json without provenance, all else on one type
+    "baselines_without_provenance": (lambda st, arm, seed: False if st == "baselines" else GPU_A, [GPU_A], 1),
+    # every file with CUDA and no device name (utils.provenance before it recorded one)
+    "cuda_without_a_name": (lambda st, arm, seed: True, [], "all"),
+    # a pair check without a name and the rest on CPU: one known type
+    "a_pair_check_on_cpu_unknown": (lambda st, arm, seed: True if (st, arm, seed) == ("paircheck", "A2", 1) else None,
+                                    ["CPU"], 1),
+    # the comparison without a GPU is no file of the main grid
+    "only_the_comparison_unknown": (lambda st, arm, seed: False if st == "comparison" else GPU_A, [GPU_A], None),
+    # two known types: the caveat is triggered whatever the unknown files hold, so it is checked
+    "two_types_and_unknown": (lambda st, arm, seed: GPU_B if st == "training" and seed == 2 else
+                              False if st == "evaluation" and seed == 0 else GPU_A, [GPU_A, GPU_B], None),
+}
+
+
+@pytest.mark.parametrize("world", list(GPU_NOT_CHECKED_WORLDS))
+def test_gpu_caveat_that_cannot_be_checked_is_named(tmp_path, world):
+    """Review of wave 3e, B-1 (section 7: "Lässt sich sein Auslöser nicht prüfen, weil ein Wert
+    fehlt, und tritt er nach den bekannten Werten nicht schon ein, nennt der Bericht ihn als
+    ungeprüft"; section 12: the baselines and the runs of the main grid on one GPU type): when a
+    file of the baselines or of a run of the main grid names no GPU and at most one type is known,
+    whether the caveat of section 12 holds is unknown -- ``not_checked`` names it with the number of
+    such files; with two known types the caveat is triggered (and checked), and a comparison
+    without a GPU is no file of the main grid.  Bundle, problems and every other table are those
+    of the world on one type (but for the commits: a file without provenance has none either)."""
+    pick, want_types, n = GPU_NOT_CHECKED_WORLDS[world]
+    syn, files = gpu_world(tmp_path / "a", pick)
+    res = collect.collect(syn.cfg, tmp_path / "a")
+    gpus = res["tables"]["gpus"]
+    assert gpus["stages"] == gpu_stages(syn, files, pick)
+    assert gpus["types"] == want_types
+    assert (gpus["caveat"] is not None) == (len(want_types) > 1)
+    if n == "all":
+        n = sum(len(files[stage]) for stage in collect.GPU_GRID_STAGES)
+        assert collect.GPU_GRID_STAGES == ("baselines", "training", "evaluation", "decomposition", "paircheck")
+    assert gpus["not_checked"] == (None if n is None else (
+        "Vorbehalt nicht prüfbar: Ob die Baselines und die Läufe des Hauptrasters alle auf einem GPU-Typ liefen, ist "
+        f"unbekannt ({n} Ergebnisdatei(en) ohne GPU-Angabe)."))
+    one, _ = gpu_world(tmp_path / "b", lambda *_: GPU_A)
+    base = collect.collect(one.cfg, tmp_path / "b")
+    if any(pick(stage, arm, seed) is False for stage, items in files.items() for arm, seed, _ in items):
+        res, base = ({**c, "tables": {k: v for k, v in c["tables"].items() if k != "provenance"}} for c in (res, base))
+    same_but_gpus(res, base)

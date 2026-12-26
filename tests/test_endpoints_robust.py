@@ -72,24 +72,27 @@ def neighbors_of(res: dict) -> dict:
 
 
 WINDOWS_NOT_RUN = "Variante nicht gelaufen: verschobene Fenster"
-WINDOWS_TEXT = ("section 6 (wave 3b R.6): \"Die Variante Fenster liest zudem jeden Pfad- und Kontroll-Arm des Plans, "
-                "denn an ihnen hängt, ob E3 und die Kapazität dort widerlegt sein können. Sie ist deshalb nur "
-                "gelaufen, wenn die nie gekürzten unter ihnen (Abschnitt 12) im Plan stehen und jeder Arm, der in der "
-                "Hauptanalyse für seinen Rang zählt, auch die verschobenen Fenster hat. Ein Arm ohne Ergebnis, ohne "
-                "bekannte Deckel-Prüfung oder ohne bekanntes Trainingsziel, einer, der den Deckel verfehlt, und einer, "
-                "der nicht austrainiert ist, zählen hier wie dort für ihren Rang als nicht gelaufen; die Variante ist "
-                "trotzdem gelaufen.\"")
+WINDOWS_TEXT = ("section 6 (wave 3b R.6 as wave 3e A.1 amends it): \"Die Variante Fenster liest zudem jeden Pfad- und "
+                "Kontroll-Arm des Plans, denn an ihnen hängt, ob E3 und die Kapazität dort widerlegt sein können. Sie "
+                "ist deshalb nur gelaufen, wenn die nie gekürzten unter ihnen (Abschnitt 12) im Plan stehen und jeder "
+                "Arm, der in der Hauptanalyse für seinen Rang zählt, auch die verschobenen Fenster hat. Ein Arm, der den "
+                "Deckel verfehlt, und einer, der nicht austrainiert ist, zählen hier wie dort für ihren Rang als nicht "
+                "gelaufen; die Variante ist trotzdem gelaufen. Ist ein Arm nicht gelaufen oder ist unbekannt, ob er den "
+                "Deckel hält oder ob er austrainiert ist, zählt er in der Hauptanalyse für seinen Rang als nicht "
+                "gelaufen. Damit dabei kein Widerspruch der Variante verloren geht, ist sie dann nicht gelaufen, außer "
+                "es steht schon fest, dass der Arm den Deckel verfehlt oder nicht austrainiert ist.\"")
 
 
-def _assert_ja_without_the_path_arm_of_rank(res: dict, rank: int):
-    """The clear "Ja" with r* = 0, the path arm of ``rank`` counting as not run for its rank in the main analysis
-    and in the variant "Fenster" alike, which ran (wave 3b R.6, :data:`WINDOWS_TEXT`).  Before wave 3b the variant
-    did not run, because it read every path arm of the plan, and the verdict was "nicht entscheidbar"."""
+def _assert_main_ja_but_the_windows_did_not_run(res: dict, rank: int):
+    """The main analysis is the clear "Ja" with r* = 0, the path arm of ``rank`` counting as not run for its rank
+    there; the arm is not known not to count (its results are not all there), so the variant "Fenster" did not run,
+    every other variant ran, and the verdict is "nicht entscheidbar" (section 7, step 2; wave 3e A.1,
+    :data:`WINDOWS_TEXT`).  Under wave 3b R.6 the variant ran without the arm and the verdict was "Ja"; before wave 3b
+    it did not run, as now."""
     assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
     assert res["main"]["ranks_usable"][rank]["path"] is False, brief(res)
-    assert res["variants"]["windows"]["details"]["windows_shifted"]["ranks_usable"][rank]["path"] is False, brief(res)
-    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
-    assert res["contradictions"] == {} and res["verdict"] == JA, brief(res)
+    assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
+    assert res["verdict"] == UNDECIDED and res["reasons"] == [WINDOWS_NOT_RUN], brief(res)
 
 
 def set_values(*path, index, value):
@@ -396,15 +399,17 @@ def test_plan_cut_2_settles_r_star_at_rank_8(cut_arms_have_results):
 def test_plan_ranks_2_and_4_planned_without_results_did_not_run():
     # the same results, but the plan has the four arms: "Ein geplanter Arm ... ohne Ergebnisse ist nicht
     # gelaufen, nicht gekürzt."  Ranks 2 and 4 did not run, so r* is unknown and the part "Pfad" of
-    # Unterraum is unclear.  The four arms count as not run in the variant "Fenster" as well, which ran (wave 3b
-    # R.6; before, it did not run because it read every arm of its plan)
+    # Unterraum is unclear.  The four arms are planned and did not run, so the variant "Fenster" did not run (wave
+    # 3e A.1, WINDOWS_TEXT: "Ist ein Arm nicht gelaufen ..., ist sie dann nicht gelaufen"; under wave 3b R.6 it ran
+    # without them)
     b = make_bundle(levels=NOT_CARRYING_0_1, drop_ranks=(2, 4), mutate=planned())
     res = analyse(b)
     assert res["main"]["ranks_cut"] == [], CUTS_TEXT
     _assert_r_star_unknown(res, [8])
     # section 5, Unterraum: without r* the part "Pfad" is unclear; no seed pair of a path is read
     assert res["conditions"]["same_subspace"] == UNCLEAR and res["subspace"]["path"] == {}, res["subspace"]["state"]
-    assert res["variants"]["windows"]["ran"] is True, WINDOWS_TEXT
+    assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
+    assert res["verdict"] == UNDECIDED and res["reasons"] == [WINDOWS_NOT_RUN], brief(res)
     assert res["plan"] == _plan(without_results=RANKS_2_4)
     assert res["input_problems"] == [f"arms[{a}]: planned for the seeds [0, 1, 2], no results; the arm did not run"
                                      for a in RANKS_2_4]
@@ -1101,9 +1106,9 @@ def test_f14_unknown_document_value_of_a_path_arm_makes_only_its_tests_not_compu
     assert res["main"]["ranks_usable"][8] == {"path": False, "control": True}
     row = res["tests"]["main"]["main:R_KN_r8"]
     assert np.isnan(row["p"]) and row["reject"] is False
-    # in the main analysis ranks 0 to 4 decide and r* = 0 is settled; A4r8 counts as not run in the variant
-    # "Fenster" as well, which ran
-    _assert_ja_without_the_path_arm_of_rank(res, 8)
+    # in the main analysis ranks 0 to 4 decide and r* = 0 is settled; but A4r8 lacks a known value, so it is not
+    # known not to count, and the variant "Fenster" did not run (wave 3e A.1)
+    _assert_main_ja_but_the_windows_did_not_run(res, 8)
 
 
 def test_f14_unknown_document_value_of_a2dense_means_the_start_variant_did_not_run():
@@ -1175,12 +1180,13 @@ def test_f15_arm_entry_without_results_means_the_arm_did_not_run(entry):
 
 def test_f15_path_arm_without_its_primary_kl_did_not_run():
     # A4r2 without its primary KL: rank 2 did not run; r* = 0 is settled (no smaller rank).  A4r2 does not
-    # count for its rank in the main analysis, so the variant "Fenster" ran without it
+    # count for its rank in the main analysis, but it has no results (its result files are missing), so it is not
+    # known not to count: the variant "Fenster" did not run (wave 3e A.1; under wave 3b R.6 it ran without it)
     def mutate(b):
         b["arms"]["A4r2"]["kl"] = {"shifted": b["arms"]["A4r2"]["kl"]["shifted"]}
     res = analyse(make_bundle(mutate=mutate))
     assert res["main"]["ranks_usable"][2] == {"path": False, "control": True}
-    _assert_ja_without_the_path_arm_of_rank(res, 2)
+    _assert_main_ja_but_the_windows_did_not_run(res, 2)
 
 
 # =========================================================================== "Fenster" reads the plan (section 6)
@@ -1207,18 +1213,36 @@ def _objective_nan_in_seed_2(arm):
     return set_values("arms", arm, "objective", index=2, value=np.nan)
 
 
+def _cap_seeds(field, value_in_seeds_0_1):
+    """Mutation of an arm: its number ``field`` of "Deckel hält" at ``value_in_seeds_0_1`` on both sides in the seeds
+    0 and 1 and unknown (NaN) in seed 2, as the collector writes it for a seed whose strong links are unusable, whose
+    meta.json lacks the held-out share above the cap, or whose side has no positive credit mass (review of wave 3e,
+    A-1)."""
+    def mutation(arm):
+        def mutate(b):
+            x = np.array(b["chain"]["cap"][arm][field], dtype=np.float64)
+            x[:2], x[2] = value_in_seeds_0_1, np.nan
+            b["chain"]["cap"][arm][field] = x
+        return mutate
+    return mutation
+
+
 UNKNOWN_FOR_THE_WINDOWS = {
     "no_results": lambda arm: (lambda b: b["arms"].pop(arm)),
     "objective_unknown": _objective_nan_in_seed_2,
     "cap_check_unknown": lambda arm: (lambda b: b["chain"]["cap"].pop(arm)),
+    # every known number within its limit (dense credit 0.1 %, limit 1 %), seed 2 unknown: whether the cap holds is
+    # unknown (review of wave 3e, A-1)
+    "cap_check_unknown_in_a_seed": _cap_seeds("dense_credit", 0.001),
     "no_primary_KN": lambda arm: (lambda b: b["arms"][arm]["kl"]["primary"].pop("KN")),
     "not_in_the_design": lambda arm: (lambda b: b["design"][ROLE_OF[arm][0]].pop(ROLE_OF[arm][1])),
     "not_in_the_plan": lambda arm: planned(cut=(arm,)),
 }
 
 
-# the routes by which the plan of the windows is not known (the variant did not run), and those by which the arm
-# counts as not run for its rank (the variant ran without it, wave 3b R.6)
+# the routes by which the plan of the windows is not known, and those by which the arm counts as not run for its
+# rank in the main analysis without being known not to count (no results, an unknown cap check, an unknown
+# objective); by either the variant did not run (wave 3e A.1; under wave 3b R.6 it ran by the second)
 PLAN_UNKNOWN_ROUTES = ("not_in_the_design", "not_in_the_plan")
 NOT_RUN_ROUTES = tuple(r for r in UNKNOWN_FOR_THE_WINDOWS if r not in PLAN_UNKNOWN_ROUTES)
 NEVER_CUT_ARMS_AND_WORLDS = [("A4r8", "shifted_recovery_10"), ("A3", "shifted_recovery_10"),
@@ -1258,46 +1282,105 @@ def test_windows_did_not_run_when_a_never_cut_arm_is_not_in_the_plan(arm, world,
 
 @pytest.mark.parametrize("route", NOT_RUN_ROUTES)
 @pytest.mark.parametrize("arm, world", NEVER_CUT_ARMS_AND_WORLDS)
-def test_windows_ran_without_a_never_cut_arm_that_counts_as_not_run(arm, world, route):
+def test_windows_did_not_run_when_a_never_cut_arm_is_unknown(arm, world, route):
     # An arm without results, without a known cap check, without a known objective or without its primary KN does
-    # not count for its rank in the main analysis, and "zählt hier wie dort für seinen Rang als nicht gelaufen":
-    # the variant ran (wave 3b R.6, WINDOWS_TEXT; section 4 drops "oder die Variante Fenster (Trainingsziel von A1
-    # oder eines Pfad- oder Kontroll-Arms unbekannt)"); before wave 3b it did not.  E3 can be refuted only if A3,
-    # A4r1 and A4r8 ran and are trained out, Kapazität only if K0, K1 and K8 did as well (section 4), so in the
-    # windows the refutation that the arm would carry is not there: the condition is unclear, not contradicted.
-    # With rank 1 or 8 missing the main analysis is the clear "Ja" with r* = 0 and the verdict is "Ja"; without
-    # rank 0 r* is unknown and the part "Pfad" of Unterraum is unclear.
+    # not count for its rank in the main analysis (unchanged).  It is not known not to count, so the variant
+    # "Fenster" did not run (wave 3e A.1, WINDOWS_TEXT: "Ist ein Arm nicht gelaufen oder ist unbekannt, ob er den
+    # Deckel hält oder ob er austrainiert ist, ... ist sie dann nicht gelaufen"): otherwise the refutation that the
+    # arm could carry in the windows would be lost, and a "nicht entscheidbar" (the world without the defect) would
+    # turn into "Ja".  Under wave 3b R.6 the variant ran without the arm and the verdict was "Ja" at the ranks 1 and
+    # 8 (review of wave 3b, rule R, spec concern 1).  E3 can be
+    # refuted only if A3, A4r1 and A4r8 ran and are trained out, Kapazität only if K0, K1 and K8 did as well
+    # (section 4).  With rank 1 or 8 missing the main analysis is the clear "Ja" with r* = 0; without rank 0 r* is
+    # unknown and the part "Pfad" of Unterraum is unclear.  The verdict is "nicht entscheidbar" for the variant that
+    # did not run (section 7, step 2).
     _assert_the_windows_world_without_a_defect(world)
     levels, condition = WINDOWS_WORLDS[world]
     role, rank = ROLE_OF[arm]
     res = analyse(make_bundle(levels=levels, mutate=UNKNOWN_FOR_THE_WINDOWS[route](arm)))
-    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
     key = "path" if role == "path" else "control"
     assert res["main"]["ranks_usable"][rank][key] is False, brief(res)
+    assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
+    assert res["variants"]["windows"]["readings"] == {}, res["variants"]["windows"]
+    assert res["plan"]["not_allowed"] is None, brief(res)
+    assert res["verdict"] == UNDECIDED and res["reasons"] == [WINDOWS_NOT_RUN], brief(res)
+    if rank == 0:
+        assert res["main"]["r_star"] is None and res["main"]["r_star_unknown"] is True, brief(res)
+        assert res["conditions"]["same_subspace"] == UNCLEAR, brief(res)
+    else:
+        assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
+
+
+def test_windows_did_not_run_when_the_objective_of_a1_is_unknown():
+    # whether a path arm, a control or A2 is trained out compares its objective with A1's; with A1's objective
+    # unknown in seed 2 it is unknown for each of them ("Ist ein Trainingsziel unbekannt, ist auch unbekannt, ob
+    # der Arm austrainiert ist").  Every path arm and control counts as not run for its rank in the main analysis,
+    # and since it is unknown whether A2 is trained out, E3 and Kapazität cannot be met (wave 3b R.1).  No arm is
+    # known not to count, so the variant "Fenster" did not run (wave 3e A.1; under wave 3b R.6 it ran; before wave
+    # 3b it did not run, as now).
+    res = analyse(make_bundle(levels=SHIFTED_RECOVERY_10, mutate=_objective_nan_in_seed_2("A1")))
+    assert res["main"]["budget_arm_trained_out"] is None, brief(res)
+    assert all(u == {"path": False, "control": False} for u in res["main"]["ranks_usable"].values()), brief(res)
+    assert res["conditions"]["recovery"] == UNCLEAR and res["conditions"]["beats_capacity"] == UNCLEAR, brief(res)
+    assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
+    assert res["verdict"] == UNDECIDED and res["reasons"] == [WINDOWS_NOT_RUN], brief(res)
+
+
+# An arm that is known not to count for its rank (its cap check known to fail, or known not to be trained out)
+# counts as not run in the main analysis and in the windows alike, and the variant still ran (wave 3e A.1,
+# WINDOWS_TEXT: "außer es steht schon fest, dass der Arm den Deckel verfehlt oder nicht austrainiert ist"), also
+# when something else of the arm is unknown: the known failure settles that it does not count.
+CAP_FAILS = np.full((3, 2), 0.5)                 # 50 % of the credit on dense neurons on both sides (limit 1 %)
+
+
+def _cap_fails(arm):
+    return setitem("chain", "cap", arm, "dense_credit", CAP_FAILS)
+
+
+KNOWN_NOT_TO_COUNT = {
+    # route: (objective of the arm relative to A1's or None, mutation)
+    "cap_fails": (None, _cap_fails),
+    "not_trained_out": (1.2, lambda arm: None),
+    "cap_fails_objective_unknown": (None, lambda arm: _all(_cap_fails(arm), _objective_nan_in_seed_2(arm))),
+    "cap_fails_no_results": (None, lambda arm: _all(_cap_fails(arm), lambda b: b["arms"].pop(arm))),
+    "not_trained_out_cap_check_unknown": (1.2, lambda arm: (lambda b: b["chain"]["cap"].pop(arm))),
+    # the cap missed in the seeds whose numbers are known, a seed unknown: "Deckel hält" needs every seed and side,
+    # so the miss is known (review of wave 3e, A-1; before the fix the variant did not run)
+    "cap_fails_in_two_seeds_unknown_in_the_third": (None, _cap_seeds("dense_credit", 0.5)),
+    "cap_fails_share_over_unknown_in_a_seed": (None, lambda arm: _all(_cap_fails(arm),
+                                                                      _cap_seeds("frac_over", 0.002)(arm))),
+}
+
+
+@pytest.mark.parametrize("route", list(KNOWN_NOT_TO_COUNT))
+@pytest.mark.parametrize("arm, world", NEVER_CUT_ARMS_AND_WORLDS)
+def test_windows_ran_when_a_never_cut_arm_is_known_not_to_count(arm, world, route):
+    # The worlds of test_windows_did_not_run_when_a_never_cut_arm_is_unknown, with the arm known not to count: its
+    # cap check fails (dense credit 50 % on both sides in every seed; the chain checks the cap of A1 alone), or its
+    # objective is 20 % above A1's in every seed (seed criterion met), alone or next to an unknown objective, missing
+    # results or an unknown cap check.  An arm that misses its cap or is not trained out refutes nothing (section
+    # 4), so the windows cannot refute E3 or Kapazität there: no contradiction.  At the ranks 1 and 8 the verdict
+    # is the "Ja" of the main analysis; without rank 0 r* is unknown, the part "Pfad" of Unterraum is unclear and
+    # the verdict "nicht entscheidbar", but not for the variant.
+    _assert_the_windows_world_without_a_defect(world)
+    levels, condition = WINDOWS_WORLDS[world]
+    role, rank = ROLE_OF[arm]
+    objective, mutation = KNOWN_NOT_TO_COUNT[route]
+    res = analyse(make_bundle(levels=levels, objectives=None if objective is None else {arm: objective},
+                              mutate=mutation(arm)))
+    assert res["chain"]["cap_holds"] == PASS, brief(res)
+    key = "path" if role == "path" else "control"
+    assert res["main"]["ranks_usable"][rank][key] is False, brief(res)
+    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
     assert res["variants"]["windows"]["details"]["windows_shifted"]["ranks_usable"][rank][key] is False, brief(res)
     assert res["variants"]["windows"]["readings"]["windows_shifted"][condition] in (UNCLEAR, NA), brief(res)
-    assert res["contradictions"] == {} and res["plan"]["not_allowed"] is None, brief(res)
+    assert res["contradictions"] == {} and WINDOWS_NOT_RUN not in res["reasons"], brief(res)
     if rank == 0:
         assert res["main"]["r_star"] is None and res["main"]["r_star_unknown"] is True, brief(res)
         assert res["conditions"]["same_subspace"] == UNCLEAR and res["verdict"] == UNDECIDED, brief(res)
     else:
         assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
         assert res["verdict"] == JA, brief(res)
-
-
-def test_windows_ran_when_the_objective_of_a1_is_unknown():
-    # whether a path arm, a control or A2 is trained out compares its objective with A1's; with A1's objective
-    # unknown in seed 2 it is unknown for each of them.  Every path arm and control counts as not run for its rank,
-    # in the main analysis and in the windows alike, so the windows ran (wave 3b R.6; before, they did not), and
-    # since it is unknown whether A2 is trained out, E3 and Kapazität cannot be met (wave 3b R.1).  Nothing is
-    # refuted: "nicht entscheidbar".
-    res = analyse(make_bundle(levels=SHIFTED_RECOVERY_10, mutate=_objective_nan_in_seed_2("A1")))
-    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
-    assert res["main"]["budget_arm_trained_out"] is None, brief(res)
-    assert all(u == {"path": False, "control": False} for u in res["main"]["ranks_usable"].values()), brief(res)
-    assert res["conditions"]["recovery"] == UNCLEAR and res["conditions"]["beats_capacity"] == UNCLEAR, brief(res)
-    assert res["contradictions"] == {} and res["verdict"] == UNDECIDED, brief(res)
-    assert WINDOWS_NOT_RUN not in res["reasons"], brief(res)
 
 
 # The arms of the ranks 2 and 4 are read as well unless section 12 cut both ranks: a rank that was not cut is a
@@ -1359,6 +1442,82 @@ def test_windows_ran_when_an_arm_is_known_not_to_be_trained_out(arm, world):
     res = analyse(make_bundle(levels=WINDOWS_WORLDS[world][0], objectives={arm: 1.2}))
     assert all(v["ran"] for v in res["variants"].values()), brief(res)
     assert res["contradictions"] == {} and res["verdict"] == JA, brief(res)
+
+
+# A rank-2/4 arm that is planned -- section 12 did not cut the ranks 2 and 4 -- is read by the windows as the arms
+# that are never cut (WINDOWS_TEXT; wave 3e A.1: "a never-cut arm, or a rank-2/4 arm that is planned"; review of
+# wave 3e, A-2).  Here the bundle has no plan, and the ranks 2 and 4 count as cut only when none of their four arms
+# has results (section 12, inferred), so an arm of theirs without results leaves them in the plan.
+RANK_2_4_ARMS = {"A4r2": ("path", 2), "K4": ("capacity", 4)}
+
+
+@pytest.mark.parametrize("route", NOT_RUN_ROUTES)
+@pytest.mark.parametrize("arm", list(RANK_2_4_ARMS))
+def test_windows_did_not_run_when_a_planned_arm_of_rank_2_or_4_is_unknown(arm, route):
+    # The clear "Ja" (r* = 0) with A4r2 or K4 without results, with its objective, its cap check (or one seed of
+    # it) unknown, or without its primary KN: the arm does not count for its rank in the main analysis, whose "Ja"
+    # stands (the ranks 0 and 1 carry), but it is not known not to count, so the variant "Fenster" did not run and
+    # the verdict is "nicht entscheidbar" (section 7, step 2).  Under wave 3b R.6 the variant ran without the arm and
+    # the verdict was "Ja" (fails on the baseline of wave 3e for every route).
+    role, rank = RANK_2_4_ARMS[arm]
+    res = analyse(make_bundle(mutate=UNKNOWN_FOR_THE_WINDOWS[route](arm)))
+    assert res["main"]["ranks_cut"] == [] and res["plan"]["not_allowed"] is None, brief(res)
+    assert res["main"]["ranks_usable"][rank]["path" if role == "path" else "control"] is False, brief(res)
+    assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
+    assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
+    assert res["verdict"] == UNDECIDED and res["reasons"] == [WINDOWS_NOT_RUN], brief(res)
+
+
+@pytest.mark.parametrize("route", list(KNOWN_NOT_TO_COUNT))
+@pytest.mark.parametrize("arm", list(RANK_2_4_ARMS))
+def test_windows_ran_when_a_planned_arm_of_rank_2_or_4_is_known_not_to_count(arm, route):
+    # The same arms known not to count: the cap missed (in every seed, or in the seeds whose numbers are known), or
+    # the objective 20 % above A1's, alone or next to something unknown.  The arm counts as not run for its rank in
+    # the main analysis and in the windows alike, the variant ran, and the "Ja" stands (WINDOWS_TEXT: "außer es
+    # steht schon fest, dass der Arm den Deckel verfehlt oder nicht austrainiert ist").
+    role, rank = RANK_2_4_ARMS[arm]
+    key = "path" if role == "path" else "control"
+    objective, mutation = KNOWN_NOT_TO_COUNT[route]
+    res = analyse(make_bundle(objectives=None if objective is None else {arm: objective}, mutate=mutation(arm)))
+    assert res["chain"]["cap_holds"] == PASS and res["main"]["ranks_cut"] == [], brief(res)
+    assert res["main"]["ranks_usable"][rank][key] is False, brief(res)
+    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
+    assert res["variants"]["windows"]["details"]["windows_shifted"]["ranks_usable"][rank][key] is False, brief(res)
+    assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
+    assert res["contradictions"] == {} and res["verdict"] == JA, brief(res)
+
+
+def test_a_known_cap_miss_next_to_an_unknown_seed_is_read_by_the_windows_alone():
+    # Review of wave 3e, A-1: "Deckel hält" needs every seed and side (section 6), so a number of a seed whose
+    # numbers are known above its limit settles that the arm misses its cap whatever an unknown seed holds; only
+    # the variant "Fenster" reads that (endpoints.known_not_to_count).  The cap check itself stays unknown, for the
+    # chain (the cap arm A1) and for whether the arm counts for its rank (it does not, either way), and a number
+    # that is not finite, or an entry of another shape, says nothing.
+    limit = endpoints.CHAIN_LIMITS["cap_dense_credit"]
+    rows = {
+        "A1": [[0.5, 0.5], [0.001, 0.001], [np.nan, np.nan]],      # the cap arm: missed in seed 0, seed 2 unknown
+        "A4r8": [[0.001, 0.001], [0.001, 0.5], [np.nan, 0.001]],   # missed in seed 1 (side k), seed 2 q unknown
+        "K8": [[0.001, 0.001], [0.001, 0.001], [np.nan, 0.001]],   # every known number within the limit
+        "A4r1": [[np.inf, np.inf], [0.001, 0.001], [np.nan, 0.001]],   # +inf is no known number
+        "K1": [[0.5, 0.5], [0.5, 0.5]],                             # two seeds of three: another shape, not read
+    }
+
+    def mutate(b):
+        for arm, x in rows.items():
+            b["chain"]["cap"][arm]["dense_credit"] = np.array(x)
+        b["chain"]["cap"]["A4r4"]["frac_over"] = np.array([[0.002, 0.002], [0.002, 0.002], [np.nan, 0.5]])
+    p = endpoints.prepare(make_bundle(mutate=mutate))
+    assert limit == 0.01 and endpoints.CHAIN_LIMITS["cap_frac_over"] == 0.01
+    assert sorted(p["chain"][endpoints.CAP_FAILS_KNOWN]) == ["A1", "A4r4", "A4r8"]
+    known = {a: endpoints.cap_known_to_fail(p, a) for a in (*rows, "A4r4", "A3", "K0")}
+    assert known == {"A1": True, "A4r8": True, "K8": False, "A4r1": False, "K1": False, "A4r4": True, "A3": False,
+                     "K0": False}, known
+    assert all(endpoints.cap_ok(p, a) is None for a in (*rows, "A4r4")), "the cap check itself stays unknown"
+    assert endpoints.cap_ok(p, "A3") is True and endpoints.known_not_to_count(p, "A3", "A1") is False
+    assert [endpoints.known_not_to_count(p, a, "A1") for a in ("A4r8", "A4r4", "K8", "A4r1", "K1")] == [
+        True, True, False, False, False]
+    assert not any(endpoints.usable(p, a, "A1") for a in (*rows, "A4r4"))
+    assert endpoints.chain_states(p)[0]["cap_holds"] == NA          # the chain reads the cap arm as before
 
 
 @pytest.mark.parametrize("arm", list(RANK_OF))
@@ -1935,15 +2094,15 @@ def test_d_unknown_stage_of_the_variant_block_does_not_let_a_nein_stand(arm, var
                                                                           "duplicate"])
 def test_e_seed_list_with_an_entry_that_is_no_integer_means_the_arm_did_not_run(value):
     # section 4, "Fehlende Werte": the seeds of the arm are unknown, so is every number of it; no exception.
-    # A4r2 did not run: in the main analysis rank 2 is missing and r* = 0 is settled, and the variant
-    # "Fenster" ran without it (section 6, wave 3b R.6).
+    # A4r2 did not run: in the main analysis rank 2 is missing and r* = 0 is settled; A4r2 has no results, so the
+    # variant "Fenster" did not run (section 6, wave 3e A.1; under wave 3b R.6 it ran without it).
     def mutate(b):
         b["arms"]["A4r2"]["seeds"][1] = value
     res = analyse(make_bundle(mutate=mutate))
     assert any(p.startswith("arms[A4r2]['seeds']") and p.endswith("; the arm did not run") for p in res["input_problems"]), \
         res["input_problems"]
     assert res["main"]["ranks_usable"][2] == {"path": False, "control": True}, brief(res)
-    _assert_ja_without_the_path_arm_of_rank(res, 2)
+    _assert_main_ja_but_the_windows_did_not_run(res, 2)
 
 
 def test_e_seed_list_of_a2_with_nan_fails_completeness_without_an_exception():

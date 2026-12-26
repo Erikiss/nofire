@@ -68,6 +68,7 @@ DIVERGED_BLOCKERS = {
 
 TABLE7 = {"KN": 0.0062, "KA": 0.200, "n80": 322.0, "cancellation": 1.60}   # source, Table 7, "Ours (7% cap)"
 CAL_FACTOR, CAL_NOTE_FACTOR = 10.0, 3.0
+FACTOR3_VALUES = ("KN", "KA", "n80", "cancellation")    # the values compared with a factor 3 of the source
 BOUND_REL_TOL = 1e-9    # a calibration value this close to a bound of its window counts as on the bound
 # section 10, "Kalibrierung", with rule 4: why the calibration has failed when its pilot delivered no
 # setting at all for Arm 1, neither a chosen nor a next-best one (:func:`no_calibration_setting`)
@@ -480,7 +481,13 @@ def calibration_check(values: dict | None, pilot_choice: dict | None = None) -> 
     KL and n80 within a factor 10 of the source, cancellation between 1.06 and 7.0 (its excess
     over 1 within a factor 10 of 0.60), the cap holds, both KL below the scale.
     ``outside_factor3``: some value is outside a factor 3 (cancellation: outside 1.2 to 2.8),
-    which puts a caveat next to the verdict.
+    which puts a caveat next to the verdict (``outside_factor3_values`` names them).  It is True
+    as soon as one known value is outside; None (unknown) when none of the known values is
+    outside but one of the four values it compares (``KN``, ``KA``, ``n80``, ``cancellation``) is
+    missing -- that value might lie outside, so the caveat of section 7 that it triggers is not
+    checkable ("Lässt sich sein Auslöser nicht prüfen, weil ein Wert fehlt, ..., nennt der Bericht
+    ihn als ungeprüft"; ``endpoints`` names it so for None, as for :func:`failed_calibration`);
+    False only when all four are known and inside (W3e B.3).
 
     ``pilot_choice``: the choice of the cap family of the calibration's own pilot,
     ``choose_family("cap", arms)`` over the arms of its ``pilot_choice.json`` ("Gewählt wird nach
@@ -543,7 +550,8 @@ def calibration_check(values: dict | None, pilot_choice: dict | None = None) -> 
         return pending_result([f"Kalibrierungslauf mit der {setting} Einstellung fehlt"], pilot_held)
     values = values if isinstance(values, dict) else {}
     # a value that is missing or not one finite number fails its check (section 4, "Fehlende
-    # Werte": the calibration is a check of the measuring chain) and puts no caveat
+    # Werte": the calibration is a check of the measuring chain); whether it lies outside a factor 3
+    # is unknown
     num = {k: _number(values.get(k)) for k in ("KN", "KA", "n80", "cancellation", "KN_mean_ablation", "KA_uniform")}
     missing = [k for k, v in num.items() if v is None]
     checks, outside3 = {}, []
@@ -559,7 +567,9 @@ def calibration_check(values: dict | None, pilot_choice: dict | None = None) -> 
     checks["cap_holds"] = _true(values.get("cap_holds"))
     checks["scale"] = bool(all(num[k] is not None for k in ("KN", "KA", "KN_mean_ablation", "KA_uniform"))
                            and num["KN"] < num["KN_mean_ablation"] and num["KA"] < num["KA_uniform"])
-    return {"passed": all(checks.values()), "outside_factor3": bool(outside3), "outside_factor3_values": outside3,
+    # True as soon as a known value is outside; unknown (None) while a value it compares is missing
+    outside = True if outside3 else (None if any(num[k] is None for k in FACTOR3_VALUES) else False)
+    return {"passed": all(checks.values()), "outside_factor3": outside, "outside_factor3_values": outside3,
             "checks": checks, "reference": dict(TABLE7), "missing": missing, "pending": [],
             "pilot_cap_held": pilot_held,
             "values": {k: values.get(k) for k in ("KN", "KA", "n80", "cancellation", "cap_holds",

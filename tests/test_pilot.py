@@ -1713,7 +1713,8 @@ def test_a_calibration_whose_pilot_held_the_cap_nowhere_runs_arm_1_with_the_next
     misses more) writes no cap setting, ``cap_nearest`` (3, 10) and the blocker of rule 5; the
     real training then trains Arm 1 on (3, 10) without a decision.  When no setting has a known
     nearness (every cap arm diverged) there is no setting to run with: no calibration run, also
-    not with the blockers accepted, and the calibration stays pending.  A config without
+    not with the blockers accepted, and the calibration has failed (W3e B.4: training and the
+    command line say so; they used to say that it stays pending).  A config without
     ``design.reference`` trains with a choice without cap setting only with the blockers
     accepted, on the config's base values."""
     real_training = train.run_training
@@ -1738,7 +1739,7 @@ def test_a_calibration_whose_pilot_held_the_cap_nowhere_runs_arm_1_with_the_next
                                 "file": str(sess.paths.pilot_choice_json), "blockers_accepted": []}
     assert meta["cap_coef"] == 10.0
     _assert_lr(meta, cfg.train.lr * 3.0)
-    # no setting with a known nearness: no setting to run with, the calibration stays pending
+    # no setting with a known nearness: no setting to run with, the calibration has failed
     sess = make_session(tmp_path / "out3", cfg=cfg, model=tiny_neox)
     _mock(monkeypatch, World(diverges=dict.fromkeys(_grid("cap", (0.3, 1, 3), (1, 10, 100)), 1)))
     doc = pilot.pilot_on_session(sess)
@@ -1747,7 +1748,7 @@ def test_a_calibration_whose_pilot_held_the_cap_nowhere_runs_arm_1_with_the_next
     for accept in (False, True):
         with pytest.raises(RuntimeError, match=r"exp is a calibration run \(design.reference\), and its pilot .* chose "
                                                r"no setting for the arms \['A1'\] and has no nearest setting .*the "
-                                               r"calibration stays pending"):
+                                               r"calibration has failed .*records it as failed, with the reason$"):
             train.run_training(sess, accept_blockers=accept)
     assert not any(sess.paths.root.glob("seed*"))
     work = []
@@ -1755,8 +1756,8 @@ def test_a_calibration_whose_pilot_held_the_cap_nowhere_runs_arm_1_with_the_next
     monkeypatch.setattr(cli, "stage_prepare_data", lambda c, a: work.append("prepare-data") or {})
     for command in ("run-all", "run-seeds", "train"):
         with pytest.raises(SystemExit, match=r"has no cap setting, neither a chosen nor a nearest one .*the "
-                                             r"calibration stays pending.*also not with --accept-pilot-blockers; "
-                                             r"`dauerfeuer report --config "):
+                                             r"calibration has failed.*also not with --accept-pilot-blockers; "
+                                             r"`dauerfeuer report --config .*` records the failed calibration$"):
             cli.main([command, "--config", str(cfg_path), "--out", str(tmp_path / "out3"), "--accept-pilot-blockers"])
     assert work == []
     # a choice without cap setting for an experiment that is not a calibration run: trained with the

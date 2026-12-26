@@ -415,6 +415,24 @@ nicht im Repo.
   - **r* [Entscheidung]**: Der kleinste tragende Rang steht nur fest, wenn jeder kleinere
     Rang gelaufen ist oder geplant gekürzt wurde. Sonst verschob ein fehlender Arm r* still
     auf einen größeren Rang, und der Unterraum verglich einen anderen Pfad.
+  - **Fehlende Pfad- und Kontroll-Arme in der Variante Fenster [Entscheidung]**: In der
+    Hauptanalyse zählt ein solcher Arm für seinen Rang als nicht gelaufen, wenn sein Ergebnis
+    ganz oder teilweise fehlt oder unbekannt ist, ob er den Deckel hält oder austrainiert ist.
+    Lief die Variante Fenster dann trotzdem, ging ein Widerspruch verloren, den die
+    verschobenen Fenster an diesem Rang hätten zeigen können, und aus „nicht entscheidbar“
+    konnte ein Ja werden. Jetzt ist die Variante in diesem Fall nicht gelaufen, außer es steht
+    schon fest, dass der Arm nicht zählt (Präregistrierung, Abschnitte 4 und 6).
+  - **Schaden gemessen an jeder belegten Lücke [Entscheidung]**: E1 und E4 messen den Schaden
+    des Entfernens an M_L, der Menge der Maße mit belegter Lücke, nicht mehr an M*. M* ist
+    leer, sobald E2 nicht erfüllt ist. Dann entfiel die Klausel „mindestens die halbe Lücke“,
+    und ein Dauerfeuer, dessen Entfernen die halbe Lücke kostet, konnte als verzichtbar
+    widerlegt werden, nur weil E2 aus einem anderen Grund scheiterte (etwa an der
+    Budget-Parität). M_L verlangt deshalb weder l_m ≥ 0,10 noch die übrigen Bedingungen von
+    E2. Das gilt auch, wenn E2 erfüllt ist: Ein Maß mit belegter, aber kleiner Lücke
+    (l_m < 0,10) gehört dann zu M_L, nicht zu M*, und kommt über die halbe Lücke auch in M_D.
+    Der Preis: Ein Nein über „verzichtbar“ wird schwerer, sobald eine kleine Lücke belegt ist
+    und das Entfernen mindestens ihre Hälfte kostet, und c(σ) und die Ersetzbarkeit müssen
+    dann auch dieses Maß abdecken.
   - **Seed-Kriterium nach Wortlaut bleibt [Entscheidung]**: Die Simulation zeigt, dass
     Klausel (2) bei gemeinsam schwankenden Armen eines Seeds mit mehr Seeds kaum besser
     wird (bei wahrer Hypothese und τ = 5 %, in denselben Experimenten: Ja in 9 % mit drei

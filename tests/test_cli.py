@@ -938,7 +938,8 @@ def test_arms_must_come_from_the_config(cfg_file, tmp_path):
 def test_every_command_checks_arms_before_any_work(cfg_file, tmp_path, monkeypatch, given):
     """Every command (each takes ``--arms``), also with ``--gpus`` and ``evaluate --baselines-only``,
     stops on a bad ``--arms`` with its message before any work: no session, no token pool, no
-    process, no report, no pilot, nothing written.  The pilot, which takes no arms, says so."""
+    process, no report, no pilot, nothing written.  The pilot and the characterisation, which
+    take no arms, say so (W3e B.5: the characterisation used to check the value)."""
     from dauerfeuer import pilot, report
 
     def no_work(*args, **kwargs):
@@ -948,7 +949,7 @@ def test_every_command_checks_arms_before_any_work(cfg_file, tmp_path, monkeypat
                          (cli, "stage_status"), (report, "run_report"), (pilot, "run_pilot")):
         monkeypatch.setattr(target, name, no_work)
     out = tmp_path / "out"
-    commands = [[c] for c in ("prepare-data", "characterize", "bench", "train", "evaluate", "decompose", "paircheck",
+    commands = [[c] for c in ("prepare-data", "bench", "train", "evaluate", "decompose", "paircheck",
                               "compare", "report", "run-seeds", "run-all", "status")]
     commands += [["evaluate", "--baselines-only"], ["evaluate", "--gpus", "0,1"], ["run-all", "--gpus", "1"],
                  ["decompose", "--gpus", "0", "--seeds", "1"]]
@@ -957,7 +958,41 @@ def test_every_command_checks_arms_before_any_work(cfg_file, tmp_path, monkeypat
             cli.main([*command, "--config", str(cfg_file), "--out", str(out), "--arms", given])
     with pytest.raises(SystemExit, match=r"^pilot: --arms do not apply"):
         cli.main(["pilot", "--config", str(cfg_file), "--out", str(out), "--arms", given])
+    with pytest.raises(SystemExit, match=r"^characterize: --arms do not apply"):
+        cli.main(["characterize", "--config", str(cfg_file), "--out", str(out), "--arms", given])
     assert not out.exists()
+
+
+def test_characterize_takes_no_seeds_and_no_arms(cfg_file, tmp_path, monkeypatch):
+    """``dauerfeuer characterize`` (the native heads and the choice of the layer, with
+    ``--revisions`` the checkpoint proxy) belongs to the whole experiment: ``--seeds`` and
+    ``--arms`` stop it before any work, whatever their value (a seed or arm of the config, one it
+    does not have, an empty list) and also with ``--force``, saying that they do not apply, as for
+    the pilot -- it used to take them, ignore them and, with ``--force``, recompute the whole
+    characterisation (W3e B.5).  Without them it runs."""
+    from dauerfeuer import characterize
+
+    work = []
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: work.append("session") or "session")
+    monkeypatch.setattr(characterize, "run_characterization", lambda sess, **kw: work.append(("heads", kw)) or {})
+    monkeypatch.setattr(characterize, "run_checkpoint_proxy",
+                        lambda cfg, out, revisions, **kw: work.append(("proxy", revisions)) or {})
+    out = tmp_path / "out"
+    base = ["characterize", "--config", str(cfg_file), "--out", str(out)]
+    for options, named in ((["--seeds", "0"], "--seeds"), (["--seeds", "0,1,2"], "--seeds"),
+                           (["--seeds", "7"], "--seeds"), (["--seeds", ""], "--seeds"), (["--arms", "A1"], "--arms"),
+                           (["--arms", "A1,A2"], "--arms"),
+                           (["--arms", "XX"], "--arms"), (["--seeds", "1", "--arms", "A2"], "--seeds, --arms"),
+                           (["--seeds", "1", "--force"], "--seeds"),
+                           (["--arms", "A1", "--revisions", "step1000"], "--arms")):
+        with pytest.raises(SystemExit, match=rf"^characterize: {named} do not apply: the characterisation of the "
+                                             r"native heads and the choice of the layer belong to the whole experiment "
+                                             r"clitest_step10000, not to seeds or arms; run it without them$"):
+            cli.main([*base, *options])
+    assert work == [] and not out.exists()
+    cli.main(base)
+    cli.main([*base, "--force", "--revisions", "step1000"])
+    assert work == ["session", ("heads", {"force": False}), ("proxy", ["step1000"])]
 
 
 def test_the_stages_get_the_arms_as_named(cfg_file, tmp_path, monkeypatch):

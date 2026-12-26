@@ -299,7 +299,9 @@ gelaufen. Ist ein Trainingsziel unbekannt, ist auch unbekannt, ob der Arm austra
 Ein Pfad- oder Kontroll-Arm zählt dann für seinen Rang als nicht gelaufen, und was ein
 austrainiertes A2 voraussetzt, ist nicht widerlegt. Damit dabei kein Widerspruch einer
 Variante verloren geht, ist dann die Variante Startpunkt (Trainingsziel von A2 oder A2dense
-unbekannt) nicht gelaufen (Abschnitt 6).
+unbekannt) nicht gelaufen, ebenso die Variante Fenster, wenn deshalb unbekannt ist, ob ein
+Pfad- oder Kontroll-Arm des Plans austrainiert ist, und nicht schon feststeht, dass er nicht
+zählt (Abschnitt 6).
 E3 kann nur widerlegt sein, wenn A3, A4r1 und A4r8 gelaufen und austrainiert sind, die
 Kapazität nur, wenn das zusätzlich für K0, K1 und K8 gilt.
 
@@ -332,15 +334,15 @@ Tests: DC_Q gegen 0,05 und DC_K gegen 0,05.
 | Zustand | Kriterium |
 |---|---|
 | erfüllt | A2 hat in jedem Seed ein dichtes Neuron, und (a) für eine Seite ist DC > 0,05 belegt, oder (b) für ein Maß ist S_m(nichts) / KL_m(A2) > 0,10 belegt. |
-| widerlegt | A2 hat in keinem Seed ein dichtes Neuron. Oder: Für beide Seiten ist DC < 0,05 belegt, für beide Maße ist S_m(nichts) / KL_m(A2) < 0,10 belegt, und für jedes Maß in M* gilt in jedem Seed S_m(nichts, σ) < 0,5 · L_m(σ). |
+| widerlegt | A2 hat in keinem Seed ein dichtes Neuron. Oder: Für beide Seiten ist DC < 0,05 belegt, für beide Maße ist S_m(nichts) / KL_m(A2) < 0,10 belegt, und für jedes Maß in M_L gilt in jedem Seed S_m(nichts, σ) < 0,5 · L_m(σ). |
 
 Weg (b) gibt es, weil starke Links die Sink-Position und frühe Query-Positionen
 ausschließen: Ein Dauerfeuer, das die Attention auf den Sink regelt, trägt dort kaum Credit
 und schadet beim Entfernen trotzdem. Die letzte Klausel misst den Schaden zusätzlich an der
 Lücke: Ein Dauerfeuer, dessen Entfernen weniger als 10 % von KL_m(A2) kostet, aber mindestens
-die halbe Lücke, ist nicht widerlegt. M* ist die Menge aus E2 für dasselbe Paar von Armen
-und dieselbe KL-Lesart; in Lesarten ohne E2 (dichte Menge nach Fenster oder nach Schwelle)
-die der Hauptanalyse. Ist M* leer, entfällt die Klausel; in einem Seed ohne dichtes Neuron
+die halbe Lücke, ist nicht widerlegt. M_L ist die Menge der Maße mit belegter Lücke aus E2
+für dasselbe Paar von Armen und dieselbe KL-Lesart; in Lesarten ohne E2 (dichte Menge nach
+Fenster oder nach Schwelle) die der Hauptanalyse. Ist M_L leer, entfällt die Klausel; in einem Seed ohne dichtes Neuron
 ist S_m(nichts, σ) null.
 
 ### E2 Preis des Deckels
@@ -356,6 +358,13 @@ Ist E2 nicht erfüllt, ist M* leer. Liegt A2 auf den Auswertungsdokumenten über
 aktiven Neuronen von A1, ist E2 also höchstens unklar: Mehr Aktivität kann die Lücke
 vergrößern. In den Varianten gilt beides für den Budget-Arm der Lesart gegen seinen
 Deckel-Arm (A2c5 gegen A1c5, A2dense gegen A1).
+
+M_L ist die Menge der Maße, für die L_m > 0 belegt ist und das Seed-Kriterium für
+KL_m(A1, σ) gegen KL_m(A2, σ) erfüllt ist, in den Varianten für den Budget-Arm der Lesart
+gegen seinen Deckel-Arm. Anders als M* verlangt M_L weder l_m ≥ 0,10 noch die übrigen
+Bedingungen von E2 (keine belegte Lücke unter null, Budget auf den Auswertungsdokumenten):
+Eine belegte Lücke bleibt eine Lücke, auch wenn sie klein ist oder E2 aus einem anderen Grund
+nicht erfüllt ist. An ihr messen E1 und E4 den Schaden des Entfernens.
 
 ### E3 Rückgewinn
 
@@ -401,9 +410,9 @@ zurückgehaltenen Strom, gemessen auf den Auswertungsdokumenten.
 
 Tests: S_m(nichts) gegen 0, S_m(nichts) / KL_m(A2) gegen 0,10 und ρ_m(8) gegen 0,10, für
 beide Maße. M_D ist die Menge der Maße, für die S_m(nichts) > 0 belegt ist und
-S_m(nichts) / KL_m(A2) < 0,10 nicht belegt ist. Zu M_D gehört außerdem jedes Maß in M*, für
-das in jedem Seed mit dichtem Block S_m(nichts, σ) ≥ 0,5 · L_m(σ) gilt: Dort kostet das Entfernen des Blocks
-mindestens die halbe Lücke (M* wie bei E1). Für einen Seed mit dichtem Block ist c(σ) die
+S_m(nichts) / KL_m(A2) < 0,10 nicht belegt ist. Zu M_D gehört außerdem jedes Maß in M_L,
+für das in jedem Seed mit dichtem Block S_m(nichts, σ) ≥ 0,5 · L_m(σ) gilt: Dort kostet das
+Entfernen des Blocks mindestens die halbe Lücke (M_L wie bei E1). Für einen Seed mit dichtem Block ist c(σ) die
 kleinste Stufe j mit S_m(j, σ) ≤ 0,10 · S_m(nichts, σ) für alle Maße in M_D.
 
 Berichtet: c(σ) pro Seed neben der Zahl der dichten Neuronen pro Block (triviale
@@ -412,7 +421,7 @@ S_m(j) / L_m. Fällt ρ_m(j) nicht mit j, nennt der Befund das.
 
 | Zustand | Kriterium |
 |---|---|
-| widerlegt (verzichtbar) | Für beide Maße ist S_m(nichts) / KL_m(A2) < 0,10 belegt, und für jedes Maß in M* gilt in jedem Seed S_m(nichts, σ) < 0,5 · L_m(σ). |
+| widerlegt (verzichtbar) | Für beide Maße ist S_m(nichts) / KL_m(A2) < 0,10 belegt, und für jedes Maß in M_L gilt in jedem Seed S_m(nichts, σ) < 0,5 · L_m(σ). |
 | widerlegt (nicht ersetzbar) | M_D ist nicht leer, und für jedes Maß in M_D ist ρ_m(8) > 0,10 belegt. |
 | erfüllt | A2 hat in jedem Seed einen dichten Block, M_D ist nicht leer, für jedes Maß in M_D ist ρ_m(8) < 0,10 belegt, und die Ersetzbarkeit ist spezifisch für die dichten Neuronen (Abschnitt 6, Nachbarn). |
 
@@ -592,10 +601,15 @@ Größe vorliegt, die ihre Lesarten von den Armen lesen, die gelaufen sind (Absc
 „Fehlende Werte“). Die Variante Fenster liest zudem jeden Pfad- und Kontroll-Arm des Plans,
 denn an ihnen hängt, ob E3 und die Kapazität dort widerlegt sein können. Sie ist deshalb nur
 gelaufen, wenn die nie gekürzten unter ihnen (Abschnitt 12) im Plan stehen und jeder Arm,
-der in der Hauptanalyse für seinen Rang zählt, auch die verschobenen Fenster hat. Ein Arm
-ohne Ergebnis, ohne bekannte Deckel-Prüfung oder ohne bekanntes Trainingsziel, einer, der den
-Deckel verfehlt, und einer, der nicht austrainiert ist, zählen hier wie dort für ihren Rang
-als nicht gelaufen; die Variante ist trotzdem gelaufen.
+der in der Hauptanalyse für seinen Rang zählt, auch die verschobenen Fenster hat. Ein Arm,
+der den Deckel verfehlt, und einer, der nicht austrainiert ist, zählen hier wie dort für
+ihren Rang als nicht gelaufen; die Variante ist trotzdem gelaufen. Den Deckel verfehlt ein
+Arm auch dann, wenn ein bekannter Wert eines Seeds über seiner Grenze liegt und der Wert eines
+anderen Seeds fehlt. Für jeden anderen Pfad- und Kontroll-Arm des Plans gilt: Fehlt sein
+Ergebnis ganz oder teilweise (verlangt sind beide Maße des primären KL in jedem Seed des
+Deckel-Arms) oder ist unbekannt, ob er den Deckel hält oder ob er austrainiert ist, dann ist
+die Variante Fenster nicht gelaufen. Sonst ginge ein Widerspruch verloren, den die
+verschobenen Fenster an seinem Rang zeigen könnten.
 
 | Variante | Was anders ist | Wiederholt |
 |---|---|---|
@@ -666,8 +680,8 @@ Die sechs Bedingungen: Dauerfeuer (E1), Lücke (E2), wenige Komponenten (E4), R�
 5. In jedem anderen Fall: **nicht entscheidbar**.
 
 Zu jedem Urteil nennt der Befund die Zustände aller Bedingungen in der Hauptanalyse und in
-jeder Variante, bei einem Ja die Maße in M* und r*, bei einem Nein die widerlegten
-Bedingungen.
+jeder Variante, bei einem Ja die Maße in M* und in M_L und r*, bei einem Nein die
+widerlegten Bedingungen.
 
 **Vorab festgelegte Vorbehalte.** Sie ändern das Urteil nicht und stehen daneben, wenn ihr
 Auslöser eintritt:

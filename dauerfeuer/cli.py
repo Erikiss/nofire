@@ -59,12 +59,15 @@ stages after training of the arms named.  ``compare`` (one file over every pair 
 design's arms) with a proper subset of the seeds or of the arms stops before any work, saying
 what to run instead; ``run-all`` with one runs its seed stages on the subset, not ``compare`` (a
 line in the log says to run it without ``--seeds`` and ``--arms`` once every seed has run), and
-then its report as ``report --seeds`` does.  When a command names pairs of seed and arm
-(``--seeds``, ``--arms``) that the config does not plan, the stage leaves them out and says so
-("nicht geplant und übersprungen: Seed s, Arm a"); a command that names neither works on what the
-config plans and says nothing.  An arm that did not run (its training diverged, or it is a budget
-arm whose budget source did not run: docs/praeregistrierung.md, section 12) is skipped by every
-later stage, which says so ("nicht gelaufen und übersprungen: Seed s, Arm a") and goes on.
+then its report as ``report --seeds`` does.  ``characterize`` (the native heads and the choice of
+the layer: products of the whole experiment) takes neither ``--seeds`` nor ``--arms``, nor does
+``pilot``: given either, whatever its value, they stop before any work.  When a command names
+pairs of seed and arm (``--seeds``, ``--arms``) that the config does not plan, the stage leaves
+them out and says so ("nicht geplant und übersprungen: Seed s, Arm a"); a command that names
+neither works on what the config plans and says nothing.  An arm that did not run (its training
+diverged, or it is a budget arm whose budget source did not run: docs/praeregistrierung.md,
+section 12) is skipped by every later stage, which says so ("nicht gelaufen und übersprungen:
+Seed s, Arm a") and goes on.
 
 A config with a ``pilot`` section trains only with the pilot's choice: ``train``, ``run-seeds``
 and ``run-all`` stop before any work while it is missing or incomplete (they never start the
@@ -72,7 +75,7 @@ pilot), and while its gate has blockers unless ``--accept-pilot-blockers`` is gi
 calibration run (``design.reference``) whose pilot found no setting at which the cap holds trains
 Arm 1 with the nearest setting (docs/praeregistrierung.md, section 10, "Kalibrierung"); one whose
 pilot delivered no cap setting at all, neither a chosen nor a nearest one, does not start: the
-calibration stays pending.  The main grid (``design.calibration``) stops the same way until the
+calibration has failed.  The main grid (``design.calibration``) stops the same way until the
 report of its calibration says it passed, unless ``--accept-calibration`` is given.
 """
 
@@ -242,9 +245,9 @@ def check_pilot_choice(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
     if cfg.design.reference and choice.get("cap") is None and choice.get("cap_nearest") is None:
         raise SystemExit(f"{cfg.name}: the pilot choice {path} has no cap setting, neither a chosen nor a nearest one "
                          "(no setting of the grid delivered a known nearness to holding the cap): Arm 1 has no setting "
-                         "to run with, so the calibration stays pending (docs/praeregistrierung.md, section 10, "
+                         "to run with, so the calibration has failed (docs/praeregistrierung.md, section 10, "
                          "\"Kalibrierung\"); there is no calibration run, also not with --accept-pilot-blockers; "
-                         f"`dauerfeuer report --config {args.config} --out {args.out}` records the pending calibration")
+                         f"`dauerfeuer report --config {args.config} --out {args.out}` records the failed calibration")
     gate = choice["gate"]
     blockers = [] if gate.get("clear") is True else list(gate.get("blockers") or ["(none listed)"])
     if cfg.design.reference:
@@ -272,6 +275,20 @@ def check_pilot_command(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
     if cfg.pilot.source is not None:
         raise SystemExit(f"{cfg.name} has no pilot of its own: its settings come from the pilot of "
                          f"{cfg.pilot.source}; run that one: `{_pilot_command(cfg, args)}`")
+
+
+def check_characterize_command(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
+    """``dauerfeuer characterize`` characterises the native heads of the model and chooses the
+    layer (with ``--revisions``: the checkpoint proxy): products of the whole experiment, which
+    take no seeds and no arms.  ``--seeds`` or ``--arms`` (also with an empty value) stops it
+    before any work with ``SystemExit`` saying so, as they stop the pilot
+    (:func:`check_pilot_command`): taken without a word, they would be ignored, and with
+    ``--force`` the whole characterisation would be recomputed (W3e B.5)."""
+    given = [f"--{name}" for name in ("seeds", "arms") if getattr(args, name, None) is not None]
+    if given:
+        raise SystemExit(f"characterize: {', '.join(given)} do not apply: the characterisation of the native heads and "
+                         f"the choice of the layer belong to the whole experiment {cfg.name}, not to seeds or arms; "
+                         "run it without them")
 
 
 def check_calibration(cfg: ExperimentCfg, args: argparse.Namespace) -> None:
@@ -1012,6 +1029,8 @@ def main(argv: list[str] | None = None) -> int:
     cmd = args.command
     if cmd == "pilot":
         check_pilot_command(cfg, args)  # before --seeds and --arms are read: the pilot takes neither
+    elif cmd == "characterize":
+        check_characterize_command(cfg, args)  # the same: the characterisation belongs to the whole experiment
     # a --seeds, --arms or --gpus that names no valid subset or list stops every command before any work
     # (evaluate --baselines-only refuses --gpus of any value itself: stage_baselines)
     _seeds(cfg, args)

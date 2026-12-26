@@ -1002,17 +1002,53 @@ def test_calibration_without_its_run_is_pending():
 def test_calibration_with_a_run_whose_values_are_missing_has_failed_not_pending(pilot):
     # Only a missing run of Arm 1 (values None) leaves the calibration pending; values that are missing from a
     # run -- an empty dict, as a caller passes for a calibration that cannot be checked (no cap arm, not exactly
-    # one seed) -- fail their checks (section 4, "Fehlende Werte"), and the calibration is missed.
+    # one seed) -- fail their checks (section 4, "Fehlende Werte"), and the calibration is missed.  Whether a
+    # value lies outside a factor 3 is then unknown (None, W3e B.3; it used to be False, "no value outside"):
+    # section 7, "Lässt sich sein Auslöser nicht prüfen, weil ein Wert fehlt, ..., nennt der Bericht ihn als
+    # ungeprüft"
     choice = _calibration_pilots()[pilot]
     out = gates.calibration_check({}, choice)
-    assert (out["passed"], out["outside_factor3"], out["pending"]) == (False, False, [])
+    assert (out["passed"], out["outside_factor3"], out["outside_factor3_values"], out["pending"]) == (
+        False, None, [], [])
     assert out["checks"] == dict.fromkeys(("KN", "KA", "n80", "cancellation", "cap_holds", "scale"), False)
     assert out["missing"] == ["KN", "KA", "n80", "cancellation", "KN_mean_ablation", "KA_uniform"]
     assert out["pilot_cap_held"] is (pilot == "held")
-    # one value missing from a run: that check fails, the others stand
+    # one value missing from a run: that check fails, the others stand; the known values lie inside a factor 3,
+    # so whether one lies outside is unknown
     out = gates.calibration_check({k: v for k, v in GOOD.items() if k != "n80"}, choice)
     assert out["passed"] is False and out["pending"] == [] and out["missing"] == ["n80"]
     assert [k for k, ok in out["checks"].items() if not ok] == ["n80"]
+    assert (out["outside_factor3"], out["outside_factor3_values"]) == (None, [])
+
+
+@pytest.mark.parametrize("values, outside, named", [
+    # every value it compares is known: a yes or no, as before
+    (GOOD, False, []),
+    ({**GOOD, "KN": 0.0062 * 3.1}, True, ["KN"]),
+    # a value it compares is missing (absent, None, not finite, not one number) and no known one is outside:
+    # unknown
+    ({k: v for k, v in GOOD.items() if k != "KN"}, None, []),
+    ({**GOOD, "KA": None}, None, []),
+    ({**GOOD, "n80": float("nan")}, None, []),
+    ({**GOOD, "cancellation": [1.6, 1.7]}, None, []),
+    ({k: v for k, v in GOOD.items() if k not in ("KN", "KA", "n80", "cancellation")}, None, []),
+    # a known value outside stays True whatever is missing
+    ({**{k: v for k, v in GOOD.items() if k != "n80"}, "KA": 0.2 * 3.1}, True, ["KA"]),
+    ({"cancellation": 5.5}, True, ["cancellation"]),
+    # a missing value that is not compared with a factor 3 (the scale, the cap) leaves it known
+    ({k: v for k, v in GOOD.items() if k not in ("KN_mean_ablation", "KA_uniform", "cap_holds")}, False, []),
+])
+def test_calibration_factor_3_is_unknown_while_a_value_is_missing(values, outside, named):
+    # W3e B.3: "outside_factor3 is None (unknown) when a value is missing and no known value lies outside a
+    # factor 3; True stays True; with all values known it stays a bool" -- the values compared with a factor 3
+    # of the source (KN, KA, n80, cancellation)
+    for choice in (None, *_calibration_pilots().values()):
+        if choice is not None and choice.get("final") is not True:
+            continue                                       # pending: no value is checked
+        out = gates.calibration_check(values, choice)
+        assert out["outside_factor3"] is outside and out["outside_factor3_values"] == named, (values, choice)
+        # a missing value fails its check: never passed with the factor 3 unknown
+        assert out["passed"] is False or outside is not None
 
 
 # =========================================================================== calibration: its pilot gave no setting

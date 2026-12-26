@@ -73,6 +73,9 @@ RULE_SWITCHES = {
 }
 # the stages of a block replacement (endpoints.STAGES[1:]) as column heads
 STAGE_HEAD = {"none": "entfernt (`none`)", "mean": "`mean`", "r1": "`r1`", "r2": "`r2`", "r4": "`r4`", "r8": "`r8`"}
+# the stages of the table "Rechner" (collect.GPU_STAGES) by their German names
+GPU_STAGE_NAME = {"baselines": "Baselines", "training": "Training", "evaluation": "Auswertung",
+                  "decomposition": "Zerlegung", "paircheck": "Paar oder Gleichlauf", "comparison": "Vergleich F"}
 MEASURE_NAME = {"KN": "KN (nächstes Token)", "KA": "KA (Attention)"}
 RANK_NAME = {"0": "0 (statischer Bias)"}
 # what a test key of a family means (the key without the prefix of its reading)
@@ -402,7 +405,12 @@ KIND_HEADING = {
 }
 
 
-def _verdict(cfg: ExperimentCfg, res: dict | None) -> list[str]:
+def _verdict(cfg: ExperimentCfg, res: dict | None, col: dict | None = None) -> list[str]:
+    """Section 2.  ``col``: the collected data, whose caveat of section 12 on the GPU types
+    (``tables["gpus"]["caveat"]`` of ``collect``) stands next to the verdict, after the caveats of
+    the rule (it changes no verdict); where its trigger cannot be checked because a file names no
+    GPU (``tables["gpus"]["not_checked"]``), that line follows the caveats of the rule that cannot
+    be checked (section 7; review of wave 3e, B-1)."""
     suffix, sentence = KIND_HEADING[cfg.design.kind]
     lines = ["## 2. Urteil" + suffix, ""]
     if sentence:
@@ -423,13 +431,17 @@ def _verdict(cfg: ExperimentCfg, res: dict | None) -> list[str]:
         lines += ["Beruht auf: " + "; ".join(verdict.LABELS.get(c, c) for c in res["rests_on"]) + ".", ""]
     lines += _refuted_without_weight(res)
     lines += _contradictions(res)
-    if res["notes"]:
+    gpus = ((col or {}).get("tables") or {}).get("gpus") or {}
+    gpu_caveat, gpu_not_checked = gpus.get("caveat"), gpus.get("not_checked")
+    notes = [*res["notes"], *([gpu_caveat] if gpu_caveat else [])]
+    if notes:
         lines += ["Ausgelöste vorab festgelegte Vorbehalte (sie ändern das Urteil nicht):", "",
-                  *[f"- {n}" for n in res["notes"]], ""]
+                  *[f"- {n}" for n in notes], ""]
     else:
         lines += ["Kein vorab festgelegter Vorbehalt ist ausgelöst.", ""]
-    if res["caveats_not_checked"]:
-        lines += ["Nicht prüfbare Vorbehalte:", "", *[f"- {n}" for n in res["caveats_not_checked"]], ""]
+    not_checked = [*res["caveats_not_checked"], *([gpu_not_checked] if gpu_not_checked else [])]
+    if not_checked:
+        lines += ["Nicht prüfbare Vorbehalte:", "", *[f"- {n}" for n in not_checked], ""]
     lines += _linear_line(res)
     b = res["bootstrap"]
     lines += [f"Bootstrap über {fmt(b['n_docs'])} Dokumente: {fmt(b['reps'])} Wiederholungen, für Mediane "
@@ -516,10 +528,27 @@ def _contradictions(res: dict) -> list[str]:
     return lines + ([""] if not_run or not_counted else [])
 
 
+def _machines(col: dict) -> list[str]:
+    """The table "Rechner" (W3d H.2; docs/praeregistrierung.md, section 12: "Jede Ergebnisdatei
+    hält die GPU ihres Prozesses fest, und der Bericht nennt die Typen"): per stage the number of
+    result files computed on each GPU type (``tables["gpus"]`` of ``collect``), the known types in
+    their order, then "unbekannt"."""
+    stages = (col["tables"].get("gpus") or {}).get("stages") or {}
+    seen = {gpu for by_gpu in stages.values() for gpu in by_gpu}
+    names = sorted(seen - {collect.GPU_UNKNOWN}) + ([collect.GPU_UNKNOWN] if collect.GPU_UNKNOWN in seen else [])
+    rows = [[GPU_STAGE_NAME.get(stage, stage), *[len(stages[stage].get(gpu, [])) for gpu in names]]
+            for stage in collect.GPU_STAGES if stage in stages]
+    lines = ["Rechner: der GPU-Typ jeder Ergebnisdatei je Stufe, aus ihrer Provenienz (`provenance.gpu`; „CPU“: der "
+             "Prozess hatte kein CUDA; „unbekannt“: die Datei nennt keine GPU), als Zahl der Dateien. Abschnitt 12 "
+             "verlangt für die Baselines und die Läufe des Hauptrasters einen Typ; der Vergleich F zählt dafür nicht.",
+             ""]
+    return lines + table(["Stufe", *names], rows if names else [], "keine Ergebnisdatei gelesen")
+
+
 def _chain(res: dict | None, col: dict) -> list[str]:
     lines = ["## 3. Messkette", ""]
     if res is None:
-        return lines + not_run("ohne Auswertung nach der Regel gibt es keine Messkette")
+        return lines + not_run("ohne Auswertung nach der Regel gibt es keine Messkette") + _machines(col)
     details = dict(res["chain_details"])
     completeness = details.get("completeness") or {}
     if completeness.get("missing"):
@@ -550,7 +579,7 @@ def _chain(res: dict | None, col: dict) -> list[str]:
     if extra:
         lines += ["Berichtet, nicht beurteilt (Selbstprüfung des Adapters): "
                   + "; ".join(f"`{k}` {fmt(v)}" for k, v in extra.items()), ""]
-    return lines
+    return lines + _machines(col)
 
 
 def _conditions(res: dict | None) -> list[str]:
@@ -600,6 +629,52 @@ def _scale(res: dict, col: dict) -> list[str]:
     return lines + table(["Größe", "Maß", "Wert", "Anteil an der Skala"], rows, "keine Zahlen")
 
 
+def r_star_reason(main: dict) -> str:
+    """Why r* is unknown, from the rule's ``r_star_unknown_reason`` (``endpoints.reading_states``),
+    as the tail of the r* line: "not_trained_out" (no rank carries on an A2 that is not trained
+    out, or of which that is unknown: section 4), "smaller_rank" (a rank carries, but a smaller
+    rank neither ran and is evaluable nor was cut: section 5, Kapazität); "" without a reason."""
+    reason = main.get("r_star_unknown_reason")
+    if reason is None:
+        return ""
+    if reason == "not_trained_out":
+        return (", weil A2 nicht austrainiert ist" if main.get("budget_arm_trained_out") is False
+                else ", weil unbekannt ist, ob A2 austrainiert ist")
+    if reason == "smaller_rank":
+        return ", weil ein kleinerer Rang fehlt (weder gelaufen und auswertbar noch nach Abschnitt 12 gekürzt)"
+    return f", Grund: {rule_text(str(reason))}"
+
+
+def withdrawn_ranks(main: dict) -> str:
+    """The ranks that carry by the tests but are withdrawn because A2 is not trained out, or that
+    is unknown (``carrying_ranks_withdrawn_not_trained_out`` of ``endpoints.reading_states``;
+    section 4: then no rank carries), as the tail of "tragende Ränge"; "" where the rule lists
+    none (A2 trained out)."""
+    if "carrying_ranks_withdrawn_not_trained_out" not in main:
+        return ""
+    why = ("A2 nicht austrainiert" if main.get("budget_arm_trained_out") is False
+           else "unbekannt, ob A2 austrainiert ist")
+    return f"; zurückgezogen ({why}): {fmt(main.get('carrying_ranks_withdrawn_not_trained_out'))}"
+
+
+# the line of section 5 with M_L (``gap["M_L"]`` of the main analysis, wave 3e A.2): the measures whose gap
+# L_m(σ) is shown by the test E2 applies to it (L_m > 0 belegt and the seed criterion), without E2's further
+# conditions; the removal damage of E1 "klein", E4 "verzichtbar" and M_D is measured against these gaps, whether
+# or not E2 is met (review of wave 3e, B-2)
+M_L_LABEL = ("M_L (Maße mit belegter Lücke, ohne die weiteren Bedingungen von E2; gegen ihre Lücken messen E1 „klein“, "
+             "E4 „verzichtbar“ und M_D den Schaden beim Entfernen des Blocks)")
+
+
+def m_star_label(res: dict) -> str:
+    """The label of M* in section 5 (``gap["M_star"]``): the measures with a shown gap that E2
+    counts as relevant -- l_m ≥ 0,10, unless the rule's switch ``sesoi`` is "wortlaut" (section
+    13) -- and empty unless E2 is met (review of wave 3e, B-2: M* is not M_L)."""
+    if ((res.get("rule") or {}).get("sesoi") or endpoints.RULE_DEFAULTS["sesoi"]) == "wortlaut":
+        return ("M* (Maße mit belegter Lücke, ohne l_m ≥ 0,10 nach dem Schalter `sesoi: wortlaut`; leer, solange E2 "
+                "nicht erfüllt ist)")
+    return "M* (Maße mit belegter, relevanter Lücke, l_m ≥ 0,10; leer, solange E2 nicht erfüllt ist)"
+
+
 def _endpoints(res: dict | None, crit: list[dict], col: dict) -> list[str]:
     lines = ["## 5. Endpunkte E1 bis E5 und Kapazität", ""]
     if res is None:
@@ -614,10 +689,11 @@ def _endpoints(res: dict | None, crit: list[dict], col: dict) -> list[str]:
     usable = main.get("ranks_usable") or {}
     lines += [f"- Dichte Neuronen je Seed (Query, Key): {fmt(dau.get('n_dense'))}; Dauerfeuer belegt über den "
               f"Kreditanteil auf den Seiten {fmt(dau.get('by_credit'))}, über den Schaden in {fmt(dau.get('by_damage'))}",
-              f"- M* (Maße mit belegter Lücke): {fmt(gap.get('M_star'))}; belegt negative Lücke: "
+              f"- {m_star_label(res)}: {fmt(gap.get('M_star'))}; belegt negative Lücke: "
               f"{fmt(gap.get('negative_gap_established'))}; Budget genutzt: {fmt(gap.get('budget_arm_uses_budget'))}; "
               f"auf den Auswertungsdokumenten höchstens 105 % der aktiven Neuronen des Deckel-Arms (für „erfüllt“): "
               f"{fmt(gap.get('eval_ratio_ok'))}, mindestens 95 % (für „widerlegt“): {fmt(gap.get('eval_budget_used'))}",
+              f"- {M_L_LABEL}: {fmt(gap.get('M_L'))}",
               f"- Budget-Arm austrainiert: {fmt(main.get('budget_arm_trained_out'))}; „A2 holt noch auf“ ausgelöst: "
               f"{fmt(main.get('training_gap_grows'))} (siehe „Lücke im Treue-Fehler der Trainings-Batches“ unter "
               f"„Kontrollen“); "
@@ -625,8 +701,9 @@ def _endpoints(res: dict | None, crit: list[dict], col: dict) -> list[str]:
               f"{fmt([verdict.LABELS.get(c, c) for c in main.get('refutations_withdrawn_not_trained_out') or []])}, "
               f"Erfüllungen "
               f"{fmt([verdict.LABELS.get(c, c) for c in main.get('fulfilments_withdrawn_not_trained_out') or []])}",
-              f"- r* (kleinster tragender Rang): {fmt(main.get('r_star'))}, unbekannt: {fmt(main.get('r_star_unknown'))}; "
-              f"tragende Ränge: {fmt(main.get('carrying_ranks'))}; gekürzte Ränge: {fmt(main.get('ranks_cut'))}",
+              f"- r* (kleinster tragender Rang): {fmt(main.get('r_star'))}, unbekannt: "
+              f"{fmt(main.get('r_star_unknown'))}{r_star_reason(main)}; tragende Ränge: "
+              f"{fmt(main.get('carrying_ranks'))}{withdrawn_ranks(main)}; gekürzte Ränge: {fmt(main.get('ranks_cut'))}",
               f"- c je Seed (kleinster Rang, der den dichten Block ersetzt): {fmt(few.get('c_per_seed'))}; M_D: "
               f"{fmt(few.get('M_D'))}; verzichtbar {fmt(few.get('dispensable'))}, unersetzlich "
               f"{fmt(few.get('irreplaceable'))}, ersetzbar {fmt(few.get('replaceable'))}",
@@ -785,7 +862,8 @@ def _block_and_neighbors(tab: dict) -> list[str]:
     """"Block und Nachbarn" (docs/praeregistrierung.md, section 6, Nachbarn: "Berichtet für Block
     und Nachbarn"), descriptive: the table ``block_neighbors`` of ``collect``; a seed whose
     numbers are unknown says why.  Below the damages, per seed the neighbour draws without a
-    covered query head, which enter no spread (``n_uncovered_draws`` of ``n_draws``); then the
+    covered query head that reads a dense block (``nb_valid_head``), which enter no spread
+    (``n_uncovered_draws`` of ``n_draws``); then the
     distance R² per logit block, dense blocks and neighbours over the same heads (medians over
     the draws with such a head, ``n``, and the draws left out)."""
     lines = ["### Block und Nachbarn (beschreibend)", ""]
@@ -796,12 +874,13 @@ def _block_and_neighbors(tab: dict) -> list[str]:
     lines += ["Entfernungsschaden (Stufe `none`) und Restschaden je Stufe der dichten Blöcke und der Nachbarziehungen des "
               "Budget-Arms. Attention-KL je Ziehung über die gedeckten Heads der Ziehung wie in E4 (Summe der Änderungen "
               "je Head mit Vorzeichen geteilt durch die Zahl aller Query-Heads), Median [Minimum; Maximum] über die "
-              "Ziehungen mit Wert (n); eine Ziehung, in der kein Query-Head gedeckt ist, geht in keine Spanne ein "
-              "(E4 zählt sie nie; ihre Zahl je Seed steht unter der Tabelle). Next-Token-KL der Schicht: dichte "
-              "Blöcke alle ersetzt (ein Wert), Nachbarn über die voll gedeckten Ziehungen unter den ersten, für die "
-              f"sie gespeichert ist. Anteile an KA(A2) = {fmt(ref.get('KA'))} und KN(A2) = {fmt(ref.get('KN'))} "
-              f"(unveränderter Budget-Arm, Mittel über die Seeds {fmt(ref.get('seeds'))} und die Dokumente); Rest ÷ "
-              "Entfernung nur, wo der Entfernungsschaden über 0,1 % davon liegt (KA "
+              "Ziehungen mit Wert (n); eine Ziehung, in der kein Query-Head gedeckt ist, der einen dichten Block "
+              "liest, geht in keine Spanne ein (E4 zählt sie nie; ihre Zahl je Seed steht unter der Tabelle). "
+              "Next-Token-KL der Schicht: dichte Blöcke alle ersetzt (ein Wert), Nachbarn über die voll gedeckten "
+              f"Ziehungen unter den ersten, für die sie gespeichert ist. Anteile an KA(A2) = {fmt(ref.get('KA'))} und "
+              f"KN(A2) = {fmt(ref.get('KN'))} (unveränderter Budget-Arm, Mittel über die Seeds "
+              f"{fmt(ref.get('seeds'))} und die Dokumente); Rest ÷ Entfernung nur, wo der Entfernungsschaden über "
+              "0,1 % davon liegt (KA "
               f"{fmt((ref.get('floor') or {}).get('KA'))}, der Rauschboden von E4; KN "
               f"{fmt((ref.get('floor') or {}).get('KN'))}). Keine Regel liest diese Zahlen.", ""]
     stages = list(STAGE_HEAD)
@@ -809,8 +888,9 @@ def _block_and_neighbors(tab: dict) -> list[str]:
     for seed, v in seeds.items():
         if v.get("n_draws") is not None and "n_uncovered_draws" in v:
             count = v["n_uncovered_draws"]
-            uncovered.append(f"Seed {seed}: " + ("unbekannt (welche Heads gedeckt sind, fehlt)" if count is None
-                                                 else f"{fmt(count)} von {fmt(v['n_draws'])}"))
+            known = None if count is None else f"{fmt(count)} von {fmt(v['n_draws'])}"
+            uncovered.append(f"Seed {seed}: " + (known or "unbekannt (welche Heads gedeckt sind und einen dichten "
+                                                          "Block lesen, fehlt)"))
         if v["status"] != "known":
             text = "kein dichter Block" if v["status"] == "no_block" else f"unbekannt: {v['reason']}"
             rows.append([seed, text, "–", "–", *["–"] * len(stages)])
@@ -834,8 +914,8 @@ def _block_and_neighbors(tab: dict) -> list[str]:
                         for b in r2["blocks"]]
     lines += table(["Seed", "Maß", "Teil", "Größe", *[STAGE_HEAD[st] for st in stages]], rows, "kein Seed")
     if uncovered:
-        lines += ["Nachbarziehungen ohne gedeckten Query-Head (gehen in keine Spanne ein): " + "; ".join(uncovered)
-                  + ".", ""]
+        lines += ["Nachbarziehungen ohne gedeckten Query-Head, der einen dichten Block liest (gehen in keine Spanne "
+                  "ein): " + "; ".join(uncovered) + ".", ""]
     lines += ["Anteil der Varianz des Logit-Beitrags je Block (`d`: dichte Neuronen bzw. die Nachbarmenge, `s`: die "
               "übrigen, Query-Teil zuerst), den der relative Abstand erklärt (Abstands-R²), dichte Blöcke und Nachbarn "
               "über dieselben Heads: je Ziehung das Mittel über ihre gedeckten Heads, an denen beide einen Wert haben, "
@@ -1054,7 +1134,8 @@ def _calibration_lines(cal: dict) -> list[str]:
     no setting for Arm 1 or the configuration has no cap arm with one seed: "verfehlt" with the
     reasons of ``problems``, section 10: "Gibt es nach Regel 4 weder eine gewählte noch eine
     nächstbeste Einstellung ..., kann Arm 1 nicht laufen, und die Kalibrierung ist verfehlt"), or
-    checked (passed or not, and whether a value lies outside a factor 3).  A calibration that
+    checked (passed or not, and whether a value lies outside a factor 3: "unbekannt" when a value
+    it compares is missing and no known one lies outside).  A calibration that
     failed before any check has no table of values, only the line that no value was checked: a
     run of Arm 1 may exist (it does not count, or the configuration is wrong), so the empty
     table's "nicht gelaufen" would say something false."""
@@ -1069,9 +1150,10 @@ def _calibration_lines(cal: dict) -> list[str]:
         lines = ["**Kalibrierung verfehlt**: " + "; ".join(p.rstrip(".") for p in problems) + ".", ""]
     else:
         outside = cal.get("outside_factor3_values") or []
+        factor3 = cal.get("outside_factor3")
         lines = [f"Kalibrierung bestanden: {fmt(cal['passed'])}; außerhalb eines Faktors 3: "
-                 f"{fmt(cal.get('outside_factor3'))}" + (f" ({', '.join(map(str, outside))})" if outside else "") + ".",
-                 ""]
+                 f"{'unbekannt' if factor3 is None else fmt(factor3)}"
+                 + (f" ({', '.join(map(str, outside))})" if outside else "") + ".", ""]
     if cal.get("arm") is not None:
         lines += [f"Deckel-Arm `{cal['arm']}`, Seed {fmt(cal.get('seed'))}.", ""]
     values = cal.get("values_read") or cal.get("values") or {}
@@ -1188,7 +1270,7 @@ def render(cfg: ExperimentCfg, col: dict, res: dict | None, crit: list[dict], su
     subset of the config's seeds (None: the full report)."""
     lines = [f"# Bericht: {cfg.name}" + ("" if subset is None else f" (Seeds {', '.join(map(str, subset))})"), ""]
     lines += _head(cfg, col, subset)
-    lines += _verdict(cfg, res)
+    lines += _verdict(cfg, res, col)
     lines += _chain(res, col)
     lines += _conditions(res)
     lines += _endpoints(res, crit, col)

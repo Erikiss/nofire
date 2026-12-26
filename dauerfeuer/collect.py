@@ -182,7 +182,8 @@ GAP_WINDOWS = {"gap_75": (0.70, 0.75), "gap_end": (0.95, 1.0)}
 GAP_NAME = "Lücke im Treue-Fehler der Trainings-Batches"
 # arrays of the decomposition NPZ that only the descriptive table "Block und Nachbarn" reads
 # (:meth:`_Collector._descriptive_arrays`)
-DESCRIPTIVE_ARRAYS = ("nb_kl_next_doc", "nb_fully_matched", "blk_r2_dist", "nb_blk_r2_dist", "block_names")
+DESCRIPTIVE_ARRAYS = ("nb_kl_next_doc", "nb_fully_matched", "nb_valid_head", "blk_r2_dist", "nb_blk_r2_dist",
+                      "block_names")
 # a ratio of signed sums is NaN when |denominator| < RATIO_GUARD_REL * sum |terms|, as
 # evaluate.RATIO_GUARD_REL for the block shares of the evaluation JSON
 RATIO_GUARD_REL = 1e-6
@@ -201,14 +202,46 @@ NB_LINKS_REASON = "Nachbarkontrolle des Seeds nicht verwendet: seine starken Lin
 # control (:meth:`_Collector.bundle_neighbors` names the cause as a problem)
 NB_ABSENT_REASON = "Nachbarkontrolle des Budget-Arms nicht im Bündel (der Grund steht bei den Problemen)"
 # why the table "Block und Nachbarn" has no number for a seed of the budget arm none of whose neighbour
-# draws covers a query head (E4 counts no such draw: its sums over the covered heads are empty)
-NB_UNCOVERED_REASON = "in keiner Nachbarziehung des Seeds ist ein Query-Head gedeckt; E4 zählt keine solche Ziehung"
+# draws has a valid query head -- covered and reading a dense block (``nb_valid_head``): E4 counts no
+# such draw, its sums over the covered heads hold only heads where nothing was replaced (W3e B.2)
+NB_UNCOVERED_REASON = ("in keiner Nachbarziehung des Seeds ist ein Query-Head gedeckt, der einen dichten Block liest; "
+                       "E4 zählt keine solche Ziehung")
 # why the parts of that table that are taken over the covered heads of a draw are unknown
 NB_COVERED_MISSING = "welche Heads in den Nachbarziehungen abgedeckt sind, fehlt (nb_covered_head)"
+# why the parts of that table that need to know which draws enter it (a draw with a valid query head) are
+# unknown
+NB_VALID_MISSING = ("welche Heads in den Nachbarziehungen gedeckt sind und einen dichten Block lesen, fehlt "
+                    "(nb_valid_head)")
+# what of that table stays unknown without nb_valid_head in the planned form, in the problem that names it: the
+# part KA and the number of uncovered draws; the next-token KL and the distance R² do not need it
+# (:meth:`_Collector._block_neighbor_table`; review of wave 3e, B-3)
+NB_VALID_UNKNOWN = ("in Block und Nachbarn bleiben damit der Teil KA und die Zahl der Nachbarziehungen ohne gedeckten "
+                    "Query-Head, der einen dichten Block liest, unbekannt (Next-Token-KL und Abstands-R² brauchen es "
+                    "nicht)")
 # the families of the pilot whose next-best setting pilot_choice.json records as "<family>_nearest"
 # when none of their settings holds: the cap families (docs/praeregistrierung.md, section 10, rule 4;
 # gates.choose_family gives them the nearness of rule 4)
 PILOT_NEAREST = ("cap", "alt_cap")
+# the stages whose GPU the report names, in pipeline order (docs/praeregistrierung.md, section 12,
+# "Verteilung auf GPUs": "Jede Ergebnisdatei hält die GPU ihres Prozesses fest, und der Bericht nennt die
+# Typen"; W3d H.1): the baselines, per seed and arm the training (meta.json), the evaluation, the
+# decomposition and the pair check, and the comparison
+GPU_STAGES = ("baselines", "training", "evaluation", "decomposition", "paircheck", "comparison")
+# "Alle Läufe des Hauptrasters samt Baselines laufen auf GPUs eines Typs": every stage but the comparison,
+# which may run on CPU (W3d H.2)
+GPU_GRID_STAGES = GPU_STAGES[:-1]
+GPU_CPU = "CPU"                # the process had no CUDA (provenance ``cuda`` false); counts as a type
+GPU_UNKNOWN = "unbekannt"      # the file records no provenance, or no GPU in it; no type
+# the caveat next to the verdict when the baselines and the runs of the main grid ran on more than one
+# GPU type (section 12: "Laufen Teile des Hauptrasters auf einem anderen Typ, steht das als Vorbehalt
+# neben dem Urteil; das Urteil selbst ändert sich dadurch nicht"); never a failure of the chain
+GPU_CAVEAT = "Messaufbau: Das Hauptraster lief auf mehreren GPU-Typen ({types}). Abschnitt 12 verlangt einen."
+# that caveat when its trigger cannot be checked: a file of the baselines or of a run of the main grid names no
+# GPU (:data:`GPU_UNKNOWN`) and the known types are at most one, so the caveat is not already triggered (section 7:
+# "Lässt sich sein Auslöser nicht prüfen, weil ein Wert fehlt, und tritt er nach den bekannten Werten nicht schon
+# ein, nennt der Bericht ihn als ungeprüft"; review of wave 3e, B-1); next to the verdict, never a chain failure
+GPU_NOT_CHECKED = ("Vorbehalt nicht prüfbar: Ob die Baselines und die Läufe des Hauptrasters alle auf einem GPU-Typ "
+                   "liefen, ist unbekannt ({n} Ergebnisdatei(en) ohne GPU-Angabe).")
 SIDE_PROBLEMS = {
     SIDE_REASONS["unplanned"]: "Der Vergleich F enthält {names}: die Konfiguration plant diesen Seed für den Arm nicht; "
                                "diese Vergleiche fehlen.",
@@ -222,6 +255,21 @@ SIDE_PROBLEMS = {
 
 
 # ============================================================================ plain values
+def gpu_of(obj: dict) -> str:
+    """The GPU type of a result file, from its ``provenance`` (``utils.provenance``, written by
+    ``Session.stamp`` into every result file): :data:`GPU_CPU` where ``cuda`` is false (the
+    process had no CUDA), else ``gpu`` (the name of the process's CUDA device 0, runs of white
+    space as one space); :data:`GPU_UNKNOWN` without a provenance or without a GPU name in it."""
+    prov = obj.get("provenance")
+    if not isinstance(prov, dict):
+        return GPU_UNKNOWN
+    if prov.get("cuda") is False:
+        return GPU_CPU
+    gpu = prov.get("gpu")
+    name = " ".join(gpu.split()) if isinstance(gpu, str) else ""
+    return name or GPU_UNKNOWN
+
+
 def number(x: Any) -> float | None:
     """One JSON value as a float: an int or float (not a bool), or one of the strings
     ``"NaN"``, ``"Infinity"``, ``"-Infinity"`` that ``utils.write_json`` writes for non-finite
@@ -491,6 +539,8 @@ class _Collector:
         self.D, self.T = int(cfg.data.eval_docs), int(cfg.data.seq_len)
         self.inputs: dict[str, str] = {}
         self.stamps: dict[str, dict] = {}        # files whose content entered the bundle
+        # stage -> GPU type -> the result files of that stage computed on it (:meth:`gpu_seen`)
+        self.gpus: dict[str, dict[str, list[str]]] = {stage: {} for stage in GPU_STAGES}
         self.problems: list[str] = []
         self.data_reasons: list[str] = []        # why the data check fails
         self.unchecked_weights: list[str] = []
@@ -612,6 +662,14 @@ class _Collector:
             if rel not in files:
                 files.append(rel)
 
+    def gpu_seen(self, stage: str, path: Path, obj: dict) -> None:
+        """Note the GPU type (:func:`gpu_of`) of the result file ``obj`` (read from ``path``) of
+        ``stage`` (:data:`GPU_STAGES`) for the table ``gpus``."""
+        files = self.gpus[stage].setdefault(gpu_of(obj), [])
+        rel = self.rel(path)
+        if rel not in files:
+            files.append(rel)
+
     def code_agrees(self) -> None:
         """Every result JSON that records the code of a module (``code_sha256``) records the same
         SHA-256 for it.  A disagreement is named under problems with the modules and the files
@@ -646,6 +704,7 @@ class _Collector:
             return
         self.baselines = bj
         self.entered(p.baselines_json, bj)
+        self.gpu_seen("baselines", p.baselines_json, bj)
         got = self.read_npz(p.baselines_npz, ("strong_links_doc_head",), ("surprisal", "prior_entropy"))
         if got is None:
             self.problem(f"{self.rel(p.baselines_npz)} fehlt oder ist unbrauchbar: Linkzahlen und Terzile fehlen.")
@@ -694,8 +753,9 @@ class _Collector:
             diverged = meta.get("diverged") if meta is not None else None
             not_trained = meta.get("not_trained") if meta is not None else None
             if diverged is not None or not_trained is not None:
-                # the training writes the calibration pin into these meta files as well
+                # the training writes the calibration pin into these meta files as well, and its GPU
                 self.not_run_pins[(arm, seed)] = meta.get("calibration_sha256")
+                self.gpu_seen("training", files[0], meta)
             if diverged is not None:
                 step, error = ((diverged.get("step"), diverged.get("error")) if isinstance(diverged, dict)
                                else (None, diverged))
@@ -777,8 +837,11 @@ class _Collector:
             self._links(run, arrays)
         self.entered(files[0], meta)
         self.entered(files[1], ev)
+        self.gpu_seen("training", files[0], meta)
+        self.gpu_seen("evaluation", files[1], ev)
         for path, obj in dec_files:
             self.entered(path, obj)
+            self.gpu_seen("decomposition", path, obj)
         return run
 
     def _readings(self, where: str, ev: dict, arrays: dict) -> dict | None:
@@ -1075,6 +1138,11 @@ class _Collector:
                            some dense block keeps its place, so the next-token KL of the layer is
                            no counterpart of the dense blocks'), NaN for every other draw; None
                            without the arrays in the planned form (``kn_reason`` says why)
+            valid          ``[n_draws, Hq]`` bool, ``nb_valid_head``: the query heads of each draw
+                           that are covered and read at least one dense block (decompose
+                           ``_head_coverage``); a draw without such a head enters no spread of the
+                           table (W3e B.2).  None without the array in that form (``n_draws``
+                           None: without the neighbour draws)
             r2             the distance R² as read: ``names`` (the logit blocks, ``block_names``),
                            ``block`` ``[n_block, Hq]`` (``blk_r2_dist``) and ``draws``
                            ``[n_r2, n_block, Hq]`` (``nb_blk_r2_dist`` of the first ``n_r2 <=
@@ -1090,11 +1158,22 @@ class _Collector:
         intact = float(kn64[stage_names.index("intact")].mean())
         out: dict[str, Any] = {"kn_intact": intact,
                                "kn_block": np.array([float(kn64[stage_names.index(s)].mean()) - intact for s in need]),
-                               "kn_draws": None, "kn_reason": None, "r2": None, "r2_reason": None}
-        missing = [k for k in DESCRIPTIVE_ARRAYS if k not in z]
+                               "kn_draws": None, "kn_reason": None, "valid": None, "r2": None, "r2_reason": None}
+        # nb_valid_head has its own problem: without it only the part KA and the number of uncovered draws are
+        # unknown (review of wave 3e, B-3)
+        missing = [k for k in DESCRIPTIVE_ARRAYS if k not in z and k != "nb_valid_head"]
         if missing:
             self.problem(f"{where}: der Zerlegung fehlen die Felder {', '.join(missing)}; Block und Nachbarn sind dort "
                          "nicht beschrieben (bleiben unbekannt).")
+        valid = z.get("nb_valid_head")
+        if valid is None:
+            self.problem(f"{where}: der Zerlegung fehlt das Feld nb_valid_head; {NB_VALID_UNKNOWN}.")
+        elif n_draws is not None:
+            if valid.dtype != np.bool_ or valid.shape != (n_draws, Hq):
+                self.problem(f"{where}: nb_valid_head der Zerlegung hat nicht die geplante Form [{n_draws}, {Hq}] "
+                             f"(bool); {NB_VALID_UNKNOWN}.")
+            else:
+                out["valid"] = valid.copy()
         nb_next, matched, names = z.get("nb_kl_next_doc"), z.get("nb_fully_matched"), z.get("nb_stage_names")
         if nb_next is None or matched is None or names is None or n_draws is None:
             out["kn_reason"] = "Felder der Nachbarziehungen für die Next-Token-KL fehlen"
@@ -1450,6 +1529,7 @@ class _Collector:
             sub["neighbors"][pair] = [self._neighbor_value(records, f_head, swapped, draws[k], block_record.get(pair))
                                       for k in sorted(draws)]
         self.entered(p.compare_json, cj)
+        self.gpu_seen("comparison", p.compare_json, cj)
         return sub, table
 
     def _neighbor_value(self, records: list, f_head: np.ndarray | None, swapped: dict[int, bool], i: int,
@@ -1671,10 +1751,11 @@ class _Collector:
         ``outside_factor3`` of that experiment's ``report/calibration.json`` when the main grid
         started with this report (:meth:`calibration_pin`: every run records its fingerprint),
         ``passed`` is a yes or no and ``outside_factor3`` a yes or no -- or None in a calibration
-        that has failed (``passed`` False) before any value was checked
-        (``gates.failed_calibration``): whether a value lies outside a factor 3 is then unknown,
-        and ``endpoints`` names that caveat as not checkable (section 7) next to the failed check.
-        None otherwise (the check is then missing)."""
+        that has failed (``passed`` False) and of which it is unknown whether a value lies outside
+        a factor 3: it failed before any value was checked (``gates.failed_calibration``), or a
+        value of its run is missing and no known one lies outside (``gates.calibration_check``,
+        W3e B.3); ``endpoints`` names that caveat as not checkable (section 7) next to the failed
+        check.  None otherwise (the check is then missing)."""
         got = self.main_calibration()
         if got is None:
             return None
@@ -2158,7 +2239,9 @@ class _Collector:
         training_gap   the training gap (None if not computed)
         calibration_pin  :meth:`calibration_pin` (None without ``design.calibration``)
         exploratory    head classes, terciles, documents without overlap
-        provenance     commits, clean tree and times of the files that entered the bundle"""
+        provenance     commits, clean tree and times of the files that entered the bundle
+        gpus           the GPU types of the stages, the caveat of section 12 and whether it could not be
+                       checked (:meth:`_gpu_table`)"""
         cfg = self.cfg
         out: dict[str, Any] = {"runs": {}, "arms": {}, "blocks": {}, "neighbors": {}, "subspace": sub_table,
                                "paircheck": {}, "logit_blocks": {}, "parity": {}, "training_gap": gap,
@@ -2211,6 +2294,7 @@ class _Collector:
         out["paircheck"] = self._paircheck_table()
         out["exploratory"] = self._exploratory(arms)
         out["provenance"] = self._provenance()
+        out["gpus"] = self._gpu_table()          # after the pair checks, which note their GPU when shown
         return out
 
     def _arm_table(self, arm: str, seeds: list[int]) -> dict:
@@ -2311,30 +2395,38 @@ class _Collector:
         ``reason`` (German): the run is unusable or did not run, the primary definition is
         missing, its strong links are not those of baselines.json (:data:`NB_LINKS_REASON`), the
         bundle holds no neighbour control (:data:`NB_ABSENT_REASON`) or no neighbour draw of the
-        seed covers a query head (:data:`NB_UNCOVERED_REASON`, with ``n_draws`` and
-        ``n_uncovered_draws``); an unknown seed has no other numbers.  A known seed has
-        ``n_draws`` (the stored draws) and ``n_uncovered_draws``: the draws whose set of covered
-        query heads ``V_j`` is empty (None without ``nb_covered_head``).  E4 never counts such a
-        draw (its sums over ``V_j`` are 0, no removal above the floor), so it enters no spread of
-        the seed (W3c G.3).  And three parts, each None with ``<part>_reason`` where its arrays
-        are missing or not in the planned form:
+        seed is covered (:data:`NB_UNCOVERED_REASON`, with ``n_draws`` and
+        ``n_uncovered_draws``); an unknown seed has no other numbers.  A draw ``j`` is covered when
+        it has a valid query head, ``nb_valid_head[j].any()`` (:meth:`_descriptive_arrays`: a head
+        that is covered -- every dense block it reads has its set, ``V_j`` -- and reads at least
+        one dense block).  An uncovered draw holds the intact arm's value at every head of
+        ``V_j``, which reads no dense block: E4 never counts it (its sums over ``V_j`` are 0, no
+        removal above the floor), so it enters no spread of the seed (W3c G.3, with the criterion
+        of W3e B.2).  A known seed has ``n_draws`` (the stored draws) and ``n_uncovered_draws``:
+        the uncovered draws (None without ``nb_valid_head``).  And three parts, each None with
+        ``<part>_reason`` where its arrays are missing or not in the planned form:
 
-            KA        per neighbour draw ``j`` with a covered query head, over its covered query
-                      heads ``V_j`` as E4 measures them (sums with sign over ``V_j`` divided by
-                      the number of query heads): ``neighbors`` = ``sum_{V_j} ka_damage_head[j,
-                      stage]``, ``block`` = ``sum_{V_j} ka_dense_head[stage]``, at every stage
-                      (``none``: the removal damage; ``mean`` to ``r8``: the residual damage), as
-                      a share of KA(A2); ``neighbors_ratio`` / ``block_ratio``: residual / removal
-                      at the stages ``mean`` to ``r8``, only for the draws whose removal lies
-                      above the floor (a draw E4 would count for that side).  Each as median,
-                      minimum and maximum over the draws with a finite value and their number
-                      ``n`` (:data:`NB_COVERED_MISSING` without ``nb_covered_head``)
+            KA        per covered neighbour draw ``j``, over its covered query heads ``V_j`` as E4
+                      measures them (sums with sign over ``V_j`` divided by the number of query
+                      heads): ``neighbors`` = ``sum_{V_j} ka_damage_head[j, stage]``, ``block`` =
+                      ``sum_{V_j} ka_dense_head[stage]``, at every stage (``none``: the removal
+                      damage; ``mean`` to ``r8``: the residual damage), as a share of KA(A2);
+                      ``neighbors_ratio`` / ``block_ratio``: residual / removal at the stages
+                      ``mean`` to ``r8``, only for the draws whose removal lies above the floor (a
+                      draw E4 would count for that side).  Each as median, minimum and maximum
+                      over the draws with a finite value and their number ``n``
+                      (:data:`NB_COVERED_MISSING` without ``nb_covered_head``,
+                      :data:`NB_VALID_MISSING` without ``nb_valid_head``: which draws enter is
+                      then unknown)
             KN        the next-token KL of the layer: ``block`` (all dense blocks replaced, one
                       value per stage) and its ``block_ratio`` (where the removal lies above the
                       floor), as shares of KN(A2); ``neighbors`` / ``neighbors_ratio`` as for KA
-                      over the fully matched draws among the first ``n_draws_logits`` that cover
-                      a query head (``n_draws_logits``, ``n_fully_matched``;
-                      :meth:`_descriptive_arrays`; a fully matched draw covers every head)
+                      over the fully matched draws among the first ``n_draws_logits`` that are
+                      covered (``n_draws_logits``, ``n_fully_matched``; :meth:`_descriptive_arrays`).
+                      In a seed with a dense block a fully matched draw is always covered -- every
+                      head that reads a dense block is then valid -- so this part does not need
+                      ``nb_valid_head``; where it is there, the uncovered draws are left out all
+                      the same
             r2_dist   the share of variance of the logit contribution that the relative distance
                       explains, per logit block, block and neighbours over the same heads
                       (:func:`_r2_same_heads`, W3c G.4): per draw ``j`` among the first ones
@@ -2388,16 +2480,19 @@ class _Collector:
                 continue
             nbr, desc = run.dec["neighbors"], run.dec["descriptive"]
             covered = nbr["covered"]                                                   # [n, Hq] or None
+            valid = None if desc is None else desc["valid"]                            # [n, Hq] or None
             n_draws = int(nbr["ka_damage"].shape[0])
-            # a draw whose covered query heads V_j are empty: E4 never counts it, so it enters no spread
-            entered = None if covered is None else covered.any(axis=-1)               # [n]
+            # a draw without a valid query head (covered and reading a dense block) is uncovered: its covered
+            # heads V_j read no dense block and hold the intact arm's value, E4 never counts it, so it enters no
+            # spread (W3e B.2; W3c G.3 took a draw with V_j empty)
+            entered = None if valid is None else valid.any(axis=-1)                   # [n]
             n_uncovered = None if entered is None else int((~entered).sum())
             if n_draws and n_uncovered == n_draws:
                 row.update(reason=NB_UNCOVERED_REASON, n_draws=n_draws, n_uncovered_draws=n_uncovered)
                 continue
             row.update(status="known", n_draws=n_draws, n_uncovered_draws=n_uncovered)
-            if covered is None:
-                row.update(KA=None, KA_reason=NB_COVERED_MISSING)
+            if covered is None or entered is None:
+                row.update(KA=None, KA_reason=NB_COVERED_MISSING if covered is None else NB_VALID_MISSING)
             else:
                 cov = covered[entered][:, None, :]                                     # [n_entered, 1, Hq]
                 Hq = cov.shape[-1]
@@ -2466,6 +2561,7 @@ class _Collector:
                     self.problem(f"{arm}, Seed {seed}: {self.rel(path)} passt nicht ({', '.join(stale)}); nicht gezeigt.")
                     out.setdefault(arm, {})[int(seed)] = {"stale": stale}
                     continue
+                self.gpu_seen("paircheck", path, pj)
                 summary = pj.get("summary") if isinstance(pj.get("summary"), dict) else {}
                 links = pj.get("links") if isinstance(pj.get("links"), dict) else {}
                 out.setdefault(arm, {})[int(seed)] = {
@@ -2597,6 +2693,39 @@ class _Collector:
                 "dirty": any(c.endswith("+dirty") for c in commits), "unknown": unknown,
                 "first_utc": min(times) if times else None, "last_utc": max(times) if times else None,
                 "n_files": len(self.stamps)}
+
+    def _gpu_table(self) -> dict:
+        """The GPU types of the experiment (docs/praeregistrierung.md, section 12, "Verteilung auf
+        GPUs"; W3d H.1 and H.2), from the ``provenance`` of its result files (:func:`gpu_of`):
+
+            stages   {stage: {GPU type: [result files]}} for every stage of :data:`GPU_STAGES`:
+                     ``baselines.json`` when it is used; per seed and arm the ``meta.json`` of
+                     a usable run or of one that records that it did not run (training), the
+                     evaluation JSON and the decomposition JSON of a usable run, and the pair
+                     check where it is shown (it belongs to the run read here); the comparison
+                     JSON when it is used.  GPU types and files sorted
+            types    the GPU types of the baselines and the runs (:data:`GPU_GRID_STAGES`: the
+                     comparison is left out, it may run on CPU), sorted; :data:`GPU_CPU` counts
+                     as a type, :data:`GPU_UNKNOWN` does not
+            caveat   :data:`GPU_CAVEAT` naming these types when the experiment is the main grid
+                     (``design.kind`` main_grid) and there is more than one: a caveat next to the
+                     verdict, never a failure of the chain, and no verdict changes; None
+                     otherwise
+            not_checked
+                     :data:`GPU_NOT_CHECKED` with the number of files of the baselines and the
+                     runs whose GPU is :data:`GPU_UNKNOWN`, when the experiment is the main grid,
+                     there is such a file and the caveat is not already triggered (at most one
+                     known type): section 7, "Lässt sich sein Auslöser nicht prüfen, weil ein
+                     Wert fehlt, und tritt er nach den bekannten Werten nicht schon ein, nennt der
+                     Bericht ihn als ungeprüft" (review of wave 3e, B-1); None otherwise"""
+        stages = {stage: {gpu: sorted(files) for gpu, files in sorted(self.gpus[stage].items())}
+                  for stage in GPU_STAGES}
+        types = sorted({gpu for stage in GPU_GRID_STAGES for gpu in self.gpus[stage] if gpu != GPU_UNKNOWN})
+        main_grid = self.cfg.design.kind == "main_grid"
+        caveat = GPU_CAVEAT.format(types=", ".join(types)) if main_grid and len(types) > 1 else None
+        unknown = sum(len(self.gpus[stage].get(GPU_UNKNOWN, [])) for stage in GPU_GRID_STAGES)
+        not_checked = GPU_NOT_CHECKED.format(n=unknown) if main_grid and unknown and caveat is None else None
+        return {"stages": stages, "types": types, "caveat": caveat, "not_checked": not_checked}
 
 
 def _value(obj: dict, *path: str) -> float:

@@ -2600,13 +2600,15 @@ def test_in_a_calibration_run_only_the_cap_family_takes_the_nearest_setting_with
     assert train._accepted_blockers(settings, True) == [NO_BUDGET, _line("cap_nearest", ["LIN", "A2"])]
 
 
-def test_a_calibration_whose_pilot_delivered_no_cap_setting_stays_pending(tmp_path, tiny_neox):
+def test_a_calibration_whose_pilot_delivered_no_cap_setting_has_failed(tmp_path, tiny_neox):
     """No cap setting at all -- neither a chosen nor a nearest one (no setting of the grid with a
     known nearness, e.g. every one diverged): Arm 1 has no setting to run with, so the
-    calibration stays pending ("Solange ... der Lauf von Arm 1 fehlt, steht die Kalibrierung
-    aus"): training and the CLI refuse, also with the blockers accepted, and nothing is
-    written.  The same choice in a config that is not a calibration run trains on the config's
-    base values once the blockers are accepted (``unchosen``)."""
+    calibration has failed ("Gibt es nach Regel 4 weder eine gewählte noch eine nächstbeste
+    Einstellung ..., kann Arm 1 nicht laufen, und die Kalibrierung ist verfehlt"; W3e B.4, it
+    used to say that it stays pending): training and the CLI refuse, also with the blockers
+    accepted, say that it has failed, and nothing is written.  The same choice in a config that
+    is not a calibration run trains on the config's base values once the blockers are accepted
+    (``unchosen``)."""
     from dauerfeuer import cli
 
     sess = _calibration_session(tmp_path, tiny_neox)
@@ -2616,14 +2618,17 @@ def test_a_calibration_whose_pilot_delivered_no_cap_setting_stays_pending(tmp_pa
     for accept in (False, True):
         with pytest.raises(RuntimeError, match=r"cal is a calibration run \(design.reference\), and its pilot .* chose "
                                                r"no setting for the arms \['A1'\] and has no nearest setting for them "
-                                               r"either .*the calibration stays pending"):
+                                               r"either .*the calibration has failed \(section 10, \"Kalibrierung\"\); "
+                                               r"its report \(dauerfeuer report\) records it as failed, with the "
+                                               r"reason$"):
             train.run_training(sess, accept_blockers=accept)
     assert not any(sess.paths.root.glob("seed*"))
     for accept in ([], ["--accept-pilot-blockers"]):
         args = cli.build_parser().parse_args(["run-all", "--config", "c.yaml", "--out", str(tmp_path), *accept])
         with pytest.raises(SystemExit, match=r"has no cap setting, neither a chosen nor a nearest one .*the "
-                                             r"calibration stays pending.*also not with --accept-pilot-blockers; "
-                                             r"`dauerfeuer report --config c.yaml"):
+                                             r"calibration has failed.*also not with --accept-pilot-blockers; "
+                                             r"`dauerfeuer report --config c.yaml .*` records the failed "
+                                             r"calibration$"):
             cli.check_pilot_choice(sess.cfg, args)
     other = _pilot_session(tmp_path / "other", design=DesignCfg(cap="A1"), arms=[ArmSpec(name="A1", rate_cap=0.2)])
     _write_choice(other, {"cap": None, "cap_nearest": None}, [NO_CAP], {"cap": "A1", "budget": None})
@@ -2833,7 +2838,7 @@ def test_a_switch_of_the_decision_rule_is_recorded_like_a_cut_and_refused_after_
 
 def test_a_refused_cut_names_the_cut_list_of_section_12(tmp_path):
     """W3b P2.4: the refusal of a plan of the main grid that section 12 does not allow names the
-    rule as it now stands: cuts only above 48 A100 hours, then the ranks 2 and 4 (A4r2, A4r4, K2,
+    rule as it now stands: cuts only above 48 hours on the GPU of the main grid, then the ranks 2 and 4 (A4r2, A4r4, K2,
     K4); never A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8, LIN, A1c5 or A2c5.  (Which plans are
     refused is ``endpoints.cuts_not_allowed``: here K0, which section 12 never cuts.)"""
     from dauerfeuer.session import open_session
@@ -2859,7 +2864,8 @@ def test_a_refused_cut_names_the_cut_list_of_section_12(tmp_path):
                               design=dataclasses.replace(cfg.design, capacity=capacity))
     cut.validate()
     with pytest.raises(RuntimeError, match=r"section 12 allows, so it is not recorded: .*capacity\[0\].*" + re.escape(
-            ". Section 12 cuts only when the projection is above 48 A100 hours, and then the ranks 2 and 4 (A4r2, "
+            ". Section 12 cuts only when the projection is above 48 hours on the GPU of the main grid, and then the "
+            "ranks 2 and 4 (A4r2, "
             "A4r4, K2, K4); it never cuts A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8, LIN, A1c5 or A2c5")):
         open_session(cut, tmp_path, need_model=False, need_pool=False)
 

@@ -581,15 +581,17 @@ def _refuse_failed_calibration(sess: Session, settings: dict) -> None:
     cap held at no setting, with the nearest one.  An arm of such an experiment for which the
     pilot delivered neither (``settings["unchosen"]``: no setting of the grid has a known
     nearness, e.g. every one diverged) has no setting to run with: ``RuntimeError``, which no
-    decision on the blockers lifts.  The calibration then stays pending ("Solange ... der Lauf von
-    Arm 1 fehlt, steht die Kalibrierung aus")."""
+    decision on the blockers lifts.  The calibration has then failed (section 10: "Gibt es nach
+    Regel 4 weder eine gewählte noch eine nächstbeste Einstellung ..., kann Arm 1 nicht laufen,
+    und die Kalibrierung ist verfehlt")."""
     if sess.cfg.design.reference and settings.get("unchosen"):
         raise RuntimeError(f"{sess.cfg.name} is a calibration run (design.reference), and its pilot "
                            f"({settings['file']}) chose no setting for the arms {settings['unchosen']} and has no "
                            "nearest setting for them either (cap_nearest: no setting of the grid delivered a known "
                            "nearness to holding the cap, docs/praeregistrierung.md, section 10, rule 4): Arm 1 has no "
-                           "setting to run with, also not with --accept-pilot-blockers, so the calibration stays "
-                           "pending (section 10, \"Kalibrierung\"); its report (dauerfeuer report) records it")
+                           "setting to run with, also not with --accept-pilot-blockers, so the calibration has "
+                           "failed (section 10, \"Kalibrierung\"); its report (dauerfeuer report) records it as "
+                           "failed, with the reason")
 
 
 def _accepted_blockers(settings: dict, accept_blockers: bool) -> list[str]:

@@ -27,6 +27,7 @@ import pytest
 import yaml
 
 import test_collect as TC
+import test_endpoints_e1_e2_e4 as E
 import test_endpoints_robust as R
 import test_endpoints_rule_variants_gates as T
 from dauerfeuer import collect, endpoints, gates, pins, report, verdict
@@ -1658,7 +1659,7 @@ def test_the_budget_parity_on_the_evaluation_documents_is_named(yes_world):
     assert planted.shape == (3, 2) and planted.min() >= 0.99 and planted.max() <= 1.01
     gap = w.summary["analysis"]["main"]["gap"]
     assert (gap["eval_ratio_ok"], gap["eval_budget_used"]) == (True, True)
-    line = [x for x in section(w.text, 5).splitlines() if x.startswith("- M* (Maße mit belegter Lücke): ")]
+    line = [x for x in section(w.text, 5).splitlines() if x.startswith(f"- {report.m_star_label({})}: ")]
     assert len(line) == 1 and line[0].endswith(
         "; auf den Auswertungsdokumenten höchstens 105 % der aktiven Neuronen des Deckel-Arms (für „erfüllt“): ja, "
         "mindestens 95 % (für „widerlegt“): ja"), line
@@ -1731,9 +1732,12 @@ def test_block_and_neighbours_are_reported_per_seed(tmp_path):
                 assert row(rows, seed, m, label, f"Anteil an {m}(A2)")[4:] == [cell(v[m][who][st]) for st in stages]
                 assert row(rows, seed, m, label, "Rest ÷ Entfernung")[5:] == [cell(v[m][f"{who}_ratio"][st])
                                                                                for st in stages[1:]]
-    # every draw covers a head (W3c G.3): none left out, counted per seed with neighbour draws
-    assert ("Nachbarziehungen ohne gedeckten Query-Head (gehen in keine Spanne ein): Seed 0: 0 von 40; Seed 2: 0 von "
-            "40.") in part.splitlines()
+    # every draw has a covered head that reads a dense block (W3c G.3, W3e B.2): none left out, counted per seed
+    # with neighbour draws
+    assert ("Nachbarziehungen ohne gedeckten Query-Head, der einen dichten Block liest (gehen in keine Spanne ein): "
+            "Seed 0: 0 von 40; Seed 2: 0 von 40.") in part.splitlines()
+    assert ("eine Ziehung, in der kein Query-Head gedeckt ist, der einen dichten Block liest, geht in keine Spanne ein "
+            "(E4 zählt sie nie; ihre Zahl je Seed steht unter der Tabelle).") in part
     # the distance R² per block, block and neighbours over the same heads of each draw (W3c G.4; the medians
     # of test_collect's planted world): ss has no block value at head 1, so the draws 1, 5, 9 (head 0
     # uncovered) are left out and its neighbours count head 0 alone (0,254; over every head it was 0,261)
@@ -1748,14 +1752,15 @@ def test_block_and_neighbours_are_reported_per_seed(tmp_path):
 
 def test_block_and_neighbours_name_the_draws_without_a_covered_head(tmp_path):
     """W3c G.3 and G.4 in the report (test_collect's :func:`uncovered_table`): per seed the draws
-    that cover no query head next to the stored draws (unknown where the covered heads are
-    missing); a seed none of whose draws covers a head says "unbekannt" with that reason; the
-    spreads of seed 0 come from its one covered draw; its distance R² over the same heads, with
-    the draw left out counted."""
+    without a covered query head that reads a dense block (W3e B.2) next to the stored draws
+    (unknown where the covered heads are missing); a seed none of whose draws has one says
+    "unbekannt" with that reason; the spreads of seed 0 come from its one covered draw; its
+    distance R² over the same heads, with the draw left out counted."""
     lines = report._block_and_neighbors(TC.uncovered_table(tmp_path))
     text = "\n".join(lines)
-    assert ("Nachbarziehungen ohne gedeckten Query-Head (gehen in keine Spanne ein): Seed 0: 2 von 3; Seed 1: 2 von 2; "
-            "Seed 2: unbekannt (welche Heads gedeckt sind, fehlt).") in lines
+    assert ("Nachbarziehungen ohne gedeckten Query-Head, der einen dichten Block liest (gehen in keine Spanne ein): "
+            "Seed 0: 2 von 3; Seed 1: 2 von 2; Seed 2: unbekannt (welche Heads gedeckt sind und einen dichten Block "
+            "lesen, fehlt).") in lines
     rows = table_of(text, "Seed", "Maß", "Teil", "Größe")
     assert row(rows, "1") == ["1", f"unbekannt: {collect.NB_UNCOVERED_REASON}", "–", "–", *["–"] * 6]
     assert row(rows, "0", "KA", "Nachbarn", "Anteil an KA(A2)")[4:6] == ["0,15 [0,15; 0,15] (n = 1)",
@@ -1943,3 +1948,331 @@ def test_the_files_of_the_real_stages_load(tmp_path, arch, tiny_neox, tiny_qwen,
     sections_in_order(text)
     assert "**Urteil: nicht entscheidbar**" in text
     assert report.run_report(cfg, tmp_path) == {**out, "skipped": True}
+
+
+# =========================================================================== wave 3e: GPU types (W3d H)
+RECHNER = ("Rechner: der GPU-Typ jeder Ergebnisdatei je Stufe, aus ihrer Provenienz (`provenance.gpu`; „CPU“: der "
+           "Prozess hatte kein CUDA; „unbekannt“: die Datei nennt keine GPU), als Zahl der Dateien. Abschnitt 12 "
+           "verlangt für die Baselines und die Läufe des Hauptrasters einen Typ; der Vergleich F zählt dafür nicht.")
+GPU_CAVEAT = ("Messaufbau: Das Hauptraster lief auf mehreren GPU-Typen (NVIDIA A100-SXM4-80GB, NVIDIA H100 80GB HBM3). "
+              "Abschnitt 12 verlangt einen.")
+TRIGGERED = "Ausgelöste vorab festgelegte Vorbehalte (sie ändern das Urteil nicht):"
+NOT_CHECKED = "Nicht prüfbare Vorbehalte:"
+
+
+def gpu_not_checked(n: int) -> str:
+    """The line of section 2 when the GPU caveat of section 12 cannot be checked: ``n`` files of
+    the baselines and the runs of the main grid name no GPU (review of wave 3e, B-1)."""
+    return (f"- Vorbehalt nicht prüfbar: Ob die Baselines und die Läufe des Hauptrasters alle auf einem GPU-Typ "
+            f"liefen, ist unbekannt ({n} Ergebnisdatei(en) ohne GPU-Angabe).")
+
+
+def _gpu_report(root: Path, pick) -> types.SimpleNamespace:
+    """The report of test_collect's planted main grid (12 documents, bootstrap 200 / 100) whose
+    result files record the GPU ``pick(stage, arm, seed)`` (``TC.plant_gpu``; None: the
+    provenance names no GPU, as the planted files do)."""
+    cfg = TC.syn_cfg()
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 200, 100
+    syn = TC.write_world(root, cfg)
+    files = TC.gpu_files(syn)
+    if pick is not None:
+        for stage, items in files.items():
+            for arm, seed, path in items:
+                TC.plant_gpu(syn, path, pick(stage, arm, seed))
+    out = report.run_report(cfg, root)
+    rdir = Path(out["report_dir"])
+    return types.SimpleNamespace(syn=syn, files=files, out=out, summary=read(rdir / "summary.json"),
+                                 text=(rdir / "bericht.md").read_text(encoding="utf-8"))
+
+
+def _without_gpus(text: str) -> list[str]:
+    """The lines of a report without the table "Rechner" (its sentence, the table and the blank
+    lines around it), without the GPU caveat next to the verdict and without the line that names
+    it as not checkable (:func:`gpu_not_checked`)."""
+    lines = text.splitlines()
+    at = lines.index(RECHNER)
+    assert lines[at + 1] == "" and lines[at + 2].startswith("| Stufe | ") and lines[at + 3].startswith("|---|")
+    end = at + 4
+    while end < len(lines) and lines[end].startswith("| "):
+        end += 1
+    assert lines[end] == ""
+    lines = lines[:at] + lines[end + 1:]
+    if f"- {GPU_CAVEAT}" in lines:
+        i = lines.index(f"- {GPU_CAVEAT}")
+        if lines[i - 2] == TRIGGERED and lines[i + 1] == "":       # the only caveat: its heading goes with it
+            lines[i - 2:i + 2] = ["Kein vorab festgelegter Vorbehalt ist ausgelöst.", ""]
+        else:
+            del lines[i]
+    unchecked = [i for i, line in enumerate(lines) if line.startswith(gpu_not_checked(0).split(" (")[0] + " (")]
+    assert len(unchecked) <= 1, unchecked
+    for i in unchecked:
+        if lines[i - 2] == NOT_CHECKED and lines[i + 1] == "":     # the only one: its heading goes with it
+            del lines[i - 2:i + 2]
+        else:
+            del lines[i]
+    return lines
+
+
+def test_the_report_names_the_gpu_types_and_the_caveat_of_section_12(tmp_path):
+    """W3d H.2 (section 12: "Jede Ergebnisdatei hält die GPU ihres Prozesses fest, und der Bericht
+    nennt die Typen. Laufen Teile des Hauptrasters auf einem anderen Typ, steht das als Vorbehalt
+    neben dem Urteil; das Urteil selbst ändert sich dadurch nicht"), known answers: the training
+    of seed 2 (every arm) ran on a second type.  Section 3 has the table "Rechner" (stage x GPU
+    type, number of result files), section 2 the caveat next to the verdict, after the caveats of
+    the rule; it is no failure of the chain, and the verdict, the analysis, the problems, every
+    other table of summary.json and every other line of the report are those of the same world
+    on one type."""
+    def pick(stage, arm, seed):
+        return TC.GPU_B if stage == "training" and seed == 2 else TC.GPU_A
+    two = _gpu_report(tmp_path / "two", pick)
+    one = _gpu_report(tmp_path / "one", lambda *_: TC.GPU_A)
+    cfg = two.syn.cfg
+    n_runs = sum(len(cfg.arm_seeds(a.name)) for a in cfg.arms)
+    n_seed2 = sum(2 in cfg.arm_seeds(a.name) for a in cfg.arms)
+    rows = table_of(section(two.text, 3), "Stufe", TC.GPU_A, TC.GPU_B)
+    assert rows == [["Baselines", "1", "0"], ["Training", str(n_runs - n_seed2), str(n_seed2)],
+                    ["Auswertung", str(n_runs), "0"], ["Zerlegung", "9", "0"], ["Paar oder Gleichlauf", "6", "0"],
+                    ["Vergleich F", "1", "0"]]
+    assert RECHNER in section(two.text, 3).splitlines()
+    assert table_of(section(one.text, 3), "Stufe", TC.GPU_A) == [
+        ["Baselines", "1"], ["Training", str(n_runs)], ["Auswertung", str(n_runs)], ["Zerlegung", "9"],
+        ["Paar oder Gleichlauf", "6"], ["Vergleich F", "1"]]
+    verdict_part = section(two.text, 2).splitlines()
+    assert f"- {GPU_CAVEAT}" in verdict_part
+    assert verdict_part.index(TRIGGERED) < verdict_part.index(f"- {GPU_CAVEAT}")
+    assert two.summary["tables"]["gpus"]["caveat"] == GPU_CAVEAT
+    assert GPU_CAVEAT not in one.text and one.summary["tables"]["gpus"]["caveat"] is None
+    # nothing else changes: not the verdict, not the chain, not the analysis, not another line
+    assert two.out["verdict"] == one.out["verdict"]
+    assert two.summary["analysis"] == one.summary["analysis"]
+    assert two.summary["problems"] == one.summary["problems"]
+    assert {k: v for k, v in two.summary["tables"].items() if k != "gpus"} == \
+        {k: v for k, v in one.summary["tables"].items() if k != "gpus"}
+    assert _without_gpus(two.text) == _without_gpus(one.text)
+    checks = table_of(section(two.text, 3), "Prüfung", "Zustand")
+    assert [r[1] for r in checks] == [r[1] for r in table_of(section(one.text, 3), "Prüfung", "Zustand")]
+
+
+def test_the_report_names_cpu_and_files_without_a_gpu(tmp_path):
+    """W3d H.2: a file without provenance counts as "unbekannt" (the last column; no type, no
+    caveat), the comparison on CPU leaves the main grid on one type; with the planted provenance,
+    which names no GPU, the table has the column "unbekannt" alone.  In both, a file of the main
+    grid names no GPU and at most one type is known, so whether the caveat of section 12 holds is
+    unknown and section 2 names it as not checkable, with the number of such files (section 7;
+    review of wave 3e, B-1).  Every other line of the report is that of the world on one type."""
+    def pick(stage, arm, seed):
+        if stage == "comparison":
+            return None
+        return False if (stage, arm, seed) == ("decomposition", "A2", 1) else TC.GPU_A
+    mixed = _gpu_report(tmp_path / "mixed", pick)
+    rows = table_of(section(mixed.text, 3), "Stufe", "CPU", TC.GPU_A, "unbekannt")
+    assert row(rows, "Zerlegung") == ["Zerlegung", "0", "8", "1"]
+    assert row(rows, "Vergleich F") == ["Vergleich F", "1", "0", "0"]
+    assert row(rows, "Baselines") == ["Baselines", "0", "1", "0"]
+    assert "Messaufbau" not in mixed.text and mixed.summary["tables"]["gpus"]["types"] == [TC.GPU_A]
+    plain = _gpu_report(tmp_path / "plain", None)
+    assert [r[0] for r in table_of(section(plain.text, 3), "Stufe", "unbekannt")] == [
+        "Baselines", "Training", "Auswertung", "Zerlegung", "Paar oder Gleichlauf", "Vergleich F"]
+    assert "Messaufbau" not in plain.text
+    n_grid = sum(len(plain.files[stage]) for stage in collect.GPU_GRID_STAGES)
+    for rep_, n in ((mixed, 1), (plain, n_grid)):
+        part = section(rep_.text, 2).splitlines()
+        assert part.index(NOT_CHECKED) < part.index(gpu_not_checked(n)) and part[part.index(gpu_not_checked(n)) + 1] == ""
+        assert rep_.summary["tables"]["gpus"]["not_checked"] == gpu_not_checked(n)[2:]
+    one = _gpu_report(tmp_path / "one", lambda *_: TC.GPU_A)
+    assert one.summary["tables"]["gpus"]["not_checked"] is None and "GPU-Angabe" not in one.text
+    assert _without_gpus(plain.text) == _without_gpus(one.text)
+    # the file without provenance has no commit either, which the head says (as before)
+    n_files = mixed.summary["tables"]["provenance"]["n_files"]
+    unknown = f"- Code: für 1 von {n_files} Ergebnisdatei(en) ist der Commit unbekannt"
+    lines = _without_gpus(mixed.text)
+    assert lines.count(unknown) == 1 and unknown not in one.text
+    lines.remove(unknown)
+    assert lines == _without_gpus(one.text)
+    assert mixed.summary["analysis"] == plain.summary["analysis"] == one.summary["analysis"]
+
+
+def test_the_report_names_the_gpu_caveat_it_cannot_check(tmp_path):
+    """Review of wave 3e, B-1 (section 7: "Lässt sich sein Auslöser nicht prüfen, weil ein Wert
+    fehlt, und tritt er nach den bekannten Werten nicht schon ein, nennt der Bericht ihn als
+    ungeprüft"), known answers: ``baselines.json`` has no provenance, every other file ran on one
+    type.  The known types do not trigger the caveat of section 12, but whether the baselines ran
+    on the type of the runs is unknown: section 2 names the caveat under "Nicht prüfbare
+    Vorbehalte" (the last line there) and says, as for the world on one type, which caveats are
+    triggered.  Nothing else changes -- not the verdict, not the analysis, not another line but
+    the commit of the baselines, which is unknown too."""
+    nogpu = _gpu_report(tmp_path / "nogpu", lambda stage, arm, seed: False if stage == "baselines" else TC.GPU_A)
+    one = _gpu_report(tmp_path / "one", lambda *_: TC.GPU_A)
+    gpus = nogpu.summary["tables"]["gpus"]
+    assert (gpus["types"], gpus["caveat"], gpus["not_checked"]) == ([TC.GPU_A], None, gpu_not_checked(1)[2:])
+    part = section(nogpu.text, 2).splitlines()
+    at = part.index(gpu_not_checked(1))
+    assert part.index(NOT_CHECKED) < at and part[at + 1] == ""
+    assert "Messaufbau" not in nogpu.text and "GPU-Angabe" not in one.text
+    triggered = [line for line in section(one.text, 2).splitlines() if line == TRIGGERED or
+                 line == "Kein vorab festgelegter Vorbehalt ist ausgelöst."]
+    assert triggered and [line for line in part if line in triggered] == triggered
+    assert nogpu.out["verdict"] == one.out["verdict"]
+    assert nogpu.summary["analysis"] == one.summary["analysis"]
+    lines, base = _without_gpus(nogpu.text), _without_gpus(one.text)
+    extra = [line for line in lines if line not in base]
+    n_files = nogpu.summary["tables"]["provenance"]["n_files"]
+    assert extra == [f"- Code: für 1 von {n_files} Ergebnisdatei(en) ist der Commit unbekannt"], extra
+    lines.remove(extra[0])
+    assert lines == base
+
+
+def test_the_machines_table_of_a_report_without_the_rule(tmp_path):
+    """The table "Rechner" stands in section 3 also when there is no measuring chain (a design
+    without a budget arm): the files that were read; without any, "keine Ergebnisdatei gelesen"."""
+    cfg = TC.syn_cfg(only_cap=True)
+    syn = TC.Synthetic(tmp_path, cfg, TC.planted_truth())
+    for seed in cfg.arm_seeds("A1"):
+        syn.write_run("A1", seed)
+    syn.write_baselines()
+    syn.write_selfcheck()
+    for seed in cfg.arm_seeds("A1"):
+        TC.plant_gpu(syn, syn.paths.eval_json(seed, "A1"), None if seed == 1 else TC.GPU_A)
+    text = (Path(report.run_report(cfg, tmp_path)["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    three = section(text, 3)
+    assert "nicht gelaufen: ohne Auswertung nach der Regel gibt es keine Messkette" in three
+    assert table_of(three, "Stufe", "CPU", TC.GPU_A, "unbekannt") == [
+        ["Baselines", "0", "0", "1"], ["Training", "0", "0", "3"], ["Auswertung", "1", "2", "0"],
+        ["Zerlegung", "0", "0", "0"], ["Paar oder Gleichlauf", "0", "0", "0"], ["Vergleich F", "0", "0", "0"]]
+    assert "Messaufbau" not in text and "GPU-Angabe" not in text     # not the main grid: no caveat
+    empty = report._machines({"tables": {"gpus": {"stages": {s: {} for s in collect.GPU_STAGES}, "types": [],
+                                                    "caveat": None, "not_checked": None}}})
+    assert empty == [RECHNER, "", *report.not_run("keine Ergebnisdatei gelesen")]
+
+
+# =========================================================================== wave 3e: calibration, r*
+def test_a_calibration_with_a_missing_value_has_its_factor_3_unknown(tmp_path):
+    """W3e B.3 (section 7: "Lässt sich sein Auslöser nicht prüfen, weil ein Wert fehlt, ..., nennt
+    der Bericht ihn als ungeprüft"): the run of Arm 1 of the calibration has no n80 (its
+    evaluation records none).  The check of n80 fails, so the calibration has failed; whether a
+    value lies outside a factor 3 is unknown -- the known values lie inside -- so
+    ``calibration.json`` says None (it used to say False, "no value outside"), section 10 says
+    "unbekannt", and the main grid that started with it has a failed calibration in its chain and
+    names the caveat on the factor 3 as not checkable instead of dropping it."""
+    truth = TC.planted_truth()
+    main = TC.syn_cfg()
+    main.eval.bootstrap_reps, main.eval.bootstrap_reps_median = 200, 100
+    cal = TC.syn_cfg("calib", seeds=(0,), only_cap=True, reference=dict(gates.TABLE7),
+                     pilot=PilotCfg(seed=100, steps=10))
+    syn = TC.Synthetic(tmp_path, cal, truth)
+    syn.write_run("A1", 0)
+    syn.write_baselines()
+    syn.write_selfcheck()
+    _put(RunPaths.make(tmp_path, "calib").pilot_choice_json, _pilot_choice())
+    ev = read(syn.paths.eval_json(0, "A1"))
+    del ev["credit"]["n80_pos_median"]
+    syn.put_json(syn.paths.eval_json(0, "A1"), ev)
+    out = report.run_report(cal, tmp_path)
+    cj = read(Path(out["report_dir"]) / "calibration.json")
+    assert (cj["passed"], cj["outside_factor3"], cj["outside_factor3_values"], cj["pending"], cj["missing"]) == (
+        False, None, [], [], ["n80"])
+    assert cj["checks"] == {"KN": True, "KA": True, "n80": False, "cancellation": True, "cap_holds": True,
+                            "scale": True}
+    line = "Kalibrierung bestanden: nein; außerhalb eines Faktors 3: unbekannt."
+    assert line in section((Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8"), 10).splitlines()
+
+    started = TC.Synthetic(tmp_path, main, truth).write(calibration=False)
+    assert started.cal_fp == pins.calibration_fingerprint(cj)
+    res = report.run_report(main, tmp_path)
+    s = read(Path(res["report_dir"]) / "summary.json")
+    assert s["analysis"]["chain"]["calibration"] == "fail"
+    assert {k: s["analysis"]["chain_details"]["calibration"][k] for k in ("passed", "outside_factor3")} == \
+        {"passed": False, "outside_factor3": None}
+    factor3 = [c for c in s["analysis"]["caveats_not_checked"] if "außerhalb eines Faktors 3" in c]
+    assert len(factor3) == 1 and factor3[0].startswith("Vorbehalt nicht prüfbar")
+    assert not any("Tabelle 7" in c for c in s["analysis"]["notes"])        # not triggered: unknown
+    main_text = (Path(res["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    assert line in section(main_text, 10).splitlines() and f"- {factor3[0]}" in main_text.splitlines()
+
+
+M_STAR_LINE = "- M* (Maße mit belegter, relevanter Lücke, l_m ≥ 0,10; leer, solange E2 nicht erfüllt ist): "
+M_L_LINE = ("- M_L (Maße mit belegter Lücke, ohne die weiteren Bedingungen von E2; gegen ihre Lücken messen E1 „klein“, "
+            "E4 „verzichtbar“ und M_D den Schaden beim Entfernen des Blocks): ")
+
+
+def test_the_report_names_m_star_and_m_l_apart():
+    """Review of wave 3e, B-2 (wave 3e A.2: E1 "klein", E4 "verzichtbar" and M_D measure the
+    removal damage against the gaps of M_L, the measures whose gap is shown by the test E2 applies
+    to it, whatever the state of E2; M* stays the set of E2, empty unless E2 is met), known
+    answers: in the world of test_endpoints_e1_e2_e4 in which E2 fails only by the budget parity on
+    the evaluation documents (A2 at 110 % of A1's active neurons) and the block's removal costs at
+    least half of each gap, M* is empty and M_L is KA and KN, against which M_D holds both and E4
+    "verzichtbar" is not refuted.  Section 5 labels M* as the measures with a shown, relevant gap,
+    empty while E2 is not met, and names M_L with what it is read for; in the clear "Ja" world both
+    hold KA and KN, and with the switch ``sesoi: wortlaut`` the label of M* says l_m ≥ 0,10 is
+    dropped."""
+    name = "a2_half_the_gap_e2_fails_by_parity"
+    res = E.result(name)
+    gap, few = res["main"]["gap"], res["main"]["few_components"]
+    assert (gap["M_star"], gap["M_L"], few["M_D"]) == ([], ["KA", "KN"], ["KA", "KN"]), (gap, few)
+    assert res["conditions"]["gap"] == "unclear" and res["conditions"]["few_components"] == "pass", res["conditions"]
+    lines = report._endpoints(res, [], {"bundle": E.bundle(name)})
+    stars = [ln for ln in lines if ln.startswith("- M* (")]
+    assert len(stars) == 1 and stars[0].startswith(M_STAR_LINE + "[]; belegt negative Lücke: []; "), stars
+    at = lines.index(stars[0])
+    assert lines[at + 1] == M_L_LINE + "[KA; KN]", lines[at + 1]
+    assert any(ln.startswith("- c je Seed") and "M_D: [KA; KN]; verzichtbar nein" in ln for ln in lines), lines
+    yes = T.analyse(T.make_bundle())
+    assert (yes["verdict"], yes["main"]["gap"]["M_star"], yes["main"]["gap"]["M_L"]) == ("ja", ["KA", "KN"], ["KA", "KN"])
+    lines = report._endpoints(yes, [], {"bundle": T.make_bundle()})
+    assert [ln for ln in lines if ln.startswith(("- M* (", "- M_L ("))] == [
+        lines[lines.index(M_L_LINE + "[KA; KN]") - 1], M_L_LINE + "[KA; KN]"]
+    assert lines[lines.index(M_L_LINE + "[KA; KN]") - 1].startswith(M_STAR_LINE + "[KA; KN]; ")
+    assert report.m_star_label({"rule": dict(endpoints.RULE_DEFAULTS, sesoi="wortlaut")}) == (
+        "M* (Maße mit belegter Lücke, ohne l_m ≥ 0,10 nach dem Schalter `sesoi: wortlaut`; leer, solange E2 nicht "
+        "erfüllt ist)")
+    assert report.m_star_label({}) == report.m_star_label({"rule": endpoints.RULE_DEFAULTS}) == M_STAR_LINE[2:-2]
+
+
+def _r_star_line(res: dict, bundle: dict) -> str:
+    lines = report._endpoints(res, [], {"bundle": bundle})
+    hits = [ln for ln in lines if ln.startswith("- r* (kleinster tragender Rang): ")]
+    assert len(hits) == 1
+    return hits[0]
+
+
+def _without_rank_0(b):
+    b["arms"].pop("A3")
+    b["chain"]["cap"].pop("A3")
+
+
+@pytest.mark.parametrize("world, line", [
+    # A2 trained out, every rank carries: r* = 0, no reason, nothing withdrawn
+    ("ja", "- r* (kleinster tragender Rang): 0, unbekannt: nein; tragende Ränge: [0; 1; 2; 4; 8]; gekürzte Ränge: []"),
+    # rank 0 (A3) delivered nothing, ranks 1 to 8 carry (test_endpoints_robust F4)
+    ("smaller_rank", "- r* (kleinster tragender Rang): –, unbekannt: ja, weil ein kleinerer Rang fehlt (weder "
+                     "gelaufen und auswertbar noch nach Abschnitt 12 gekürzt); tragende Ränge: [1; 2; 4; 8]; "
+                     "gekürzte Ränge: []"),
+    # A2's objective 10 % above A1's in every seed: not trained out, every rank that carries by the tests withdrawn
+    ("not_trained_out", "- r* (kleinster tragender Rang): –, unbekannt: ja, weil A2 nicht austrainiert ist; tragende "
+                        "Ränge: []; zurückgezogen (A2 nicht austrainiert): [0; 1; 2; 4; 8]; gekürzte Ränge: []"),
+    # A2's objective unknown in seed 1: whether it is trained out is unknown
+    ("unknown", "- r* (kleinster tragender Rang): –, unbekannt: ja, weil unbekannt ist, ob A2 austrainiert ist; "
+                "tragende Ränge: []; zurückgezogen (unbekannt, ob A2 austrainiert ist): [0; 1; 2; 4; 8]; gekürzte "
+                "Ränge: []"),
+])
+def test_the_r_star_line_says_why_r_star_is_unknown(world, line):
+    """W3e B.6: next to "unbekannt" the r* line gives the rule's reason (``r_star_unknown_reason``:
+    "weil A2 nicht austrainiert ist", "weil ein kleinerer Rang fehlt"), and next to "tragende
+    Ränge" the ranks withdrawn because A2 is not trained out
+    (``carrying_ranks_withdrawn_not_trained_out``; section 4: then no rank carries) -- before, the
+    line said "unbekannt: ja; tragende Ränge: []" without either.  Known answers of the endpoint
+    tests' worlds (test_endpoints_robust F4, test_endpoints_rule_variants_gates R.1)."""
+    if world == "ja":
+        b = T.bundle_of("ja")
+    elif world == "smaller_rank":
+        b = R.make_bundle(f={"path": lambda r, p: 0.1 if r == 0 else 0.95}, mutate=_without_rank_0)
+    elif world == "not_trained_out":
+        b = T.make_bundle(objectives={"A2": 1.1})
+    else:
+        b = T.make_bundle(mutate=T.objective_of_a2_unknown_in_seed_1)
+    res = T.analyse(copy.deepcopy(b))
+    main = res["main"]
+    assert main["r_star_unknown_reason"] == {"ja": None, "smaller_rank": "smaller_rank"}.get(world, "not_trained_out")
+    assert main["budget_arm_trained_out"] is {"not_trained_out": False, "unknown": None}.get(world, True)
+    assert _r_star_line(res, b) == line

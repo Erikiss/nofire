@@ -944,12 +944,18 @@ def test_tests_of_an_arm_that_counts_as_not_run_cannot_be_computed(name, rank):
         assert np.isnan(table[key]["p"]) and table[key]["reject"] is False, key
     assert res["readability"][rank] == E5_OPEN
     assert all(np.isfinite(table[f"main:R_{m}_r{r}"]["p"]) for m in MEASURES for r in RANKS if r != rank)
-    # the same in the variant "Fenster", whose family keeps its 38 planned tests.  The arm does not count for
-    # its rank in the main analysis, so the variant ran without it (6, Varianten, wave 3b R.6: "Sie ist nur
-    # gelaufen, wenn die nie gekürzten unter ihnen im Plan stehen und jeder Arm, der in der Hauptanalyse für
-    # seinen Rang zählt, auch die verschobenen Fenster hat; ein Arm ohne Ergebnis, ohne bekannte Deckel-Prüfung
-    # oder ohne bekanntes Trainingsziel zählt hier wie dort für seinen Rang als nicht gelaufen."); before wave 3b
-    # A4r8 without seed 2 kept the variant from running
+    # the same in the variant "Fenster", whose family keeps its 38 planned tests, when the arm is known not to
+    # count for its rank (not trained out, or its cap check fails): the variant ran without it (6, Varianten,
+    # wave 3b R.6 as wave 3e A.1 amends it: "Ein Arm, der den Deckel verfehlt, und einer, der nicht austrainiert
+    # ist, zählen hier wie dort für ihren Rang als nicht gelaufen; die Variante ist trotzdem gelaufen").  A4r8
+    # without seed 2 has no results for a planned seed, so whether it holds its cap and is trained out is unknown,
+    # not known to fail: the variant did not run ("Ist ein Arm nicht gelaufen oder ist unbekannt, ob er den Deckel
+    # hält oder ob er austrainiert ist, ... ist sie dann nicht gelaufen"), as before wave 3b; under wave 3b R.6 it
+    # ran
+    if name == "e3_refuted_A4r8_two_seeds":
+        assert res["variants"]["windows"]["ran"] is False and "windows" not in res["tests"], res["variants"]["windows"]
+        assert res["verdict"] == UNDECIDED and res["reasons"] == ["Variante nicht gelaufen: verschobene Fenster"]
+        return
     assert res["variants"]["windows"]["ran"] is True, res["variants"]["windows"]
     windows = res["tests"]["windows"]
     assert res["family_sizes"]["windows"] == 38
