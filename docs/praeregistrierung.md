@@ -101,8 +101,12 @@ Batchgröße oder den Koeffizienten des Deckels. Gesetzt sind hier (Annahmen, be
 - Deckel: Σ ReLU(r_j − 0,07)² über die Neuronen einer Seite, r_j die Feuerrate über den
   Batch. Ein Neuron feuert, wenn seine Aktivierung größer als null ist. Der Gradient läuft
   als Straight-Through-Schätzer über die Voraktivierung: Die Ableitung der Feuerrate nach der
-  Voraktivierung eines Tokens ist 1 geteilt durch die Zahl der Tokens. Er erreicht so die
-  Schwelle und die Gewichte des Neurons. Budget-Arme: (r̄_h − Budget_h)² auf der mittleren
+  Voraktivierung eines Tokens ist 1 geteilt durch die Zahl der Tokens. Auf einer Seite ohne
+  Pinning erreicht er so die Schwelle und die Gewichte des Neurons. Auf einer Seite mit
+  Pinning, den Keys, erreicht er nur die Schwelle: Das Pinning zieht dort das Batch-Mittel der
+  Positionen ab 1 ab, die Gewichte verschieben das Mittel also nicht, und über alle Positionen
+  gemittelt käme ihr Gradient allein von Position 0 (`docs/entscheidungen.md`, Abschnitt 2).
+  Budget-Arme: (r̄_h − Budget_h)² auf der mittleren
   Feuerrate r̄_h eines Heads, mal Zahl der Neuronen, in beide Richtungen: A2 soll pro Token
   so viele aktive Neuronen haben wie A1, nicht mehr und nicht weniger.
 - Jede Seite ohne Pinning liest x − c statt x, mit festem c: dem Mittel der
@@ -433,7 +437,7 @@ Jede dieser Prüfungen muss bestehen. Sonst wird nichts entschieden.
 | Skala | In jedem Seed liegt KN(A1) unter dem Wert bei Mittelwert-Ablation der Attention-Schicht und KA(A1) unter dem Wert bei gleichverteilter Attention. |
 | Rauschboden | Dasselbe Modell, derselbe Text, andere Batch-Zusammenstellung. Natives Modell: Die KL zwischen den beiden Durchläufen (Mittel über die Auswertungsdokumente) liegt für die Next-Token-Verteilung und für das Attention-Muster unter 0,1 % von KL_m(A1). Jeder Arm der Bedingungen (A1, A2, A3, A4r und K): Auf jedem der erneut gemessenen Dokumente ändert sich das Dokument-Mittel von KL_m um höchstens 0,1 % von KL_m(A1). Der kleinste Effekt, der hier etwas entscheidet, liegt bei 1 % von KL_m(A1). |
 | Deckel hält | In A1 tragen dichte Neuronen in jedem Seed höchstens 1 % des Credits je Seite, und auf dem zurückgehaltenen Strom liegen je Seite höchstens 1 % der Neuronen über dem 1,15-Fachen des Deckels. |
-| Budget-Parität | A2 hat in jedem Seed je Seite höchstens 102 % der aktiven Neuronen pro Token von A1 und je Head und Seite höchstens 110 % seines Budgets (zurückgehaltener Strom), und auf den Auswertungsdokumenten je Seite höchstens 110 % der aktiven Neuronen von A1. |
+| Budget-Parität | A2 hat in jedem Seed je Seite höchstens 102 % der aktiven Neuronen pro Token von A1 und je Head und Seite höchstens 110 % seines Budgets (zurückgehaltener Strom), und auf den Auswertungsdokumenten (primäres Fenster) je Seite höchstens 110 % der aktiven Neuronen von A1. |
 | Vollständigkeit | A1 und A2 sind gelaufen. |
 | Kalibrierung | bestanden nach Abschnitt 10. |
 
@@ -717,7 +721,9 @@ zwei Stufen, weil Budget-Arme nur vergleichbar sind, wenn sie dasselbe Budget ha
 2. Die Budget-Arme (A2, A2dense und A2c5) bekommen die Einstellung, deren Budget-Arm das
    kleinste Trainingsziel
    hat, unter denen, bei denen er die Budget-Parität gegenüber dem gewählten Deckel-Arm
-   einhält (die beiden Kriterien des zurückgehaltenen Stroms).
+   einhält (die beiden Kriterien des zurückgehaltenen Stroms) und sein Budget nutzt: je Seite
+   mindestens 95 % der aktiven Neuronen pro Token des Deckel-Arms auf dem zurückgehaltenen
+   Strom, wie in E2.
 3. LIN bekommt den Lernraten-Faktor mit dem kleinsten Trainingsziel. Bei Gleichstand gilt in
    jeder Regel der kleinere Lernraten-Faktor, dann der größere Koeffizient.
 4. Liegt eine Wahl am Rand des Rasters, wird es einmal in diese Richtung um eine Zeile oder
@@ -730,13 +736,20 @@ zwei Stufen, weil Budget-Arme nur vergleichbar sind, wenn sie dasselbe Budget ha
    Erweiterung, die die Wahl im Grundraster verlangt; Einstellungen in einer anderen Richtung
    zählen für die Wahl nicht, und der Nachtrag nennt sie.
 5. Das Hauptraster startet nicht ohne Rückfrage, wenn bei keiner Einstellung der Deckel
-   oder das Budget hält, oder wenn das Trainingsziel des Pfad-Arms oder der
-   Kapazitätskontrolle mehr als 5 % über dem des gewählten Deckel-Arms liegt.
+   oder das Budget hält, wenn das Trainingsziel des Pfad-Arms oder der
+   Kapazitätskontrolle mehr als 5 % über dem des gewählten Deckel-Arms liegt, oder wenn die
+   Runden des Piloten nicht dieselbe ICA-Basis haben. Gibt Erik den Start trotzdem frei,
+   trainieren die Arme mit Pro-Neuron-Deckel ohne gewählte Einstellung mit den Grundwerten der
+   Konfiguration (Lernraten-Faktor 1, Koeffizient 10), und die Budget-Arme ohne gewählte
+   Einstellung mit der des gewählten Deckel-Arms, sonst ebenfalls mit den Grundwerten. Beides
+   steht im Nachtrag.
 6. Der gewählte Deckel-Arm und der gewählte LIN-Arm werden auf den Auswertungsdokumenten
    gemessen. Erreicht LIN nicht für beide Maße höchstens 10 % von KL_m dieses Deckel-Arms,
    läuft vor dem Hauptraster ein voller LIN-Lauf mit einem Seed. Verfehlt auch er die
    Schwelle (gegen denselben Deckel-Arm des Piloten), startet das Hauptraster nicht ohne
-   Rückfrage.
+   Rückfrage. Weil dieser Deckel-Arm nur 20 % der Schritte hat und seine KL deshalb höher
+   liegt als nach vollem Training, ist die Schwelle hier leichter zu erreichen als in der
+   Messkette (Abschnitt 6, „bekannte Antwort, linear“), die im Hauptraster bindend bleibt.
 
 Gewählt wird mit Deckel 7 %; A1c5 und A2c5 übernehmen die Einstellung ihrer Familie. Die
 gewählten Werte kommen in den Nachtrag.
@@ -833,6 +846,15 @@ gelaufen, nicht gekürzt. Nach einer Kürzung
 meinen „jeder gelaufene Pfad-Arm“ und „jeder gelaufene Rang“ die übrigen. Reicht das auch
 dann nicht, entscheidet Erik. Jede spätere Kürzung ist eine Abweichung.
 
+Eine Kürzung, die diese Regeln nicht erlauben, nimmt der Code nicht an: ein Arm, der nie
+gekürzt wird, fehlt; von den Rängen 2 und 4 ist nur ein Teil gekürzt; Kürzung 2 ohne
+Kürzung 1; A1c5 und A2c5 auf zwei verschiedene Seeds. Steht sie trotzdem in der
+Konfiguration, ist das Urteil nicht entscheidbar.
+
+Divergiert das Training eines Arms (Verlust oder Gradient nicht endlich), trainieren die
+übrigen Arme seiner Phase zu Ende, und der Lauf hält an; Erik entscheidet. Ein Arm ohne
+Ergebnis ist nicht gelaufen (Abschnitt 4).
+
 ## 13. Was Erik vor dem Start anders entscheiden kann
 
 Jede Entscheidung kommt mit Datum in den Nachtrag, bevor das Hauptraster startet. Ohne
@@ -840,7 +862,7 @@ Entscheidung gilt die Vorgabe.
 
 | Punkt | Vorgabe | Alternative |
 |---|---|---|
-| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 6 % ohne und 5 % mit gemeinsamem Anteil der Arme eines Seeds; dieselben Experimente mit ihren ersten drei Seeds: 1 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. Bei wahrer Hypothese stieg die Ja-Rate bei τ = 5 % mit fünf Seeds von 20 auf 56 % ohne und von 9 auf 13 % mit gemeinsamem Anteil (Abschnitt 14). |
+| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Oder gestuft: Ist das Urteil mit drei Seeds nicht entscheidbar und liegt das allein am Seed-Kriterium oder an den Klauseln „in jedem Seed“, laufen die Seeds 3 und 4 nach, und die Auswertung wird genau einmal mit fünf Seeds wiederholt. Die Konfiguration plant dann von Anfang an fünf Seeds; zuerst laufen 0 bis 2 (`dauerfeuer run-all --seeds 0,1,2`), ausgewertet mit `dauerfeuer report --seeds 0,1,2`. Die Kürzungen nach Abschnitt 12 gelten für alle fünf Seeds und richten sich nach der Hochrechnung für die ersten drei. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 6 % ohne und 5 % mit gemeinsamem Anteil der Arme eines Seeds; dieselben Experimente mit ihren ersten drei Seeds: 1 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. Bei wahrer Hypothese stieg die Ja-Rate bei τ = 5 % mit fünf Seeds von 20 auf 56 % ohne und von 9 auf 13 % mit gemeinsamem Anteil (Abschnitt 14). |
 | Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken: Bei einer Seed-Streuung von 5 % von KL(A1) mit gemeinsamem Anteil kam die Simulation bei wahrer Hypothese mit fünf Seeds auf 56 statt 13 % Ja, mit drei Seeds auf 23 statt 9 %. Fällt A2 in einem von fünf Seeds aus, steigt das Risiko eines falschen Ja dafür von 5 auf 14 % (Abschnitt 14). |
 | Kleinster relevanter Effekt | Eine belegte Lücke unter 10 % ist ein Nein. | Wortlaut: Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10“ in der Zeile „erfüllt“, und „widerlegt“ verlangt zusätzlich, dass die Zeile „erfüllt“ nicht gilt. |
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor; ihr Anteil am dichten Credit und am Schaden S_KA(nichts) steht als Vorbehalt neben einem Ja. |
