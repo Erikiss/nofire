@@ -76,6 +76,7 @@ class AttentionAdapter:
     qk_norm_eps: float = 0.0
 
     def __init__(self) -> None:
+        # rotary tables: ONE (cos, sin) pair per (dtype, device), of the most positions asked for
         self._rope_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
     # ------------------------------------------------------------------ device handling
@@ -108,17 +109,31 @@ class AttentionAdapter:
         return self._proj(x, self.Wv, self.bv)
 
     # ------------------------------------------------------------------ frozen post-ops
+    def _build_rope_tables(self, T: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """cos and sin ``[T, rotary_dims]`` of positions ``0..T-1``: angles ``p * inv_freq`` in
+        float32, cos and sin in float32, then converted to ``dtype`` on the adapter's device."""
+        g = self.geometry
+        rot = g.rotary_dims
+        inv_freq = 1.0 / (g.rope_base ** (torch.arange(0, rot, 2, dtype=torch.float32) / rot))
+        pos = torch.arange(T, dtype=torch.float32)
+        freqs = pos[:, None] * inv_freq[None, :]
+        emb = torch.cat((freqs, freqs), dim=-1)  # [T, rot]
+        return emb.cos().to(self.device, dtype), emb.sin().to(self.device, dtype)
+
     def rope_tables(self, T: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (T, dtype, str(self.device))
-        if key not in self._rope_cache:
-            g = self.geometry
-            rot = g.rotary_dims
-            inv_freq = 1.0 / (g.rope_base ** (torch.arange(0, rot, 2, dtype=torch.float32) / rot))
-            pos = torch.arange(T, dtype=torch.float32)
-            freqs = pos[:, None] * inv_freq[None, :]
-            emb = torch.cat((freqs, freqs), dim=-1)  # [T, rot]
-            self._rope_cache[key] = (emb.cos().to(self.device, dtype), emb.sin().to(self.device, dtype))
-        return self._rope_cache[key]
+        """cos and sin ``[T, rotary_dims]`` of positions ``0..T-1`` (views; do not write to them).
+
+        The adapter keeps ONE table per (dtype, device) and returns its first ``T`` rows; a
+        request for more positions than it holds replaces it by a table of ``T`` positions.
+        Row ``p`` does not depend on the length of the table (the angle of position ``p``,
+        its cos and its sin are computed element by element), so the rows are the very numbers
+        that a table of exactly ``T`` positions holds."""
+        key = (dtype, str(self.device))
+        held = self._rope_cache.get(key)
+        if held is None or held[0].shape[0] < T:
+            held = self._rope_cache[key] = self._build_rope_tables(T, dtype)
+        cos, sin = held
+        return cos[:T], sin[:T]
 
     def rope(self, v: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
         """Rotate ``v`` of shape ``[..., T, H, d]`` (``pos is None``: positions 0..T-1) or

@@ -9,6 +9,9 @@ Rules (from the brief's controls):
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import json
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -16,8 +19,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from . import precision
 from .adapters.base import AttentionAdapter
-from .utils import atomic_save_npz
+from .utils import atomic_save_npz, log
 
 
 # ---------------------------------------------------------------------------- next-token side
@@ -138,13 +142,82 @@ def compute_xstats(model: nn.Module, adapter: AttentionAdapter, ids: torch.Tenso
     return {"mean": mean.cpu().numpy(), "cov": cov.cpu().numpy(), "n": np.asarray(n)}
 
 
+def _xstats_record(adapter: AttentionAdapter, ids: torch.Tensor) -> dict[str, np.ndarray]:
+    """What layer-input statistics are computed from, as stored next to them: ``ids_sha256``
+    (SHA-256 of the token ids as int64 in C order), ``ids_shape`` (the hash alone does not tell
+    how the tokens are cut into sequences), ``layer`` (the adapter's layer index) and
+    ``geometry`` (the adapter's ``Geometry`` as JSON with sorted keys)."""
+    tokens = np.ascontiguousarray(ids.detach().cpu().numpy(), dtype=np.int64)
+    return {"ids_sha256": np.asarray(hashlib.sha256(tokens.tobytes()).hexdigest()),
+            "ids_shape": np.asarray(tokens.shape, dtype=np.int64),
+            "layer": np.asarray(adapter.geometry.layer, dtype=np.int64),
+            "geometry": np.asarray(json.dumps(dataclasses.asdict(adapter.geometry), sort_keys=True))}
+
+
+def _xstats_stale(stored: dict[str, np.ndarray], record: dict[str, np.ndarray]) -> str | None:
+    """Why the statistics ``stored`` (the arrays of a statistics file) are not those of
+    ``record``, or None when they are."""
+    missing = [key for key in ("mean", "cov", "n", *record) if key not in stored]
+    if missing:
+        return (f"the file lacks {', '.join(missing)} (written before the token ids and the layer were "
+                "recorded, or incomplete)")
+    reasons = []
+    if str(stored["ids_sha256"]) != str(record["ids_sha256"]):
+        reasons.append(f"token ids with SHA-256 {str(stored['ids_sha256'])[:12]}... on file, "
+                       f"{str(record['ids_sha256'])[:12]}... now")
+    for key, what in (("ids_shape", "token ids of shape"), ("layer", "layer")):
+        if stored[key].tolist() != record[key].tolist():
+            reasons.append(f"{what} {stored[key].tolist()} on file, {record[key].tolist()} now")
+    try:
+        old = json.loads(str(stored["geometry"]))
+    except ValueError:
+        old = {}
+    new = json.loads(str(record["geometry"]))
+    changed = [f"{key} {old.get(key)!r} on file, {value!r} now" for key, value in new.items()
+               if key != "layer" and old.get(key) != value]
+    if changed:
+        reasons.append("geometry: " + ", ".join(changed))
+    return "; ".join(reasons) or None
+
+
+def _read_arrays(path: Path) -> dict[str, np.ndarray]:
+    """Every array of the npz archive ``path``; ValueError where the file holds anything else."""
+    loaded = np.load(path)
+    if not isinstance(loaded, np.lib.npyio.NpzFile):
+        raise ValueError("the file holds a single array, not an npz archive")
+    with loaded:
+        arrays = {k: loaded[k] for k in loaded.files}
+    odd = [k for k, v in arrays.items() if not isinstance(v, np.ndarray)]
+    if odd:
+        raise ValueError(f"the archive holds {', '.join(odd)} as raw bytes, not as arrays")
+    return arrays
+
+
 def load_or_compute_xstats(path: str | Path, model: nn.Module, adapter: AttentionAdapter,
                            ids: torch.Tensor, batch: int = 8) -> dict[str, np.ndarray]:
+    """Layer-input statistics of ``ids`` (``compute_xstats``), kept in the file ``path`` together
+    with what they were computed from (``_xstats_record``).  A file computed from other token
+    ids, of another layer or adapter geometry, without that record (written by an earlier
+    version) or that cannot be read (truncated, not an npz archive, ...) is computed again and
+    overwritten, with a log line saying why.  They are computed in the measurement mode
+    (``precision.measurement_mode``: IEEE float32 products, no autocast), whatever float32
+    precision the caller has set, so the file holds the same numbers for every caller.
+
+    Returns the arrays of the file: ``mean``, ``cov``, ``n`` and the record."""
     path = Path(path)
+    record = _xstats_record(adapter, ids)
     if path.exists():
-        with np.load(path) as f:
-            return {k: f[k] for k in f.files}
-    stats = compute_xstats(model, adapter, ids, batch)
+        try:
+            stored = _read_arrays(path)
+        except Exception as error:  # a cache: whatever keeps the file from being read, it is computed again
+            why = f"the file cannot be read ({type(error).__name__}: {error})"
+        else:
+            why = _xstats_stale(stored, record)
+            if why is None:
+                return stored
+        log(f"layer-input statistics in {path} are computed again: {why}")
+    with precision.measurement_mode():
+        stats = {**compute_xstats(model, adapter, ids, batch), **record}
     atomic_save_npz(path, **stats)
     return stats
 

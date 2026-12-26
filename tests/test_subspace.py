@@ -995,8 +995,8 @@ def test_inconsistent_inputs_are_refused(base_runs, tmp_path):
     assert sp.run_comparison(sess)["n_records"] == FULL_COUNTS
     # layer-input statistics of another token stream
     sess = clone(base, tmp_path / "e")
-    xs = measure.compute_xstats(sess.model, sess.adapter, sess.pool.stream_val_ids())
-    atomic_save_npz(sess.paths.xstats_npz, mean=xs["mean"], cov=xs["cov"], n=xs["n"] + 1)
+    xs = measure.load_or_compute_xstats(sess.paths.xstats_npz, sess.model, sess.adapter, sess.pool.stream_val_ids())
+    atomic_save_npz(sess.paths.xstats_npz, **{**xs, "n": xs["n"] + 1})
     with pytest.raises(RuntimeError, match="do not describe the held-out stream"):
         sp.run_comparison(sess)
     # no model: nothing can be computed

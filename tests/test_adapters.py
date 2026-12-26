@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
 
-from dauerfeuer.adapters import make_adapter
+from dauerfeuer.adapters import make_adapter, rotate_half
+
+ROPE_DIMS = (8, 16, 32, 128)
+MAX_POSITIONS = 1024
 
 
 @pytest.mark.parametrize("which", ["neox", "qwen"])
@@ -115,6 +120,112 @@ def test_rope_is_relative(tiny_neox):
         return float((adapter.rope(q, torch.tensor(t)) * adapter.rope(k, torch.tensor(s))).sum())
     assert abs(score(7, 3) - score(27, 23)) < 1e-4
     assert abs(score(7, 3) - score(7, 4)) > 1e-4
+
+
+def _table_of_length(rot: int, base: float, T: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rotary table of exactly ``T`` positions, as the adapter built one per length before
+    it kept one table per dtype: float32 angles, cos and sin (a float64 table is this one,
+    converted)."""
+    inv_freq = 1.0 / (base ** (torch.arange(0, rot, 2, dtype=torch.float32) / rot))
+    freqs = torch.arange(T, dtype=torch.float32)[:, None] * inv_freq[None, :]
+    emb = torch.cat((freqs, freqs), dim=-1)
+    return emb.cos(), emb.sin()
+
+
+def _count_builds(monkeypatch, adapter) -> list[tuple[int, torch.dtype]]:
+    """Every rotary table the adapter's class builds from now on, as (positions, dtype)."""
+    built = []
+    real = type(adapter)._build_rope_tables
+
+    def spy(self, T, dtype):
+        built.append((T, dtype))
+        return real(self, T, dtype)
+
+    monkeypatch.setattr(type(adapter), "_build_rope_tables", spy)
+    return built
+
+
+@pytest.mark.parametrize("which", ["neox", "qwen"])
+def test_rope_table_slices_equal_tables_of_their_own_length(which, tiny_neox, tiny_qwen, monkeypatch):
+    """Every length from 1 to 1024 positions, asked in an order in which the kept table both
+    grows and is sliced: bit for bit the table of that length alone, float32 and float64, for
+    several rotary widths.  A table is built only when more positions are asked than it holds
+    (the records of the order), each time of exactly the length asked."""
+    model = tiny_neox if which == "neox" else tiny_qwen
+    order = (torch.randperm(MAX_POSITIONS, generator=torch.Generator().manual_seed(0)) + 1).tolist()
+    records = [T for i, T in enumerate(order) if T > max(order[:i], default=0)]
+    assert 3 < len(records) and order[0] < MAX_POSITIONS  # it grows, and slices before and after
+    built = _count_builds(monkeypatch, make_adapter(model, 1))
+    for rot in ROPE_DIMS:
+        adapter = make_adapter(model, 1)
+        adapter.geometry = dataclasses.replace(adapter.geometry, rotary_dims=rot)
+        built.clear()
+        for T in order:
+            ref_cos, ref_sin = _table_of_length(rot, adapter.geometry.rope_base, T)
+            for dtype in (torch.float32, torch.float64):
+                cos, sin = adapter.rope_tables(T, dtype)
+                assert cos.shape == sin.shape == (T, rot) and cos.dtype == sin.dtype == dtype
+                assert torch.equal(cos, ref_cos.to(dtype)) and torch.equal(sin, ref_sin.to(dtype)), (rot, T, dtype)
+        assert built == [(T, dtype) for T in records for dtype in (torch.float32, torch.float64)]
+
+
+@pytest.mark.parametrize("which", ["neox", "qwen"])
+def test_rope_keeps_one_table_per_dtype_however_many_lengths_are_asked(which, tiny_neox, tiny_qwen):
+    """The credit kernels rotate at explicit positions and ask for ``max(pos) + 1`` positions,
+    a different length almost every time; forward passes ask for their sequence length.  After
+    hundreds of such calls the adapter holds one table per dtype (on its one device) of the
+    most positions asked, and every rotation is bit for bit the one with a table of the call's
+    own length."""
+    model = tiny_neox if which == "neox" else tiny_qwen
+    adapter = make_adapter(model, 1)
+    g = adapter.geometry
+    rot = g.rotary_dims
+
+    def rotated(v, cos, sin):  # the rotation of ``rope`` with the given tables
+        out = v[..., :rot] * cos + rotate_half(v[..., :rot]) * sin
+        return torch.cat((out, v[..., rot:]), dim=-1)
+
+    gen = torch.Generator().manual_seed(0)
+    most = {torch.float32: 0, torch.float64: 0}
+    for i in range(400):
+        dtype = (torch.float32, torch.float64)[i % 2]
+        if i % 10 == 9:  # a forward pass over a sequence of T positions
+            T = int(torch.randint(1, 200, (1,), generator=gen))
+            v = torch.randn(2, T, g.n_q_heads, g.d_head, generator=gen, dtype=dtype)
+            cos, sin = (t.to(dtype)[:, None, :] for t in _table_of_length(rot, g.rope_base, T))
+            assert torch.equal(adapter.rope(v), rotated(v, cos, sin))
+        else:  # the write vectors of a chunk of links, rotated at their positions
+            T = int(torch.randint(1, MAX_POSITIONS + 1, (1,), generator=gen))
+            pos = torch.randint(0, T, (6, 5), generator=gen)
+            pos[2, 3] = T - 1
+            v = torch.randn(6, 5, g.d_head, generator=gen, dtype=dtype)
+            cos, sin = (t.to(dtype)[pos] for t in _table_of_length(rot, g.rope_base, T))
+            assert torch.equal(adapter.rope(v, pos), rotated(v, cos, sin))
+        most[dtype] = max(most[dtype], T)
+    held = {key: (tuple(cos.shape), tuple(sin.shape)) for key, (cos, sin) in adapter._rope_cache.items()}
+    assert held == {(dtype, "cpu"): ((n, rot), (n, rot)) for dtype, n in most.items()}
+
+
+@pytest.mark.parametrize("which", ["neox", "qwen"])
+def test_moving_the_adapter_drops_the_rotary_tables_of_its_old_device(which, tiny_neox, tiny_qwen):
+    """Tables are kept per (dtype, device): moving the adapter drops the tables of the device it
+    leaves (nothing keeps them alive there), and tables are built on the new device.  ("meta" is
+    the other device a machine without a GPU has; the model itself stays where it is.)"""
+    model = tiny_neox if which == "neox" else tiny_qwen
+    adapter = make_adapter(model, 1)
+    rot = adapter.geometry.rotary_dims
+    adapter.rope_tables(40, torch.float64)
+    adapter.rope_tables(10, torch.float32)
+    held = {key: tuple(cos.shape) for key, (cos, _) in adapter._rope_cache.items()}
+    assert held == {(torch.float64, "cpu"): (40, rot), (torch.float32, "cpu"): (10, rot)}
+    assert adapter.to("meta") is adapter and adapter.device.type == "meta"
+    assert adapter._rope_cache == {}
+    cos, sin = adapter.rope_tables(20, torch.float32)
+    assert cos.device.type == sin.device.type == "meta" and cos.shape == sin.shape == (20, rot)
+    assert cos.dtype == sin.dtype == torch.float32
+    held = {key: tuple(cos.shape) for key, (cos, _) in adapter._rope_cache.items()}
+    assert held == {(torch.float32, "meta"): (20, rot)}
+    assert all(p.device.type == "cpu" for p in model.parameters())
 
 
 @pytest.mark.network

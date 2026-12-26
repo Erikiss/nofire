@@ -293,18 +293,35 @@ class FoldedQK:
 
 
 def save_folded(path: str, folded: FoldedQK, meta: dict[str, str]) -> None:
-    """Final weights of an arm as safetensors (metadata values must be strings)."""
+    """Final weights of an arm as safetensors (metadata values are stored as strings).
+
+    Equal weights and metadata give equal bytes, whatever the order of ``meta`` or of the
+    state: later stages identify weights by the SHA-256 of the file.  The tensor data are laid
+    out by safetensors in its fixed order (by dtype, then name); its header lists the metadata
+    in hash-map order, which changes from one save to the next, so the header is written again
+    here with the metadata keys sorted and the tensors in the order of their data."""
+    import json
     import os
     import tempfile
 
-    from safetensors.torch import save_file
+    from safetensors.torch import save
 
-    state = {k: v.detach().cpu().contiguous() for k, v in folded.state().items()}
+    state = {k: v.detach().cpu().contiguous() for k, v in sorted(folded.state().items())}
+    metadata = {**{k: str(v) for k, v in meta.items()}, "activation": folded.activation}
+    raw = save(state, metadata=metadata)
+    n = int.from_bytes(raw[:8], "little")
+    header = json.loads(raw[8:8 + n])
+    fixed = {"__metadata__": dict(sorted(header.pop("__metadata__").items())),  # by data, empty tensors by name
+             **dict(sorted(header.items(), key=lambda item: (item[1]["data_offsets"], item[0])))}
+    text = json.dumps(fixed, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    text += b" " * (-len(text) % 8)  # padded to 8 bytes with spaces, as safetensors pads its own
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=".tmp")
-    os.close(fd)
     try:
-        save_file(state, tmp, metadata={**{k: str(v) for k, v in meta.items()}, "activation": folded.activation})
+        with os.fdopen(fd, "wb") as f:
+            f.write(len(text).to_bytes(8, "little"))
+            f.write(text)
+            f.write(memoryview(raw)[8 + n:])  # the tensor data, offsets relative to the end of the header
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):

@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from conftest import make_arm_weights, make_session, make_tiny_gptneox, tiny_cfg
-from dauerfeuer import credit, evaluate, measure
+from dauerfeuer import credit, evaluate, measure, precision
 from dauerfeuer.config import ArmSpec
 from dauerfeuer.neurons import load_folded, save_folded
 from dauerfeuer.utils import as_float, read_json, sha256_file, write_json
@@ -625,7 +625,7 @@ def test_identity_known_answer_draws_a_fixed_subset_of_a_long_stream(tmp_path, t
 
     monkeypatch.setattr(evaluate, "fit_basis", spy)
     monkeypatch.setattr(evaluate, "IDENTITY_CALIB_TOKENS", 120)
-    with evaluate._measurement_mode():
+    with precision.measurement_mode():
         first = evaluate._identity_known_answer(sess)
         second = evaluate._identity_known_answer(sess)
     assert first["n_calib_tokens"] == 120 and seen[0].shape == (120, ad.geometry.d_model)
@@ -643,7 +643,7 @@ def test_identity_known_answer_draws_a_fixed_subset_of_a_long_stream(tmp_path, t
     assert max(first["identity_rel_err_q"], first["identity_rel_err_k"]) < 1e-4
 
     monkeypatch.setattr(evaluate, "IDENTITY_CALIB_TOKENS", 168)  # exactly at the limit: every row
-    with evaluate._measurement_mode():
+    with precision.measurement_mode():
         assert evaluate._identity_known_answer(sess)["n_calib_tokens"] == 168
     assert (seen[2] - full).abs().max() < 1e-5
     assert seeds == [0, 0, 0]  # the basis of the specification: fit_basis(adapter, x, seed=0)
@@ -1117,32 +1117,32 @@ def test_credit_pass_keeps_one_rotary_table(tmp_path, tiny_qwen, monkeypatch):
     """The credit kernels rotate every chunk of links at its own query positions.  No float64
     rotary table per distinct length may be built, nor left in the session's adapter (up to
     seq_len of them, about 1 GB for Qwen3-1.7B): one table of seq_len positions, sliced, gives
-    the very same numbers."""
+    the very same numbers, whether the kernels get ``_credit_adapter``'s copy or the session's
+    adapter itself (which keeps one table per dtype and device)."""
     spec = ArmSpec(name="A1", rate_cap=0.2)
     sess = _session(tmp_path, "qwen", tiny_qwen, arms=[spec], link_chunk=5)  # chunks end at many positions
     make_arm_weights(sess, 0, spec)
     ad = sess.adapter
-    real = type(ad).rope_tables
+    real = type(ad)._build_rope_tables
     built = []
 
     def spy(self, T, dtype):
-        if (T, dtype, str(self.device)) not in self._rope_cache:
-            built.append((T, dtype, self is ad))
+        built.append((T, dtype, self is ad))
         return real(self, T, dtype)
 
-    monkeypatch.setattr(type(ad), "rope_tables", spy)
-    before = set(ad._rope_cache)
+    monkeypatch.setattr(type(ad), "_build_rope_tables", spy)
     first = evaluate.evaluate_arm(sess, 0, "A1")
     assert first["credit"]["n_links"] > 100
     assert [(T, own) for T, dtype, own in built if dtype == torch.float64] == [(32, False)]
-    assert not any(key[1] == torch.float64 for key in set(ad._rope_cache) - before)
+    assert all(cos.dtype != torch.float64 for cos, _ in ad._rope_cache.values())
     stored = _load(sess, "A1")[1]
 
-    # the session's adapter itself, one table per length (what the kernels would do on their own)
+    # the session's adapter itself (what the kernels see without ``_credit_adapter``): one table as well
     built.clear()
     monkeypatch.setattr(evaluate, "_credit_adapter", lambda adapter, T: adapter)
     again = evaluate.evaluate_arm(sess, 0, "A1", force=True)
-    assert len({T for T, dtype, own in built if dtype == torch.float64 and own}) > 10
+    assert [(T, own) for T, dtype, own in built if dtype == torch.float64] == [(32, True)]
+    assert [tuple(cos.shape) for cos, _ in ad._rope_cache.values() if cos.dtype == torch.float64] == [(32, 16)]
     assert again["credit"] == first["credit"]
     for key in [*evaluate.LINK_DTYPES, "credit_q_doc", "credit_k_doc"]:
         assert np.array_equal(_load(sess, "A1")[1][key], stored[key], equal_nan=True), key
@@ -1346,13 +1346,13 @@ def test_measurement_mode_restores_every_switch(precision_sandbox):
         before, backends = _precision_view(), _backend_precision()
         if expected_before is not None:
             assert before[:2] == expected_before[:2] and before[2] in (expected_before[2], None)
-        with pytest.raises(KeyError), evaluate._measurement_mode():  # restored even when the body fails
+        with pytest.raises(KeyError), precision.measurement_mode():  # restored even when the body fails
             inside = _precision_view()
             assert inside == (False, False, "highest") and not torch.is_grad_enabled()
             assert _backend_precision()[:2] in ((None, None), ("ieee", "ieee"))  # cuBLAS and oneDNN products
             assert _cpu_matmul_error() < 1e-3  # IEEE float32 products on this CPU, whatever was set before
-            assert evaluate._reduced_precision_left() == {}
-            with evaluate._measurement_mode():  # nesting is harmless
+            assert precision.reduced_precision_left() == {}
+            with precision.measurement_mode():  # nesting is harmless
                 assert _precision_view() == inside
             assert _precision_view() == inside
             raise KeyError("boom")
@@ -1361,11 +1361,11 @@ def test_measurement_mode_restores_every_switch(precision_sandbox):
             assert _precision_view() == before
 
     for cudnn in (True, False):
-        for precision in ("highest", "high", "medium"):  # set by name; "medium" = bfloat16 products on CPU
-            torch.set_float32_matmul_precision(precision)
+        for matmul_precision in ("highest", "high", "medium"):  # set by name; "medium" = bfloat16 products on CPU
+            torch.set_float32_matmul_precision(matmul_precision)
             torch.backends.cudnn.allow_tf32 = cudnn
-            assert _precision_view()[2] == precision
-            check((precision != "highest", cudnn, precision))
+            assert _precision_view()[2] == matmul_precision
+            check((matmul_precision != "highest", cudnn, matmul_precision))
         for matmul in (True, False):  # set by the switch
             torch.set_float32_matmul_precision("highest")
             torch.backends.cuda.matmul.allow_tf32 = matmul
@@ -1390,7 +1390,8 @@ def test_measurement_mode_restores_every_switch(precision_sandbox):
     torch.backends.fp32_precision = "bf16"
     assert _backend_precision()[1] == "bf16"
     # every setting comes back with its value; the legacy cuDNN switch, which torch refuses to
-    # report in this state, reads False afterwards because cuDNN's inherited value is set explicitly
+    # report in this state, reads False afterwards (the value the measurement gave it, which agrees
+    # with the settings put back; see precision.ieee_float32)
     check(None, legacy_view_restored=False)
     assert _backend_precision()[1] == "bf16"
 
@@ -1402,11 +1403,11 @@ def test_measurement_does_not_start_in_reduced_precision(precision_sandbox, monk
     class Stuck:
         fp32_precision = property(lambda self: "bf16", lambda self, value: None)
 
-    real = evaluate._fp32_backend_settings
-    monkeypatch.setattr(evaluate, "_fp32_backend_settings", lambda: {**real(), "mkldnn.matmul": Stuck()})
+    real = precision.fp32_backend_settings
+    monkeypatch.setattr(precision, "fp32_backend_settings", lambda: {**real(), "mkldnn.matmul": Stuck()})
     torch.set_float32_matmul_precision("medium")
     before, backends = _precision_view(), _backend_precision()
-    with pytest.raises(RuntimeError, match="IEEE precision.*mkldnn.matmul"), evaluate._measurement_mode():
+    with pytest.raises(RuntimeError, match="IEEE precision.*mkldnn.matmul"), precision.measurement_mode():
         pytest.fail("the measurement ran")
     assert (_precision_view(), _backend_precision()) == (before, backends) and torch.is_grad_enabled()
 
@@ -1420,7 +1421,7 @@ def test_measurement_sets_the_matrix_product_backends_itself(precision_sandbox, 
     torch.set_float32_matmul_precision("medium")
     before = _backend_precision()
     monkeypatch.setattr(torch, "set_float32_matmul_precision", lambda precision: None)
-    with evaluate._measurement_mode():
+    with precision.measurement_mode():
         assert _backend_precision()[:2] == ("ieee", "ieee") and _cpu_matmul_error() < 1e-3
     assert _backend_precision() == before  # (the legacy precision cannot be set back by name here)
 
@@ -1434,13 +1435,13 @@ def test_measurements_do_not_follow_a_reduced_float32_precision(arch, tmp_path, 
     precision at "highest"."""
     spec = ArmSpec(name="IDENT", init="ica_identity", rate_cap=None)
     results = {}
-    for precision in ("highest", "medium"):
+    for matmul_precision in ("highest", "medium"):
         torch.set_float32_matmul_precision("highest")
-        sess = _session(tmp_path / precision, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=[spec])
+        sess = _session(tmp_path / matmul_precision, arch, tiny_neox if arch == "neox" else tiny_qwen, arms=[spec])
         make_arm_weights(sess, 0, spec, perturb=0.0)  # the same weights in both runs
-        torch.set_float32_matmul_precision(precision)
-        results[precision] = (evaluate.run_baselines(sess), evaluate.evaluate_arm(sess, 0, "IDENT"))
-        assert torch.get_float32_matmul_precision() == precision
+        torch.set_float32_matmul_precision(matmul_precision)
+        results[matmul_precision] = (evaluate.run_baselines(sess), evaluate.evaluate_arm(sess, 0, "IDENT"))
+        assert torch.get_float32_matmul_precision() == matmul_precision
     (base, arm), (base_m, arm_m) = results["highest"], results["medium"]
     known = base_m["identity_known_answer"]
     assert abs(known["kl_next"]) < 1e-10 and abs(known["kl_attn"]) < 1e-10

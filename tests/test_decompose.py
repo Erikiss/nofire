@@ -1565,7 +1565,7 @@ def test_inconsistent_inputs_are_refused(tmp_path):
     # layer-input statistics of other data
     atomic_save_npz(sess.paths.eval_npz(0, "A2"), **good)
     xs = measure.load_or_compute_xstats(sess.paths.xstats_npz, sess.model, sess.adapter, sess.pool.stream_val_ids())
-    atomic_save_npz(sess.paths.xstats_npz, mean=xs["mean"] + 0.5, cov=xs["cov"], n=xs["n"])
+    atomic_save_npz(sess.paths.xstats_npz, **{**xs, "mean": xs["mean"] + 0.5})
     with pytest.raises(RuntimeError, match="do not describe the held-out stream"):
         dc.decompose_arm(sess, 0, "A2")
     # a linear arm has no firing rates

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import itertools
+import json
+
 import pytest
 import torch
 
 from dauerfeuer.adapters import make_adapter
 from dauerfeuer.config import ArmSpec
 from dauerfeuer.init_ica import build_student, fastica, fit_basis
-from dauerfeuer.neurons import FoldedQK, load_folded, save_folded
+from dauerfeuer.neurons import FoldedQK, FoldedSide, load_folded, save_folded
+from dauerfeuer.utils import sha256_file
 
 
 def _calib(adapter, model, n_seq=24, T=64, seed=0):
@@ -204,3 +208,77 @@ def test_linear_control_is_linear(tiny_neox):
     qn = adapter.native_q(xc[None])
     ratio = s.q(xc[None]).y.pow(2).mean().sqrt() / qn.pow(2).mean().sqrt()
     assert 0.3 < float(ratio) < 3.0
+
+
+def test_equal_weights_and_metadata_give_equal_files(tmp_path, monkeypatch):
+    """Later stages identify weights by the SHA-256 of the file: equal content must give equal
+    bytes, whatever the order of the metadata or of the state.  (safetensors alone writes its
+    metadata in hash-map order, a different file almost every time.)  The files read back with
+    safetensors' own reader, and their header lists the metadata keys sorted."""
+    gen = torch.Generator().manual_seed(0)
+
+    def side(H, dense):
+        r = (lambda *shape: torch.randn(*shape, generator=gen))
+        return FoldedSide(W=r(H, 5, 8), b=r(H, 5), dec=r(H, 5, 4), dp_bias=r(H, 4) if dense else None,
+                          dp_A=r(H, 2, 8) if dense else None, dp_B=r(H, 4, 2) if dense else None)
+
+    folded = FoldedQK(q=side(4, dense=True), k=side(2, dense=False))
+    meta = {"arm": "A4r2", "seed": 3, "n_parameters": "4321", "budget_from": "A1", "note": "Ünïcode, \"quoted\""}
+    real_state = FoldedQK.state
+    digests, paths = set(), []
+    for i, keys in enumerate(itertools.islice(itertools.permutations(meta), 0, None, 7)):
+        if i == 3:  # the same tensors handed over in the opposite order
+            monkeypatch.setattr(FoldedQK, "state", lambda self: dict(reversed(real_state(self).items())))
+        path = tmp_path / f"w{i}.safetensors"
+        save_folded(str(path), folded, {k: meta[k] for k in keys})
+        monkeypatch.setattr(FoldedQK, "state", real_state)
+        digests.add(sha256_file(path))
+        paths.append(path)
+    assert len(paths) == 18 and len(digests) == 1
+
+    raw = paths[0].read_bytes()
+    n = int.from_bytes(raw[:8], "little")
+    header = json.loads(raw[8:8 + n])
+    assert n % 8 == 0 and list(header) == ["__metadata__", "k.W", "k.b", "k.dec", "q.W", "q.b", "q.dec",
+                                           "q.dp_A", "q.dp_B", "q.dp_bias"]  # tensors in the order of their data
+    assert header["__metadata__"] == {"activation": "relu", **{k: str(v) for k, v in sorted(meta.items())}}
+    assert list(header["__metadata__"]) == sorted(header["__metadata__"])
+    again, stored = load_folded(str(paths[0]))
+    assert stored == header["__metadata__"]
+    for name, tensor in folded.state().items():
+        assert torch.equal(again.state()[name], tensor), name
+
+    # and different content gives a different file
+    save_folded(str(tmp_path / "other_meta.safetensors"), folded, {**meta, "seed": 4})
+    folded.k.b[0, 0] = torch.nextafter(folded.k.b[0, 0], torch.tensor(float("inf")))
+    save_folded(str(tmp_path / "other_weight.safetensors"), folded, meta)
+    others = {sha256_file(tmp_path / f"other_{what}.safetensors") for what in ("meta", "weight")}
+    assert len(others) == 2 and not others & digests
+
+
+def test_headers_of_every_length_are_padded_with_spaces_to_a_multiple_of_8(tmp_path):
+    """safetensors puts the tensor data at a multiple of 8 bytes and pads its header with
+    spaces; a header padded with NUL bytes does not load.  Metadata of 8 consecutive lengths
+    need every padding from 0 to 7 bytes: each header is JSON followed by spaces only, its
+    length a multiple of 8, and the file loads."""
+    gen = torch.Generator().manual_seed(1)
+    r = (lambda *shape: torch.randn(*shape, generator=gen))
+    folded = FoldedQK(q=FoldedSide(W=r(2, 3, 4), b=r(2, 3), dec=r(2, 3, 4)),
+                      k=FoldedSide(W=r(1, 3, 4), b=r(1, 3), dec=r(1, 3, 4)))
+    padding = set()
+    for extra in range(8):
+        path = tmp_path / f"w{extra}.safetensors"
+        save_folded(str(path), folded, {"note": "x" * extra})
+        raw = path.read_bytes()
+        n = int.from_bytes(raw[:8], "little")
+        text = raw[8:8 + n].decode("utf-8")
+        body = text.rstrip(" ")
+        assert n % 8 == 0 and body.endswith("}"), (extra, text[-10:])  # nothing but spaces after the JSON
+        assert json.loads(text)["__metadata__"]["note"] == "x" * extra
+        padding.add(len(text) - len(body))
+        again, meta = load_folded(str(path))
+        assert meta["note"] == "x" * extra
+        for name, tensor in folded.state().items():
+            assert torch.equal(again.state()[name], tensor), (extra, name)
+    assert padding == set(range(8))
+
