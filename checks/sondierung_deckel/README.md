@@ -210,3 +210,57 @@ Was die Zahlen zeigen, mit den Grenzen eines Seeds und eines kurzen Laufs:
   Schwellen ×10) liegt sein Trainingsziel bei 0,757 gegen 1,044, gut ein Viertel niedriger.
   Die Lücke zwischen den Armen gibt es also auch mit Zentrierung; wie groß sie ohne
   Zentrierung wäre, lässt sich nicht sagen, weil A1 dort verstummt (Lauf 2).
+
+## Lauf 4: Hält die Key-Seite von A1 den Deckel mit dem neuen Träger?
+
+Anlass ist die Prüfung des Piloten in Welle 2. Der Straight-Through-Träger der Hinge war das
+Mittel der Voraktivierung über alle Positionen des Batches. Auf einer Seite mit Pinning
+standardisiert das Pinning die Positionen ab 1. Über sie ist das Mittel der Voraktivierung
+deshalb genau die Schwelle, und ein Gradient in die Gewichte kommt nur noch von Position 0.
+Er schiebt die Gewichte entlang x₀ minus dem Batch-Mittel der übrigen Positionen. Auf den
+kleinen Testmodellen ließ ein größerer Koeffizient so die Key-Raten auf dem zurückgehaltenen
+Strom steigen statt fallen.
+
+Der neue Träger (`train._carrier`) führt die Hinge auf einer Seite mit Pinning nur über die
+Schwelle. Die Lauf-Dateien der Läufe 1 bis 3 stammen alle noch vom alten Träger. Am Ende von
+Lauf 3 lagen 2,3 bis 2,9 % der Key-Neuronen von A1 über dem 1,15-Fachen des Deckels. Regel 1
+des Piloten erlaubt höchstens 1 %.
+
+Aufbau wie Lauf 3, mit diesen Unterschieden:
+
+- Der Trainingsschritt ist der des Pakets, `train._arm_step`.
+- Nur Arm 1, Lernraten-Faktor 1, ohne ×10 für die Schwellen, vier Varianten:
+  - neuer Träger mit Koeffizient 10, der Annahme der Konfiguration;
+  - neuer Träger mit Koeffizient 100, einem Wert des Pilotrasters;
+  - alter Träger mit Koeffizient 10;
+  - alter Träger mit Koeffizient 100.
+  Die Query-Seite ist in beiden Trägern gleich.
+- Paketstand ist der Arbeitsbaum nach Welle 2 mit `TRAINER_FORMAT = pinned-carrier-1`. Die
+  Prüfsummen von Skript, Paket und Konfiguration stehen in `sondierung4_inputs.sha256`.
+- Während des Laufs wird auf den ersten 16 Sequenzen des zurückgehaltenen Stroms gemessen,
+  am Ende so wie im Piloten: der ganze zurückgehaltene Strom (256 Sequenzen) mit gefalteten
+  Gewichten (`train._stream_val_pass`). Regel 1 entscheidet `gates.cap_holds`: kein dichtes
+  Neuron und höchstens 1 % über dem 1,15-Fachen des Deckels, auf beiden Seiten.
+
+```
+python checks/sondierung_deckel/cap_probe4.py configs/pythia410m_core.yaml OUT DATA_ROOT 1220 2 256 2
+```
+
+Kriterien und Folgen, festgelegt vor dem Lauf. Es zählt die Messung am Ende.
+
+- Hält Regel 1 mit dem neuen Träger bei Koeffizient 10 oder 100, bleibt der neue Träger. Die
+  Zahlen kommen in `docs/entscheidungen.md`.
+- Hält sie mit dem neuen Träger bei keinem der beiden Koeffizienten, mit dem alten aber bei
+  einem, wird der neue Träger nicht ohne Erik übernommen. Die Präregistrierung nennt dann
+  beide Träger mit den Zahlen.
+- Hält sie bei keiner Variante, bleibt der neue Träger. Er beseitigt einen Mechanismus, den
+  die Testmodelle zeigen. Die Präregistrierung nennt dann das Risiko, dass der Pilot keine
+  Einstellung findet, bei der der Deckel hält (Regel 5: Das Hauptraster startet dann nicht
+  ohne Rückfrage).
+- Ohne Folge, nur berichtet: Wächst beim alten Träger der Anteil der Key-Neuronen über dem
+  1,15-Fachen des Deckels von Koeffizient 10 zu 100? So hatten es die Testmodelle gezeigt.
+
+Grenzen: ein Seed, 2 Sequenzen je Schritt statt 16, und die 256 zwischengespeicherten
+Trainingssequenzen kommen je etwa zehnmal vor. Die Raten auf dem zurückgehaltenen Strom
+streuen deshalb stärker als im Piloten. Das macht ein Halten in diesem Lauf eher schwerer
+als im Piloten.
