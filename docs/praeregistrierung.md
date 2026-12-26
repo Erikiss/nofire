@@ -233,7 +233,10 @@ Lücke kleiner und R_m und d_m damit größer, eine Widerlegung dort gilt also e
 nicht austrainierter Pfad-Arm oder Kontroll-Arm zählt für seinen Rang als nicht gelaufen.
 Ist ein Trainingsziel unbekannt, ist auch unbekannt, ob der Arm austrainiert ist: Ein Pfad-
 oder Kontroll-Arm zählt dann für seinen Rang als nicht gelaufen, und was ein austrainiertes
-A2 voraussetzt, ist nicht widerlegt.
+A2 voraussetzt, ist nicht widerlegt. Damit dabei kein Widerspruch einer Variante verloren
+geht, ist dann die Variante Startpunkt (Trainingsziel von A2 oder A2dense unbekannt) oder
+die Variante Fenster (Trainingsziel von A1 oder eines Pfad- oder Kontroll-Arms unbekannt)
+nicht gelaufen (Abschnitt 6).
 E3 kann nur widerlegt sein, wenn A3, A4r1 und A4r8 gelaufen und austrainiert sind, die
 Kapazität nur, wenn das zusätzlich für K0, K1 und K8 gilt.
 
@@ -247,7 +250,9 @@ der sie braucht, lässt sich nicht rechnen; eine Voraussetzung, die von ihr abh�
 gegeben, sodass nichts auf ihr ruhen kann; eine Variante, die sie braucht, ist nicht
 gelaufen. Ein unbekannter Wert zählt nie für ein Bestehen oder ein Widerlegen. Ausgenommen
 sind die Stufen der Zerlegung in einem Seed ohne dichten Block: Dort gibt es nichts zu
-ersetzen, und dieser Seed zählt nach den Regeln für Seeds ohne Block.
+ersetzen, und dieser Seed zählt nach den Regeln für Seeds ohne Block. Nicht ausgenommen sind
+die KL des Arms ohne Ersetzung (Stufe 0 der Zerlegung) und der Nenner des Credit-Anteils:
+Beide müssen in jedem Seed vorliegen.
 
 **Zustände.** Jede Bedingung ist **erfüllt**, **widerlegt** oder **unklar**. Unklar ist sie
 auch, wenn sie sich nicht auswerten lässt, weil eine Voraussetzung fehlt. Wo beide Zeilen
@@ -473,7 +478,13 @@ bis 24 % der Fälle mit einem Ja (Abschnitt 14).
 Eine Variante ist **gelaufen**, wenn ihre eigenen Arme gelaufen sind (Deckel 5 %: A1c5 und
 A2c5, mit bestandenem „Deckel hält“ und „Budget-Parität“; Startpunkt: A2dense) und jede
 Größe vorliegt, die ihre Lesarten von den Armen lesen, die gelaufen sind (Abschnitt 4,
-„Fehlende Werte“).
+„Fehlende Werte“). Die Variante Fenster liest zudem jeden Pfad- und Kontroll-Arm des Plans,
+denn an ihnen hängt, ob E3 und die Kapazität dort widerlegt sein können. Sie ist deshalb nur
+gelaufen, wenn die nie gekürzten unter ihnen (Abschnitt 12) im Plan stehen, wenn jeder dieser
+Arme für jeden geplanten Seed KN und KA im primären Fenster hat und wenn für jeden bekannt
+ist, ob er den Deckel hält und ob er austrainiert ist. Ein Arm, der den Deckel verfehlt oder nicht
+austrainiert ist, zählt dort wie in der Hauptanalyse für seinen Rang als nicht gelaufen; die
+Variante ist trotzdem gelaufen.
 
 | Variante | Was anders ist | Wiederholt |
 |---|---|---|
@@ -489,15 +500,17 @@ Fenster: 38; dichte Menge nach Fenster: 24; dichte Menge nach Schwelle: 16; Star
 
 In den Varianten entfällt bei E4 die Spezifität (Nachbarn gibt es nur für die
 Hauptanalyse). „Dicht ab 10 %“ und „dicht ab 50 %“ können ein Nein entkräften, aber kein
-Ja: Für ein Ja gilt die Definition der Quelle. Läuft ein Arm einer Variante nach einer Kürzung mit
-einem Seed, wird sein Zustand ohne Seed-Kriterium aus diesem Seed bestimmt, und das Urteil
+Ja: Für ein Ja gilt die Definition der Quelle. Läuft ein Arm einer Variante mit einem Seed,
+etwa nach einer Kürzung, wird sein Zustand ohne Seed-Kriterium aus diesem Seed bestimmt, und das Urteil
 trägt den Vermerk „Kontrolle mit einem Seed“.
 
 A2dense steht nicht im Auftrag. Es kann widersprechen; dass es die Budget-Parität nicht
 einhält, verhindert aber kein Urteil: Dann gilt die Variante als gelaufen, ohne zu
 widersprechen, und neben dem Urteil steht ein Vorbehalt; ihre Zustände werden trotzdem
-berichtet. Fehlen Ergebnisse von A2dense, ist die Variante nicht gelaufen (Regel 2). Ein „widerlegt“ von A2dense zählt
-nur, wenn sein Trainingsziel nicht höher ist als das von A2 mit erfülltem Seed-Kriterium.
+berichtet. Die Variante ist nicht gelaufen (Regel 2), wenn
+Ergebnisse von A2dense fehlen, wenn unbekannt ist, ob es die Budget-Parität einhält, oder
+wenn das Trainingsziel von A2dense oder von A2 unbekannt ist. Ein „widerlegt“ von A2dense zählt nur, wenn sein
+Trainingsziel nicht höher ist als das von A2 mit erfülltem Seed-Kriterium.
 
 Feuerraten und KL werden für die Positionen 0 bis 31, 32 bis 127 und ab 128 getrennt
 ausgewiesen.
@@ -557,7 +570,9 @@ in derselben Reihenfolge). Die Lücke wird über die protokollierten Schritte de
 vor 75 % und vor 100 % der Schritte gemittelt, dann über Seeds. Der Vorbehalt greift, wenn
 der Wert am Ende kleiner ist als die Hälfte des Werts bei 75 %. Ist die Lücke bei 75 % nicht
 positiv, entfällt er. Fehlen die protokollierten Werte, ist er nicht geprüft, und der Bericht
-nennt ihn als ungeprüft.
+nennt ihn als ungeprüft. Für jeden anderen Vorbehalt gilt dasselbe: Lässt sich sein Auslöser
+nicht prüfen, weil ein Wert fehlt, und tritt er nach den bekannten Werten nicht schon ein,
+nennt der Bericht ihn als ungeprüft.
 
 ## 8. Abweichungen vom Wortlaut des Auftrags
 
@@ -672,7 +687,9 @@ zwei Stufen, weil Budget-Arme nur vergleichbar sind, wenn sie dasselbe Budget ha
    am Rand, bleibt sie, und der Nachtrag nennt das. Erweitert ist das Raster erst, wenn jede
    Einstellung der neuen Zeile oder Spalte gelaufen ist; vorher ist keine Wahl endgültig.
    Eine Einstellung, deren Trainingsziel unbekannt ist, hat nicht geliefert; solange eine
-   Einstellung des Rasters nicht geliefert hat, ist keine Wahl endgültig.
+   Einstellung des Rasters nicht geliefert hat, ist keine Wahl endgültig. Es gilt die
+   Erweiterung, die die Wahl im Grundraster verlangt; Einstellungen in einer anderen Richtung
+   zählen für die Wahl nicht, und der Nachtrag nennt sie.
 5. Das Hauptraster startet nicht ohne Rückfrage, wenn bei keiner Einstellung der Deckel
    oder das Budget hält, oder wenn das Trainingsziel des Pfad-Arms oder der
    Kapazitätskontrolle mehr als 5 % über dem des gewählten Deckel-Arms liegt.
@@ -690,7 +707,8 @@ angenommen ist die Zählung ab 0. Zuerst läuft ein eigener Pilot mit den neun D
 desselben Rasters (Stufe 1 ohne LIN; Seed 100, 1 220 Schritte). Gewählt wird nach den Regeln
 1 und 4 und nicht nach der Nähe zu Tabelle 7. Dann folgt ein Lauf von Arm 1 mit der gewählten Einstellung
 (Seed 0, 100 M Tokens). Hält der Deckel im Pilot bei keiner Einstellung, ist die Kalibrierung
-verfehlt.
+verfehlt. Solange die Wahl dieses Piloten nach Regel 4 nicht endgültig ist, steht die
+Kalibrierung aus und fehlt in der Messkette.
 
 Bestanden ist die Kalibrierung, wenn für den gewählten Lauf gilt:
 
