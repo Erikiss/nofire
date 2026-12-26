@@ -147,9 +147,14 @@ def make_arm_weights(sess, seed: int, spec, perturb: float = 0.05, save: bool = 
     student, _ = build_student(spec, ad, basis, xc, seed)
     if perturb:
         gen = torch.Generator().manual_seed(1000 + seed)
+        centers = {s: student.side(s).x_center.clone() for s in ("q", "k")}
+        for s in ("q", "k"):  # perturb in the uncentred form (function-preserving round trip)
+            student.side(s).set_center(torch.zeros_like(centers[s]))
         with torch.no_grad():
             for p in student.parameters():
                 p.add_(perturb * p.abs().mean() * torch.randn(p.shape, generator=gen))
+        for s in ("q", "k"):
+            student.side(s).set_center(centers[s])
     folded = student.eval().fold()
     if save:
         save_folded(str(sess.paths.weights(seed, spec.name)), folded, {"arm": spec.name, "seed": str(seed)})

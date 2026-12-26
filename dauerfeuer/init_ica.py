@@ -12,8 +12,11 @@
    [0.8, 2.5]).
 
 Deviations that are our own choice (function-preserving): every neuron is rescaled so that
-its pre-activation has unit variance on the calibration tokens, and a native Q/K bias
-(Pythia has one, the models of the source do not) is folded into the pre-activation.
+its pre-activation has unit variance on the calibration tokens, a native Q/K bias (Pythia
+has one, the models of the source do not) is folded into the pre-activation, and, after
+everything above, the encoder of every side without pinning is re-expressed to read
+``x - c`` with ``c`` the mean of the calibration inputs (``QKSide.set_center``: the
+thresholds absorb ``W c``; see the docstring of ``neurons`` for why).
 """
 
 from __future__ import annotations
@@ -228,7 +231,14 @@ def init_side(side: QKSide, which: str, adapter: AttentionAdapter, basis: Basis 
 def build_student(spec: ArmSpec, adapter: AttentionAdapter, basis: Basis | None, x_calib: torch.Tensor,
                   seed: int, pin_momentum: float = 0.05) -> tuple[QKNeurons, dict[str, float]]:
     """Create and initialise the neuron layer of one arm.  Arms of the same seed share the
-    ICA basis; their random parts are drawn from a generator derived from (seed, arm name)."""
+    ICA basis; their random parts are drawn from a generator derived from (seed, arm name).
+
+    When both sides are initialised (thresholds, identity, gains, dense path), every side
+    without pinning is centred on the mean of the calibration inputs
+    (``QKSide.set_center(x_calib.mean(0))``), which leaves the initial function as it is up
+    to float32 rounding.  Diagnostics per side (``q_``/``k_`` prefix): those of
+    :func:`init_side` and ``center_norm``, the L2 norm of the centre the side's encoder
+    subtracts (0 for a pinned side)."""
     import zlib
 
     student = QKNeurons(adapter.geometry, spec, pin_momentum=pin_momentum).to(x_calib.device)
@@ -237,5 +247,10 @@ def build_student(spec: ArmSpec, adapter: AttentionAdapter, basis: Basis | None,
     for which in ("q", "k"):
         for key, val in init_side(student.side(which), which, adapter, basis, x_calib, spec, gen).items():
             diag[f"{which}_{key}"] = val
+    center = x_calib.mean(0)
+    for which in ("q", "k"):
+        side = student.side(which)
+        side.set_center(center)  # a no-op on a pinned side
+        diag[f"{which}_center_norm"] = float(side.x_center.norm())
     student.train()
     return student, diag

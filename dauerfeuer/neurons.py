@@ -2,18 +2,43 @@
 
 Per head and side (query or key), following the original recipe:
 
-    pre = W x + b                       (queries)
-    pre = (W x - mu) / sqrt(var + eps) + b    (keys, "K-pinning": batch statistics while
+    pre = W (x - c) + b                 (every side without pinning: the queries, both sides
+                                         of the linear control; c fixed at initialisation:
+                                         the mean of the calibration inputs)
+    pre = (W x - mu) / sqrt(var + eps) + b    (keys with "K-pinning": batch statistics while
                                                training, an EMA of them at inference)
     z   = ReLU(pre)
     y   = gain * sum_a z_a D_a          (no decoder bias, no linear skip)
 
-Arms 3 and 4 of the experiment add a *dense path* next to the neurons:
+The centre ``c`` (buffer ``QKSide.x_center``, not trained) is our own choice for every side
+without pinning: the queries of the default arms, both sides of the linear control.  It does
+not change the function class (``b`` absorbs ``W c``), only the optimisation.  With the
+identity straight-through estimator of the firing-rate hinge (carrier ``pre.mean((0, 1))``,
+``losses.cap_hinge``) the hinge gradient reaches the encoder weights along the batch mean of
+what the encoder reads, and AdamW normalises every entry, so one step moves the offset of a
+pre-activation by about ``lr * ||mean_batch(x - c)||_1``.  The layer input has a large mean
+(Pythia-410m, layer 8: |mean x| / rms|x| = 0.45, ``||mean x||_1`` about 230).  With ``c = 0``
+that offset step is hundreds of times the step of the threshold, and it points the same way
+in every batch, so the steps add up.  With ``c`` = the calibration mean what is left is the
+deviation of the batch mean from ``c``.  For one batch it is not small (same layer, batches
+of 4 x 1024 tokens: 0.4 to 0.6 times ``||mean_batch x||_1``), but its direction changes in
+part from batch to batch (averaged over six batches an L1 norm of 81 is left, against 213
+without the centre; ``c`` from 12 sequences there), so a sustained move of the offset along
+the weights is slower than without the centre.  How a sustained move splits between weights
+and threshold has not been measured.  That holds for every sustained move of the offset,
+including the large ones by which a budget arm lets single neurons fire densely: they take
+more steps than without the centre.  With the threshold as
+the only carrier the same holds for the steps by which the fidelity terms move the weights:
+without the centre they rebuild the offset along ``mean x``.  A pinned side ignores ``c``:
+subtracting the batch mean of ``W x`` (or its EMA) removes any constant shift anyway.
 
-    y  +=  c  +  B (A x)                (c: static bias, B A: linear map of rank r)
+Arms 3 and 4 of the experiment add a *dense path* next to the neurons (it reads ``x``):
 
-``fold()`` turns a trained side into plain inference tensors ``z = act(W x + b)``,
-``y = sum_a z_a d_a (+ dense path)`` which is what evaluation and analysis use.
+    y  +=  s  +  B (A x)                (s: static bias, B A: linear map of rank r)
+
+``fold()`` turns a trained side into plain inference tensors ``z = act(W x + b)`` (centre and
+pinning statistics folded into ``b``), ``y = sum_a z_a d_a (+ dense path)`` which is what
+evaluation and analysis use.
 """
 
 from __future__ import annotations
@@ -29,6 +54,15 @@ from .config import ArmSpec
 
 PIN_EPS = 1e-5
 
+# Format of the trainable student (``QKNeurons``) and of what a training run writes from it
+# (checkpoints with model and optimiser state, done markers, arm meta).  Format 1: every side
+# without pinning reads ``x - x_center`` (buffer in the state dict).  The code before the
+# centring had no marker.  The trainer's run identity carries this value, so products of a run
+# in another format are neither resumed nor skipped as current; change it whenever the
+# parametrisation of a live side changes.  Folded weights (``fold()``) are ``act(W x + b)`` in
+# every format: the marker is about how they were trained, so the run identity carries it.
+STUDENT_FORMAT = "centred-input-1"
+
 
 @dataclass
 class SideOut:
@@ -39,8 +73,36 @@ class SideOut:
     fired: torch.Tensor  # [B, T, H, M] bool
 
 
-class QKSide(nn.Module):
-    """All heads of one side (query or key) of one layer."""
+class _CentredState(nn.Module):
+    """``load_state_dict`` as in torch, except that a strict load which fails because the state
+    dict has no ``x_center`` says why: it was written by the code before the input centring
+    (e.g. a training checkpoint).  Read with a zero centre it would compute its old function,
+    but it belongs to the other parametrisation, and so does the optimiser state saved with
+    it: a run must not be continued from it."""
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        try:
+            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        except RuntimeError as err:
+            missing = [k for k in self.state_dict() if k.rsplit(".", 1)[-1] == "x_center" and k not in state_dict]
+            if not (strict and missing):
+                raise
+            raise RuntimeError(
+                f"{err}\n\t{', '.join(missing)}: the state dict was written before the input centring (since then "
+                "the encoder of a side without pinning reads x - x_center); a training checkpoint from before "
+                "cannot be continued, its phase has to be trained again") from err
+
+
+class QKSide(_CentredState):
+    """All heads of one side (query or key) of one layer.
+
+    Without pinning the encoder reads ``x - x_center``: ``pre = W (x - x_center) + b``.  The
+    buffer ``x_center`` ``[d_model]`` (saved in the state dict, never trained) is zero until
+    :meth:`set_center` sets it; ``init_ica.build_student`` sets the mean of the calibration
+    inputs.  A pinned side ignores ``x_center``: its pre-activation subtracts the batch mean
+    of ``W x`` (training) or the EMA of it (inference), which removes any constant shift
+    ``W c``, so a centre would change nothing but the bookkeeping; :meth:`set_center` leaves a
+    pinned side, and its zero ``x_center``, as they are."""
 
     def __init__(self, n_heads: int, n_neurons: int, d_model: int, d_head: int, *, activation: str = "relu",
                  pin: bool = False, static_bias: bool = False, dense_rank: int = 0,
@@ -66,13 +128,15 @@ class QKSide(nn.Module):
         self.register_buffer("pin_var", torch.ones(H, M))
         self.register_buffer("radius_w", torch.ones(H))
         self.register_buffer("radius_dec", torch.ones(H))
+        self.register_buffer("x_center", torch.zeros(d_model))
 
     # ------------------------------------------------------------------ forward
     def preact(self, x: torch.Tensor) -> torch.Tensor:
         H, M = self.n_heads, self.n_neurons
-        raw = F.linear(x, self.enc_w.view(H * M, self.d_model)).view(*x.shape[:-1], H, M)
         if not self.pin:
+            raw = F.linear(x - self.x_center, self.enc_w.view(H * M, self.d_model)).view(*x.shape[:-1], H, M)
             return raw + self.enc_b
+        raw = F.linear(x, self.enc_w.view(H * M, self.d_model)).view(*x.shape[:-1], H, M)
         if self.training:
             # batch statistics over all tokens except position 0 (as in the original recipe)
             body = raw[:, 1:] if raw.shape[1] > 1 else raw
@@ -115,6 +179,23 @@ class QKSide(nn.Module):
 
     # ------------------------------------------------------------------ constraints / export
     @torch.no_grad()
+    def set_center(self, center: torch.Tensor) -> None:
+        """Let the encoder read ``x - center`` without changing the function: ``enc_b += W
+        (center - x_center)`` per head and neuron (accumulated in float64 from the stored
+        float32 values, cast back), then ``x_center = center``.  Outputs change by float32
+        rounding only.  A no-op on a pinned side (its ``x_center`` stays zero)."""
+        if self.pin:
+            return
+        center = center.detach().to(device=self.x_center.device, dtype=self.x_center.dtype)
+        if tuple(center.shape) != (self.d_model,):
+            raise ValueError(f"the centre must have shape ({self.d_model},), got {tuple(center.shape)}")
+        if not bool(torch.isfinite(center).all()):
+            raise ValueError("the centre must be finite")
+        shift = torch.einsum("hmd,d->hm", self.enc_w.double(), center.double() - self.x_center.double())
+        self.enc_b.copy_((self.enc_b.double() + shift).to(self.enc_b.dtype))
+        self.x_center.copy_(center)
+
+    @torch.no_grad()
     def set_radii(self) -> None:
         self.radius_w.copy_(self.enc_w.flatten(1).norm(dim=1))
         self.radius_dec.copy_(self.dec.flatten(1).norm(dim=1))
@@ -128,13 +209,18 @@ class QKSide(nn.Module):
 
     @torch.no_grad()
     def fold(self) -> "FoldedSide":
-        """Inference form with gains and pinning statistics folded in (EMA statistics)."""
+        """Inference form ``z = act(W x + b)`` with gains, pinning statistics (EMA) and the
+        input centre folded in: a pinned side has ``W = enc_w / sqrt(pin_var + eps)``, ``b =
+        enc_b - pin_mean / sqrt(pin_var + eps)``; a side without pinning ``W = enc_w``, ``b =
+        enc_b - W x_center`` (accumulated in float64, cast back)."""
         if self.pin:
             c = torch.rsqrt(self.pin_var + PIN_EPS)
             W = self.enc_w * c[..., None]
             b = self.enc_b - self.pin_mean * c
         else:
-            W, b = self.enc_w.clone(), self.enc_b.clone()
+            W = self.enc_w.clone()
+            shift = torch.einsum("hmd,d->hm", self.enc_w.double(), self.x_center.double())
+            b = (self.enc_b.double() - shift).to(self.enc_b.dtype)
         dec = self.dec * self.gain[:, None, None]
         return FoldedSide(
             W=W.detach().clone(), b=b.detach().clone(), dec=dec.detach().clone(), activation=self.activation,
@@ -224,7 +310,7 @@ class FoldedSide:
                           dp_A=state.get(f"{prefix}dp_A"), dp_B=state.get(f"{prefix}dp_B"))
 
 
-class QKNeurons(nn.Module):
+class QKNeurons(_CentredState):
     """Query side and key side of one layer for one experimental arm."""
 
     def __init__(self, geometry: Geometry, spec: ArmSpec, pin_momentum: float = 0.05) -> None:

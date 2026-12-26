@@ -42,10 +42,19 @@ python checks/sondierung_deckel/cap_probe.py configs/pythia410m_core.yaml 8 OUT 
 python checks/sondierung_deckel/cap_probe2.py configs/pythia410m_core.yaml 8 OUT DATA_ROOT 240 2 1 64
 ```
 
-Die Skripte liefen gegen den Paketstand von Commit `e0e1979`. Damals zentrierte
-`build_student` noch nicht, deshalb zentriert `cap_probe2.py` selbst (`centre_q`). Mit dem
-heutigen Paket zentriert schon `build_student`. Die Varianten „ohne Zentrierung“ brauchen
-dann einen Student mit Zentrum null.
+Lauf 1 und 2 liefen gegen den Paketstand von Commit `e0e1979`, Lauf 3 gegen `3ee4b5f`.
+Damals zentrierte `build_student` noch nicht; die Query-Seite zentrierten `cap_probe2.py` und
+`cap_probe3.py` selbst. Seit das Paket zentriert (`QKSide.set_center`; `build_student` setzt
+das Mittel der Kalibrierungseingaben), setzen die Skripte das Zentrum ausdrücklich: null für
+Lauf 1 und für die Varianten ohne Zentrierung, das Kalibrierungsmittel für die zentrierten.
+So rechnen sie mit dem heutigen Paket dasselbe wie damals. Auf dem kleinen NeoX-Testmodell
+weichen die angepassten Skripte mit dem heutigen Paket in keiner protokollierten Zahl um mehr
+als 4,7e-7 (relativ) von den alten Skripten mit dem alten Paket ab. Die alte eigene
+Zentrierung ergäbe mit dem heutigen Paket eine doppelte (der Encoder läse x − 2 c), und die
+Varianten ohne Zentrierung wären zentriert.
+
+Gelaufen ist jeweils die Fassung vor dieser Anpassung: Lauf 1 und 2 mit den Skripten aus
+Commit `3b2636d`, Lauf 3 mit der Fassung aus Commit `8d92614` (SHA-256 `19329390…`).
 
 ## Ergebnisse
 
@@ -85,8 +94,15 @@ Lauf 2 stieg die höchste Query-Rate von A2 ohne Zentrierung stetig bis 0,94. Mi
 blieb sie flach und lag nach 240 Schritten bei 0,41; dicht waren 60 gegen 50 Neuronen.
 
 - Ohne Zentrierung verschiebt ein AdamW-Schritt den Versatz eines Neurons über die Gewichte
-  um bis zu Lernrate × Summe der Beträge des Eingabemittels. Das sind etwa 228 × Lernrate.
-- Mit Zentrierung bleibt dafür vor allem die Schwelle mit etwa einer Lernrate je Schritt.
+  um bis zu Lernrate × Summe der Beträge des Eingabemittels. Das sind etwa 228 × Lernrate,
+  in jedem Batch in dieselbe Richtung; die Schritte addieren sich.
+- Mit Zentrierung bleibt über die Gewichte die Abweichung des Batch-Mittels von c. Sie ist je
+  Batch nicht klein: In Schicht 8, mit Batches zu 4 × 1 024 Tokens, ist sie das 0,4- bis
+  0,6-Fache der Summe ohne Zentrierung. Ihre Richtung wechselt aber zum Teil von Batch zu
+  Batch: Über sechs Batches gemittelt bleibt eine Summe der Beträge von 81, ohne Zentrierung
+  213 (c dort aus 12 Sequenzen, im Lauf aus 128). Eine anhaltende Verschiebung über die
+  Gewichte ist damit langsamer als ohne Zentrierung. Wie sie sich auf Gewichte und Schwelle
+  verteilt, ist nicht gemessen.
 
 Lauf 2 hat den Lernratenplan auf 240 Schritte gestaucht. Die Schwelle konnte sich dort
 höchstens um etwa 0,2 bewegen, im Hauptlauf mit 6 103 Schritten um etwa 5. Die Voraktivierungen

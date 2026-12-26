@@ -105,11 +105,16 @@ Batchgröße oder den Koeffizienten des Deckels. Gesetzt sind hier (Annahmen, be
   Schwelle und die Gewichte des Neurons. Budget-Arme: (r̄_h − Budget_h)² auf der mittleren
   Feuerrate r̄_h eines Heads, mal Zahl der Neuronen, in beide Richtungen: A2 soll pro Token
   so viele aktive Neuronen haben wie A1, nicht mehr und nicht weniger.
-- Die Query-Neuronen lesen x − c statt x, mit festem c: dem Mittel der Kalibrierungseingaben.
-  Beim Start übernimmt die Schwelle W c, die Funktion bleibt gleich; der Export faltet c
-  zurück in die Schwelle. Ohne diese Zentrierung verstummt mit AdamW die Mehrheit der
-  Query-Neuronen von Arm 1 (gemessen, `docs/entscheidungen.md`, Abschnitt 2). Die
-  Key-Neuronen zentriert schon das Pinning der Quelle. Das gilt für alle Arme.
+- Jede Seite ohne Pinning liest x − c statt x, mit festem c: dem Mittel der
+  Kalibrierungseingaben. Das sind die Query-Neuronen aller Arme und beide Seiten der
+  linearen Kontrolle LIN. Beim Start übernimmt die Schwelle W c, die Funktion bleibt gleich;
+  der Export faltet c zurück in die Schwelle. Ohne diese Zentrierung verstummt mit AdamW die
+  Mehrheit der Query-Neuronen von Arm 1 (gemessen, `docs/entscheidungen.md`, Abschnitt 2).
+  Die Key-Neuronen der übrigen Arme zentriert schon das Pinning der Quelle. Das gilt für alle
+  Arme. Die Zentrierung bremst auch die Budget-Arme: Die großen Verschiebungen, mit denen
+  einzelne Neuronen dicht feuern, brauchen dann mehr Schritte (Sondierung 2: höchste
+  Query-Rate von A2 nach 240 Schritten 0,41 mit, 0,94 ohne Zentrierung). Ob A2 in der Länge
+  des Piloten aufholt, prüft Sondierung 3 (`checks/sondierung_deckel/README.md`).
 - 6 103 Schritte zu 16 × 1 024 Tokens. AdamW (Betas 0,9 und 0,99, kein Weight Decay,
   Gradienten-Clipping 1,0) mit Rückprojektion auf die Sphäre; Grundlernrate 1e-3;
   Lernratenplan der Quelle (2 % Aufwärmen, flach bis 75 %, danach Abfall). Die Quelle

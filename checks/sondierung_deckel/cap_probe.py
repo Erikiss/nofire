@@ -70,6 +70,7 @@ VARIANTS = [("A1_bias", ArmSpec(name="A1_bias", rate_cap=0.07, lr_scale=lr_scale
 arms = []
 for name, spec, variant in VARIANTS:
     student, _ = build_student(spec, adapter, basis, x_calib, seed, tcfg.pin_momentum)
+    student.side("q").set_center(torch.zeros_like(x_calib[0]))  # run 1 had no centring: the encoder reads x
     budget = None
     if spec.budget_from is not None:
         budget = {s: torch.full((student.side(s).n_heads,), 0.07) for s in SIDES}

@@ -326,7 +326,8 @@ MATRICES = ("enc_w", "dec", "dp_A", "dp_B")  # parameter group of the work-packa
 def _fold_by_hand(student):
     """Inference weights written out: a pinned side has ``W = enc_w / sqrt(pin_var + eps)`` and
     ``b = enc_b - pin_mean / sqrt(pin_var + eps)`` (EMA statistics, ``eps = neurons.PIN_EPS``),
-    every side ``dec = dec * gain``; the dense path is copied."""
+    a side without pinning ``W = enc_w`` and ``b = enc_b - enc_w x_center`` (its encoder reads
+    ``x - x_center``), every side ``dec = dec * gain``; the dense path is copied."""
     sides = {}
     for name in SIDES:
         sd = student.side(name)
@@ -334,6 +335,8 @@ def _fold_by_hand(student):
         if sd.pin:
             c = 1.0 / torch.sqrt(sd.pin_var + PIN_EPS)
             W, b = W * c[..., None], b - sd.pin_mean * c
+        else:
+            b = b - torch.einsum("hmd,d->hm", W, sd.x_center.detach())
         sides[name] = FoldedSide(W=W, b=b, dec=sd.dec.detach() * sd.gain.detach()[:, None, None],
                                  activation=student.spec.activation,
                                  dp_bias=sd.dp_bias.detach().clone() if sd.static_bias else None,
@@ -671,8 +674,9 @@ def test_the_cap_acts(behaviour_run):
     assert over["free"]["k"] > 0.9 and over["capped"]["k"] < 0.1
     assert over["capped"]["q"] < over["free"]["q"] - 0.05
     assert sum(over["capped"].values()) < 0.5 * sum(over["free"].values())
-    if arch == "qwen":  # the tiny NeoX query side follows slowly (its encoder can offset the thresholds)
-        assert over["free"]["q"] > 0.9 and over["capped"]["q"] < 0.1
+    # also on the query side of the tiny NeoX layer (|mean x| / rms|x| = 0.7), since its encoder
+    # reads x - x_center: before, the weights rebuilt the offset along mean x (capped q 0.60)
+    assert over["free"]["q"] > 0.9 and over["capped"]["q"] < 0.1
     # the constraint record of a cap arm: kept exactly when no neuron is above 1.15 x cap
     for name in ("A1", "free", "capped"):
         meta = read_json(sess.paths.arm_meta(0, name))
@@ -700,12 +704,16 @@ def test_budget_arm_approaches_the_budget_per_head_not_per_neuron(behaviour_run)
     assert read_json(sess.paths.arm_meta(0, "B0"))["constraint"]["met"] is False  # flagged
     if arch == "neox":
         # ... and "at the budget" is a statement about the head mean only: two-sided within a
-        # quarter of the initial gap, while many single neurons fire far above the 0.2 cap of A1
+        # quarter of the initial gap, while many single neurons fire far above their head's
+        # budget (a per-neuron cap at that level would allow none above 1.15 x budget).  The
+        # budget is A1's held-out rate per head: 0.09 to 0.10 here, since A1's query side holds
+        # its 0.2 cap; before the input centring it did not, and the budget was 0.19 to 0.21.
         for side in SIDES:
             target = torch.tensor(meta["budget"][side]["target"], dtype=torch.float64)
             start = torch.tensor(meta["budget"][side]["start"], dtype=torch.float64)
             assert ((rates[side].mean(dim=1) - target).abs() <= 0.25 * (start - target)).all()
-        assert int((rates["q"] > 1.15 * 0.2).sum()) >= 10 and float(rates["q"].max()) > 0.5
+        q_budget = torch.tensor(meta["budget"]["q"]["target"], dtype=torch.float64)[:, None]  # [H, 1]
+        assert int((rates["q"] > 1.15 * q_budget).sum()) >= 10 and float((rates["q"] / q_budget).max()) > 2.5
         assert meta["heldout_rates"]["q"]["n_dense"] >= 10
         assert math.isnan(as_float(meta["heldout_rates"]["q"]["frac_over_cap"]))  # no per-neuron cap to exceed
 

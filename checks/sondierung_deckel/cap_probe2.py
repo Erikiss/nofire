@@ -74,22 +74,18 @@ VARIANTS = [
 ]
 
 
-def centre_q(student, xbar):
-    """Query encoder reads x - xbar (fixed calibration mean); threshold shifted so that the
-    function is unchanged: W (x - xbar) + (b + W xbar) = W x + b."""
-    side = student.side("q")
-    with torch.no_grad():
-        side.enc_b.add_(torch.einsum("hmd,d->hm", side.enc_w, xbar))
-    side.register_buffer("x_center", xbar.clone())
-    orig = side.preact
-    side.preact = lambda x, _o=orig, _s=side: _o(x - _s.x_center)
+def centre_q(student, centre):
+    """Query encoder reads x - centre, the function unchanged (the threshold absorbs W centre):
+    the package's QKSide.set_center.  build_student has already set the calibration mean, so
+    the centred variants pass xbar (no change) and the uncentred ones a zero centre (the
+    encoder reads x, as at the commit the runs used; see README.md)."""
+    student.side("q").set_center(centre)
 
 
 arms = []
 for name, spec, centred, two_sided in VARIANTS:
     student, _ = build_student(spec, adapter, basis, x_calib, seed, tcfg.pin_momentum)
-    if centred:
-        centre_q(student, xbar)
+    centre_q(student, xbar if centred else torch.zeros_like(xbar))
     budget = None
     if spec.budget_from is not None:
         budget = {s: torch.full((student.side(s).n_heads,), 0.07) for s in SIDES}
