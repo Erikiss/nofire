@@ -286,12 +286,17 @@ def boot_median_over_links(values: np.ndarray, link_doc: np.ndarray, weights: np
 
 
 # --------------------------------------------------------------------------- seeds
-def seed_criterion(a: np.ndarray, b: np.ndarray) -> dict:
+# the two readings of the seed criterion that section 13 leaves open ("Seed-Kriterium"), the
+# default first: the wording of the brief plus sign and paired t-test, or sign and paired t-test only
+SEED_CRITERION_MODES = ("wortlaut_plus", "vorzeichen_t")
+
+
+def seed_criterion(a: np.ndarray, b: np.ndarray, mode: str = "wortlaut_plus") -> dict:
     """Does the difference between two series of per-seed values count against the spread
     between seeds?
 
     ``a``, ``b``: one value per seed (same seeds, same order; arms of one seed share data order
-    and starting basis).  With ``d = a - b`` per seed the criterion is met if all three hold:
+    and starting basis).  With ``d = a - b`` per seed the three clauses are
 
     1. ``consistent_sign``: every ``d`` has the sign of the mean difference;
     2. ``exceeds_within_sd``: ``|mean(d)|`` is larger than the pooled standard deviation over
@@ -299,8 +304,15 @@ def seed_criterion(a: np.ndarray, b: np.ndarray) -> dict:
     3. ``paired_t``: ``|mean(d)| > t(0.975, n - 1) * sd(d) / sqrt(n)``, the paired t-test over
        seeds at the two-sided 5 % level.
 
+    ``mode`` (:data:`SEED_CRITERION_MODES`; docs/praeregistrierung.md, section 13, row
+    "Seed-Kriterium"): with "wortlaut_plus" (the default, section 4) the criterion is met if all
+    three hold; with "vorzeichen_t" ("nur Vorzeichen und gepaarter t-Test") if clauses 1 and 3
+    hold.  All three clauses are reported in both modes, and ``mode`` names the one ``met`` uses.
+
     ``met`` is ``True``/``False``, or ``None`` if it cannot be evaluated (fewer than two seeds,
     a missing value).  An unmet criterion means "not shown", never "refuted"."""
+    if mode not in SEED_CRITERION_MODES:
+        raise ValueError(f"mode must be one of {list(SEED_CRITERION_MODES)}, not {mode!r}")
     a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
     if a.shape != b.shape or a.ndim != 1:
         raise ValueError("seed-level values must be two vectors of equal length")
@@ -308,7 +320,7 @@ def seed_criterion(a: np.ndarray, b: np.ndarray) -> dict:
     d = a - b
     out = {"n_seeds": int(n), "diff": float(d.mean()) if n else float("nan"), "diff_per_seed": d.tolist(),
            "sd_within": float("nan"), "sd_paired": float("nan"), "t_critical": float("nan"),
-           "consistent_sign": None, "exceeds_within_sd": None, "paired_t": None, "met": None}
+           "consistent_sign": None, "exceeds_within_sd": None, "paired_t": None, "met": None, "mode": mode}
     if n < 2 or np.isnan(d).any():
         return out
     diff = out["diff"]
@@ -318,9 +330,10 @@ def seed_criterion(a: np.ndarray, b: np.ndarray) -> dict:
     consistent = bool(diff != 0 and np.all(np.sign(d) == np.sign(diff)))
     exceeds = bool(abs(diff) > sd_within)
     paired = bool(abs(diff) > tcrit * sd_paired / np.sqrt(n))
+    met = consistent and paired and (exceeds or mode == "vorzeichen_t")
     return {**out, "sd_within": sd_within, "sd_paired": sd_paired, "t_critical": tcrit,
             "consistent_sign": consistent, "exceeds_within_sd": exceeds, "paired_t": paired,
-            "met": bool(consistent and exceeds and paired)}
+            "met": bool(met)}
 
 
 def every_seed(values: np.ndarray, side: str, threshold: float | np.ndarray) -> bool | None:

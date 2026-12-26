@@ -3,12 +3,12 @@ descriptive tables of the report.
 
 The report is built from the result files alone, on any machine: this module reads JSON and
 NPZ files with json and numpy and imports only the pure modules ``config``, ``paths``,
-``endpoints`` and ``gates``; nothing here imports torch or opens a model.  Every file is read
-once, as bytes; the SHA-256 of these bytes is recorded under ``inputs`` and the same bytes are
-parsed.
+``endpoints``, ``gates`` and ``pins``; nothing here imports torch or opens a model.  Every file is
+read once, as bytes; the SHA-256 of these bytes is recorded under ``inputs`` and the same bytes
+are parsed.
 
 :func:`collect` ``(cfg, out_root, seeds=None)`` returns (``seeds``: a subset of the config's
-seeds, prereg section 13; see :func:`collect`)
+seeds, for an interim report that is no finding; see :func:`collect`)
 
     bundle       the bundle of ``endpoints.analyse`` (layout: module docstring of
                  ``dauerfeuer/endpoints.py``; its ``design`` is :func:`design_of`), or None when
@@ -29,6 +29,11 @@ Conventions
 ``data.eval_docs`` evaluation documents in the order of the token pool, ``T`` = ``data.seq_len``;
 a measure ``m`` is ``KN`` (next-token KL, ``kl_next`` in the files) or ``KA`` (attention KL,
 ``kl_attn``).  A run is one (seed, arm).
+
+A run whose ``meta.json`` records that it did not run -- ``diverged`` (``{step, error}``) or
+``not_trained`` (``{reason}``: its budget source did not run), both written by the training,
+which keeps no weights of such an arm -- is named once under problems and did not run; its
+missing files are not named besides (:meth:`_Collector.read_run`, the table ``runs``).
 
 A run is usable when its ``meta.json``, evaluation JSON and evaluation NPZ exist and agree: the
 same seed and arm; the evaluation's offsets, documents and window length are the config's; the
@@ -151,7 +156,7 @@ from typing import Any
 
 import numpy as np
 
-from . import endpoints, gates
+from . import endpoints, gates, pins
 from .config import ExperimentCfg, config_to_dict
 from .paths import RunPaths
 
@@ -173,6 +178,11 @@ INTACT_RTOL = 1e-2
 # the training gap (prereg section 7, "geglättet"): logged steps with step / steps in these
 # half-open intervals ("die letzten 5 % vor 75 % und vor 100 % der Schritte")
 GAP_WINDOWS = {"gap_75": (0.70, 0.75), "gap_end": (0.95, 1.0)}
+# the name of that quantity in the problems
+GAP_NAME = "Lücke im Treue-Fehler der Trainings-Batches"
+# arrays of the decomposition NPZ that only the descriptive table "Block und Nachbarn" reads
+# (:meth:`_Collector._descriptive_arrays`)
+DESCRIPTIVE_ARRAYS = ("nb_kl_next_doc", "nb_fully_matched", "blk_r2_dist", "nb_blk_r2_dist", "block_names")
 # a ratio of signed sums is NaN when |denominator| < RATIO_GUARD_REL * sum |terms|, as
 # evaluate.RATIO_GUARD_REL for the block shares of the evaluation JSON
 RATIO_GUARD_REL = 1e-6
@@ -190,6 +200,15 @@ NB_LINKS_REASON = "Nachbarkontrolle des Seeds nicht verwendet: seine starken Lin
 # why the neighbour summary of a seed of the budget arm is not used when the bundle holds no neighbour
 # control (:meth:`_Collector.bundle_neighbors` names the cause as a problem)
 NB_ABSENT_REASON = "Nachbarkontrolle des Budget-Arms nicht im Bündel (der Grund steht bei den Problemen)"
+# why the table "Block und Nachbarn" has no number for a seed of the budget arm none of whose neighbour
+# draws covers a query head (E4 counts no such draw: its sums over the covered heads are empty)
+NB_UNCOVERED_REASON = "in keiner Nachbarziehung des Seeds ist ein Query-Head gedeckt; E4 zählt keine solche Ziehung"
+# why the parts of that table that are taken over the covered heads of a draw are unknown
+NB_COVERED_MISSING = "welche Heads in den Nachbarziehungen abgedeckt sind, fehlt (nb_covered_head)"
+# the families of the pilot whose next-best setting pilot_choice.json records as "<family>_nearest"
+# when none of their settings holds: the cap families (docs/praeregistrierung.md, section 10, rule 4;
+# gates.choose_family gives them the nearness of rule 4)
+PILOT_NEAREST = ("cap", "alt_cap")
 SIDE_PROBLEMS = {
     SIDE_REASONS["unplanned"]: "Der Vergleich F enthält {names}: die Konfiguration plant diesen Seed für den Arm nicht; "
                                "diese Vergleiche fehlen.",
@@ -368,8 +387,9 @@ def definitions_of(cfg: ExperimentCfg) -> list[dict]:
 
 def subset_seeds(cfg: ExperimentCfg, seeds: list[int] | None) -> list[int]:
     """The seeds a collection covers, in config order: every seed of the config (``seeds`` None),
-    or the subset ``seeds`` (prereg section 13: the seeds that ran first are evaluated before the
-    others).  ValueError for an empty subset, a seed twice or a seed the config does not have."""
+    or the subset ``seeds`` (an interim report on the seeds that ran first; the finding is the
+    report on all planned seeds).  ValueError for an empty subset, a seed twice or a seed the
+    config does not have."""
     every = [int(s) for s in cfg.seeds]
     if seeds is None:
         return every
@@ -484,8 +504,14 @@ class _Collector:
         self.link_mismatch: list[str] = []
         self.dc_den: dict[tuple[str, int], np.ndarray] = {}   # [2, D] links with positive mass per side
         self.links_unusable: set[tuple[str, int]] = set()      # runs whose links are not the baselines'
+        # runs whose meta.json records that they did not run: {"status": "diverged", "step", "error"} or
+        # {"status": "not_trained", "reason"}
+        self.not_run: dict[tuple[str, int], dict] = {}
+        self.not_run_pins: dict[tuple[str, int], Any] = {}
+        self._pin: dict | None = None                           # :meth:`calibration_pin`, once computed
         self.code_seen: dict[str, dict[str, list[str]]] = {}   # module -> code SHA-256 -> files
         self._calibration: dict[str, dict | None] = {}
+        self._pilot_file: tuple[dict | None, Path | None] | None = None   # :meth:`read_pilot_file`, once read
         d = cfg.design
         roles = {role: getattr(d, role) for role in BUDGET_ROLES}
         self.budget_roles = {name: role for role, name in roles.items() if name}
@@ -650,8 +676,10 @@ class _Collector:
     def read_run(self, seed: int, arm: str) -> _Run | None:
         """One (seed, arm) if it is usable (module docstring), else None with the reason under
         problems.  A run whose ``meta.json`` records ``diverged`` (``{step, error}``, written by
-        the training) is named as diverged and did not run; its missing files (the training
-        keeps no weights of a diverged arm) are not named besides.  The strong links of a ReLU
+        the training) is named as diverged, one that records ``not_trained`` (``{reason}``: the
+        training did not train it because its budget source did not run) as not trained; either
+        did not run and is recorded in ``not_run``, and its missing files (the training keeps no
+        weights of such an arm) are not named besides.  The strong links of a ReLU
         run's evaluation (``links_sha256``) must be those of ``baselines.json``; otherwise the
         run's link-based numbers (dense credit, the denominator of DC, the link records and,
         for the run of the budget arm, its neighbour control) are not used
@@ -664,10 +692,21 @@ class _Collector:
         if files[0].exists():
             meta = self.read_json(files[0])
             diverged = meta.get("diverged") if meta is not None else None
+            not_trained = meta.get("not_trained") if meta is not None else None
+            if diverged is not None or not_trained is not None:
+                # the training writes the calibration pin into these meta files as well
+                self.not_run_pins[(arm, seed)] = meta.get("calibration_sha256")
             if diverged is not None:
                 step, error = ((diverged.get("step"), diverged.get("error")) if isinstance(diverged, dict)
                                else (None, diverged))
+                self.not_run[(arm, seed)] = {"status": "diverged", "step": step, "error": error}
                 self.problem(f"{where}: Lauf divergiert bei Schritt {step}: {error}; der Lauf gilt als nicht gelaufen.")
+                return None
+            if not_trained is not None:
+                reason = not_trained.get("reason") if isinstance(not_trained, dict) else not_trained
+                reason = "ohne Angabe eines Grundes" if reason in (None, "") else str(reason)
+                self.not_run[(arm, seed)] = {"status": "not_trained", "reason": reason}
+                self.problem(f"{where}: der Lauf wurde nicht trainiert ({reason}).")
                 return None
         missing = [self.rel(f) for f in files if not f.exists()]
         if missing:
@@ -862,7 +901,8 @@ class _Collector:
         dj = self.read_json(jpath)
         role = self.budget_roles[arm]
         optional = ("nb_kl_attn_doc_head", "nb_stage_names", "nb_covered_head", "kl_next_tok_none",
-                    "kl_next_tok_intact", "kl_attn_tok_none", "kl_attn_tok_intact") if role == "budget" else ()
+                    "kl_next_tok_intact", "kl_attn_tok_none", "kl_attn_tok_intact", *DESCRIPTIVE_ARRAYS) \
+            if role == "budget" else ()
         got = self.read_npz(zpath, ("def_names", "def_source", "def_tau", "dense_mask_q", "dense_mask_k", "kl_next_doc",
                                     "kl_attn_doc_head", "computed", "stage_names", "scope_names"), optional)
         if dj is None or got is None:
@@ -943,13 +983,16 @@ class _Collector:
                 if not math.isclose(a, b, rel_tol=INTACT_RTOL):
                     self.problem(f"{where}: der unveränderte Arm der Zerlegung hat {m} = {a:.6g}, die Auswertung "
                                  f"{b:.6g} (relative Abweichung über {INTACT_RTOL:g}).")
-        out = {"json": dj, "npz_sha256": zsha, "blocks": blocks, "neighbors": None, "terciles": {}}
+        out = {"json": dj, "npz_sha256": zsha, "blocks": blocks, "neighbors": None, "terciles": {}, "descriptive": None}
         if role == "budget":
             # a seed without a dense neuron under the primary definition has no dense block: its
             # shares without comparison set are NaN by design (unknown if the primary definition
             # could not be read)
             has_block = primary is None or int(primary["n_dense"].sum()) > 0
             out["neighbors"] = self._neighbors(where, dj, z, ka[0, both], stage_names, Hq, has_block)
+            out["descriptive"] = self._descriptive_arrays(where, z, kn[0, both], stage_names, Hq,
+                                                          None if out["neighbors"] is None
+                                                          else out["neighbors"]["ka_damage"].shape[0])
             if self.labels:
                 out["terciles"] = self._damage_terciles(z)
         entered.append((jpath, dj))
@@ -1015,6 +1058,73 @@ class _Collector:
         return {"ka_damage": damage, "ka_damage_head": damage_head, "covered": covered, "ka_dense_head": dense_head,
                 "uncovered_share": NAN if unc is None else unc,
                 "uncovered_damage_share": NAN if unc_damage is None else unc_damage}
+
+    def _descriptive_arrays(self, where: str, z: dict, kn_both: np.ndarray, stage_names: list[str], Hq: int,
+                            n_draws: int | None) -> dict:
+        """What the descriptive table "Block und Nachbarn" (:meth:`_block_neighbor_table`) needs
+        of one seed of the budget arm besides the per-head attention KL of :meth:`_neighbors`:
+
+            kn_intact      next-token KL of the intact arm (primary definition, scope both), mean
+                           over the documents
+            kn_block [6]   the same with the dense blocks replaced, stages ``STAGES[1:]``, minus
+                           ``kn_intact``
+            kn_draws       ``[n_draws_logits, 6]``: per neighbour draw among the first
+                           ``n_draws_logits`` the mean over the documents of ``nb_kl_next_doc``
+                           minus ``kn_intact`` where the draw is fully matched
+                           (``nb_fully_matched``: every dense block has its set; in another draw
+                           some dense block keeps its place, so the next-token KL of the layer is
+                           no counterpart of the dense blocks'), NaN for every other draw; None
+                           without the arrays in the planned form (``kn_reason`` says why)
+            r2             the distance R² as read: ``names`` (the logit blocks, ``block_names``),
+                           ``block`` ``[n_block, Hq]`` (``blk_r2_dist``) and ``draws``
+                           ``[n_r2, n_block, Hq]`` (``nb_blk_r2_dist`` of the first ``n_r2 <=
+                           n_draws`` draws, NaN for a head not valid in the draw), float64; None
+                           without the arrays in the planned form (``r2_reason``).
+                           :func:`_r2_same_heads` takes the means over the same heads
+
+        ``kn_both``: ``kl_next_doc`` of the primary definition in scope both, ``[n_stage, D]``,
+        its stages named by ``stage_names``.  ``n_draws``: the neighbour draws of
+        :meth:`_neighbors` (None without them).  Missing or misshapen arrays are named once."""
+        D, need = self.D, list(STAGES[1:])
+        kn64 = kn_both.astype(np.float64)
+        intact = float(kn64[stage_names.index("intact")].mean())
+        out: dict[str, Any] = {"kn_intact": intact,
+                               "kn_block": np.array([float(kn64[stage_names.index(s)].mean()) - intact for s in need]),
+                               "kn_draws": None, "kn_reason": None, "r2": None, "r2_reason": None}
+        missing = [k for k in DESCRIPTIVE_ARRAYS if k not in z]
+        if missing:
+            self.problem(f"{where}: der Zerlegung fehlen die Felder {', '.join(missing)}; Block und Nachbarn sind dort "
+                         "nicht beschrieben (bleiben unbekannt).")
+        nb_next, matched, names = z.get("nb_kl_next_doc"), z.get("nb_fully_matched"), z.get("nb_stage_names")
+        if nb_next is None or matched is None or names is None or n_draws is None:
+            out["kn_reason"] = "Felder der Nachbarziehungen für die Next-Token-KL fehlen"
+        else:
+            names = [str(x) for x in names]
+            n_logit = nb_next.shape[0] if nb_next.ndim == 3 else -1
+            if (nb_next.ndim != 3 or nb_next.shape[1:] != (len(names), D) or not 0 <= n_logit <= n_draws
+                    or any(st not in names for st in need) or matched.dtype != np.bool_ or matched.shape != (n_draws,)):
+                out["kn_reason"] = "Felder der Nachbarziehungen für die Next-Token-KL nicht in der geplanten Form"
+                self.problem(f"{where}: nb_kl_next_doc und nb_fully_matched der Zerlegung haben nicht die geplante "
+                             "Form; die Next-Token-KL der Nachbarn bleibt unbekannt.")
+            else:
+                draws = np.stack([nb_next[:, names.index(st)].astype(np.float64).mean(axis=1) for st in need],
+                                 axis=1) - intact                                    # [n_logit, 6]
+                draws[~matched[:n_logit]] = NAN
+                out["kn_draws"] = draws
+        blk, nb_blk, block_names = z.get("blk_r2_dist"), z.get("nb_blk_r2_dist"), z.get("block_names")
+        if blk is None or nb_blk is None or block_names is None:
+            out["r2_reason"] = "Felder des Abstands-R² fehlen"
+        else:
+            block_names = [str(x) for x in block_names]
+            n_b = len(block_names)
+            if (blk.shape != (n_b, Hq) or nb_blk.ndim != 3 or nb_blk.shape[1:] != (n_b, Hq)
+                    or (n_draws is not None and nb_blk.shape[0] > n_draws)):
+                out["r2_reason"] = "Felder des Abstands-R² nicht in der geplanten Form"
+                self.problem(f"{where}: blk_r2_dist und nb_blk_r2_dist der Zerlegung haben nicht die geplante Form; das "
+                             "Abstands-R² von Block und Nachbarn bleibt unbekannt.")
+            else:
+                out["r2"] = {"names": block_names, "block": blk.astype(np.float64), "draws": nb_blk.astype(np.float64)}
+        return out
 
     def _damage_terciles(self, z: dict) -> dict:
         """Exploratory: the per-token damage of removing the primary block (scope both, stage
@@ -1558,12 +1668,81 @@ class _Collector:
 
     def calibration_for_chain(self) -> dict | None:
         """``chain["calibration"]`` of an experiment with ``design.calibration``: ``passed`` and
-        ``outside_factor3`` of that experiment's ``report/calibration.json`` when ``passed`` is a
-        yes or no; None otherwise (the check is then missing)."""
+        ``outside_factor3`` of that experiment's ``report/calibration.json`` when the main grid
+        started with this report (:meth:`calibration_pin`: every run records its fingerprint),
+        ``passed`` is a yes or no and ``outside_factor3`` a yes or no -- or None in a calibration
+        that has failed (``passed`` False) before any value was checked
+        (``gates.failed_calibration``): whether a value lies outside a factor 3 is then unknown,
+        and ``endpoints`` names that caveat as not checkable (section 7) next to the failed check.
+        None otherwise (the check is then missing)."""
         got = self.main_calibration()
-        if got is None or not isinstance(got.get("passed"), bool) or not isinstance(got.get("outside_factor3"), bool):
+        if got is None:
             return None
-        return {"passed": got["passed"], "outside_factor3": got["outside_factor3"]}
+        pinned = self.calibration_pin()["agrees"]
+        passed, outside = got.get("passed"), got.get("outside_factor3")
+        if not pinned or not isinstance(passed, bool) or not (
+                isinstance(outside, bool) or (passed is False and outside is None)):
+            return None
+        return {"passed": passed, "outside_factor3": outside}
+
+    def calibration_pin(self) -> dict | None:
+        """Whether the main grid started with the calibration that is there now
+        (docs/praeregistrierung.md, section 10: "Für die Messkette zählt der letzte
+        Kalibrierungslauf, dessen Bericht vor dem ersten Trainingsschritt des Hauptrasters
+        vorliegt; sein Fingerabdruck steht in jeder meta.json des Hauptrasters"; ``pins``).  For
+        an experiment with ``design.calibration`` (None otherwise):
+
+            current   ``pins.calibration_fingerprint`` of the calibration report read by
+                      :meth:`main_calibration` (the same bytes, read once), None without a
+                      usable report
+            runs      {arm: {seed: the ``calibration_sha256`` its meta.json records, None
+                      where it records none}} for every run of this collection that is usable
+                      or whose meta.json records that it did not run (``diverged``,
+                      ``not_trained``: the training writes the pin into these as well); a run
+                      unusable for another reason is left out (its files do not belong
+                      together, named under problems)
+            agrees    True iff there is a current fingerprint and every one of these runs
+                      records it (a run without the key -- trained before the pin, or without
+                      a calibration -- does not agree); None without a usable report (its
+                      absence is named by :meth:`main_calibration`)
+
+        A disagreement is named once under problems, and the chain has no calibration
+        (:meth:`calibration_for_chain`)."""
+        name = self.cfg.design.calibration
+        if name is None:
+            return None
+        if self._pin is not None:
+            return self._pin
+        cal = self.main_calibration()
+        current = None if cal is None else pins.calibration_fingerprint(cal)
+        runs: dict[str, dict[int, Any]] = {}
+        for spec in self.cfg.arms:
+            for seed in self.arm_seeds(spec.name):
+                key = (spec.name, int(seed))
+                if key in self.runs or key in self.not_run_pins:
+                    recorded = (self.runs[key].meta.get("calibration_sha256") if key in self.runs
+                                else self.not_run_pins[key])
+                    runs.setdefault(spec.name, {})[int(seed)] = recorded if isinstance(recorded, str) else None
+        agrees = None
+        if current is not None:
+            other: dict[str | None, dict[str, list[int]]] = {}       # fingerprint -> arm -> seeds
+            for arm, by_seed in runs.items():
+                for seed, recorded in by_seed.items():
+                    if recorded != current:
+                        other.setdefault(recorded, {}).setdefault(arm, []).append(seed)
+            agrees = not other
+            if other:
+                n_runs = sum(len(v) for v in runs.values())
+                n_other = sum(len(seeds) for by_arm in other.values() for seeds in by_arm.values())
+                parts = [f"{'keinen' if fp is None else fp[:12]}: " + ", ".join(
+                    f"{arm} (Seed{'s' if len(seeds) > 1 else ''} {', '.join(map(str, seeds))})"
+                    for arm, seeds in by_arm.items())
+                    for fp, by_arm in sorted(other.items(), key=lambda kv: (kv[0] is not None, kv[0] or ""))]
+                self.problem("Die Kalibrierung, mit der das Hauptraster gestartet ist, ist nicht die, die jetzt vorliegt "
+                             f"(Fingerabdruck jetzt {current[:12]}; {n_runs - n_other} von {n_runs} Läufen halten ihn "
+                             f"fest, die übrigen halten {'; '.join(parts)}): die Kalibrierung fehlt in der Messkette.")
+        self._pin = {"experiment": name, "current": current, "runs": runs, "agrees": agrees}
+        return self._pin
 
     def main_calibration(self) -> dict | None:
         """The content of ``report/calibration.json`` of the experiment ``design.calibration``
@@ -1640,31 +1819,36 @@ class _Collector:
 
     # ------------------------------------------------------------------ training gap
     def training_gap(self) -> dict | None:
-        """``{"gap_75", "gap_end"}``: the gap of the fidelity error on the training batches, cap
-        arm minus budget arm (``w_pattern * loss_pattern + w_output * loss_output`` of the
-        training logs, without the hinge), at the logged steps that both arms have; per seed the
-        mean over the steps ``s`` with ``s / steps`` in ``[0.70, 0.75)`` and in ``[0.95, 1)``
-        (``steps`` of meta.json; a record's ``step`` counts from 0, its loss is measured after
-        ``step`` updates), then the mean over the seeds.  None (and a problem) if, for some seed,
-        a run of the two arms is unusable, its meta.json names no number of steps, or a log, a
-        record or a window is missing."""
+        """``{"gap_75", "gap_end", "cap_end"}`` (docs/praeregistrierung.md, sections 4 and 7: the
+        smoothed gap in the fidelity error on the training batches): the gap of the fidelity
+        error on the training batches, cap arm minus budget arm (``w_pattern * loss_pattern +
+        w_output * loss_output`` of the training logs, without the hinge), at the logged steps
+        that both arms have; per seed the mean over the steps ``s`` with ``s / steps`` in
+        ``[0.70, 0.75)`` (``gap_75``) and in ``[0.95, 1)`` (``gap_end``) (``steps`` of meta.json;
+        a record's ``step`` counts from 0, its loss is measured after ``step`` updates), then the
+        mean over the seeds.  ``cap_end``: the cap arm's own fidelity error on the training
+        batches over the same steps as ``gap_end`` (per seed the mean over the steps of the end
+        window, then the mean over the seeds), the level against which the rule measures a gap
+        that still grows (``endpoints.training_gap_grows``).  None (and a problem) if, for some
+        seed, a run of the two arms is unusable, its meta.json names no number of steps, or a
+        log, a record or a window is missing."""
         cfg = self.cfg
         cap, budget = cfg.design.cap, cfg.design.budget
         if cap is None or budget is None:
             return None
         w_p, w_o = float(cfg.train.w_pattern), float(cfg.train.w_output)
-        per_seed: dict[str, list[float]] = {k: [] for k in GAP_WINDOWS}
+        per_seed: dict[str, list[float]] = {k: [] for k in (*GAP_WINDOWS, "cap_end")}
         logs: dict[tuple[int, int], list[dict] | None] = {}
         for seed in [s for s in self.arm_seeds(budget) if s in self.arm_seeds(cap)]:
             fid, steps = {}, set()
             for arm in (cap, budget):
                 run = self.runs.get((arm, int(seed)))
                 if run is None:
-                    self.problem(f"Lücke im Trainingsziel: der Lauf {arm}, Seed {seed} ist unbrauchbar (siehe oben); "
+                    self.problem(f"{GAP_NAME}: der Lauf {arm}, Seed {seed} ist unbrauchbar (siehe oben); "
                                  "nicht geprüft.")
                     return None
                 if not whole(run.meta.get("steps")) or run.meta["steps"] < 1:
-                    self.problem(f"Lücke im Trainingsziel: meta.json von {arm}, Seed {seed} nennt keine Zahl der "
+                    self.problem(f"{GAP_NAME}: meta.json von {arm}, Seed {seed} nennt keine Zahl der "
                                  f"Schritte (steps = {run.meta.get('steps')!r}); nicht geprüft.")
                     return None
                 steps.add(int(run.meta["steps"]))
@@ -1673,7 +1857,7 @@ class _Collector:
                     logs[(seed, phase)] = self._log(int(seed), phase)
                 records = logs[(seed, phase)]
                 if records is None:
-                    self.problem(f"Lücke im Trainingsziel: das Trainingsprotokoll von Seed {seed}, Phase {phase} "
+                    self.problem(f"{GAP_NAME}: das Trainingsprotokoll von Seed {seed}, Phase {phase} "
                                  "fehlt; nicht geprüft.")
                     return None
                 values = {}
@@ -1685,7 +1869,7 @@ class _Collector:
                         values[rec["step"]] = w_p * lp + w_o * lo
                 fid[arm] = values
             if len(steps) != 1:
-                self.problem(f"Lücke im Trainingsziel: {cap} und {budget} haben in Seed {seed} verschieden viele "
+                self.problem(f"{GAP_NAME}: {cap} und {budget} haben in Seed {seed} verschieden viele "
                              f"Schritte {sorted(steps)}; nicht geprüft.")
                 return None
             total = steps.pop()
@@ -1693,10 +1877,12 @@ class _Collector:
             for key, (lo, hi) in GAP_WINDOWS.items():
                 sel = [s for s in common if lo * total <= s < hi * total]
                 if not sel:
-                    self.problem(f"Lücke im Trainingsziel: Seed {seed} hat im Fenster {lo:.0%} bis {hi:.0%} der "
+                    self.problem(f"{GAP_NAME}: Seed {seed} hat im Fenster {lo:.0%} bis {hi:.0%} der "
                                  "Schritte keinen protokollierten Schritt beider Arme; nicht geprüft.")
                     return None
                 per_seed[key].append(float(np.mean([fid[cap][s] - fid[budget][s] for s in sel])))
+                if key == "gap_end":
+                    per_seed["cap_end"].append(float(np.mean([fid[cap][s] for s in sel])))
         if not per_seed["gap_75"]:
             return None
         return {k: float(np.mean(v)) for k, v in per_seed.items()}
@@ -1723,12 +1909,23 @@ class _Collector:
         ``gates.calibration_check(values, pilot_choice)`` with ``values`` of the cap arm's single
         planned seed: KN and KA (``fidelity["0"]`` of the evaluation JSON), ``n80`` and
         ``cancellation`` (``credit.n80_pos_median``, ``credit.cancellation_median``),
-        ``cap_holds`` (the chain's criterion: dense credit and share above 1.15 x cap at most
-        ``endpoints.CHAIN_LIMITS`` on both sides), ``KN_mean_ablation`` and ``KA_uniform``
-        (baselines.json); and ``pilot_choice`` the choice of the cap family recomputed from the
-        experiment's ``pilot_choice.json`` (not final while that file is missing).  Reported, not
-        judged: strong links per 24 documents, the pair share.  None without
-        ``design.reference``."""
+        ``cap_holds`` (:meth:`calibration_values`: dense credit at most 1 % on each side),
+        ``KN_mean_ablation`` and ``KA_uniform`` (baselines.json); and ``pilot_choice`` the
+        choice of the cap family recomputed from the experiment's ``pilot_choice.json`` by
+        rules 1 and 4 (:meth:`calibration_pilot`; not final while that file is missing).
+        Reported, not judged: strong links per 24 documents, the pair share.  None without
+        ``design.reference``.
+
+        Two states fail before any value is checked (``passed`` False, ``pending`` [], no check,
+        ``outside_factor3`` None: unknown; ``gates.failed_calibration``): a configuration
+        without a cap arm or whose cap arm does not plan exactly one seed (named under problems;
+        ``gates.calibration_check`` is not asked), and a pilot whose final choice holds neither a
+        chosen nor a next-best setting (``gates.no_calibration_setting``; the reason
+        ``gates.NO_CALIBRATION_SETTING`` comes from ``gates.calibration_check``): Arm 1 has no
+        setting to run with, so its run is not asked for, and a run of it that exists anyway
+        (trained from another choice) does not count: named under problems, its values not read.
+        ``problems``: the reasons of ``gates.calibration_check`` first, then what the collector
+        names here."""
         cfg = self.cfg
         if not cfg.design.reference:
             return None
@@ -1749,36 +1946,50 @@ class _Collector:
                     f"Seeds {list(seeds)}).")
             out["problems"].append(text)
             self.problem(f"Kalibrierung: {text}")
-        else:
-            seed = int(seeds[0])
-            out["seed"] = seed
-            run = self.runs.get((cap, seed))
-            if run is None:
-                text = f"der Lauf {cap}, Seed {seed} fehlt oder ist unbrauchbar."
+            # a configuration error is no missing run: the calibration has failed, not pending
+            return {**_with_check(out, gates.failed_calibration([], pilot_choice)), "values_read": {},
+                    "pilot": pilot_choice}
+        seed = int(seeds[0])
+        out["seed"] = seed
+        run = self.runs.get((cap, seed))
+        if gates.no_calibration_setting(pilot_choice):
+            if run is not None:
+                text = (f"der Lauf {cap}, Seed {seed} liegt vor, zählt aber nicht: der Pilot der Kalibrierung hat "
+                        "keine Einstellung geliefert, mit der Arm 1 laufen kann.")
                 out["problems"].append(text)
                 self.problem(f"Kalibrierung: {text}")
-            else:
-                values = self.calibration_values(run)
-                out["reported"] = {
-                    "strong_links_per_24_docs": finite(((self.baselines or {}).get("native") or {}).get(
-                        "strong_links_per_24_docs")),
-                    "pair_share_ratio": finite((run.ev.get("credit") or {}).get("pair_share_ratio")),
-                    "pair_share_median": finite((run.ev.get("credit") or {}).get("pair_share_median")),
-                }
-        check = gates.calibration_check(values, pilot_choice)
-        out.update(check)
+        elif run is None:
+            text = f"der Lauf {cap}, Seed {seed} fehlt oder ist unbrauchbar."
+            out["problems"].append(text)
+            self.problem(f"Kalibrierung: {text}")
+        else:
+            values = self.calibration_values(run)
+            out["reported"] = {
+                "strong_links_per_24_docs": finite(((self.baselines or {}).get("native") or {}).get(
+                    "strong_links_per_24_docs")),
+                "pair_share_ratio": finite((run.ev.get("credit") or {}).get("pair_share_ratio")),
+                "pair_share_median": finite((run.ev.get("credit") or {}).get("pair_share_median")),
+            }
+        out = _with_check(out, gates.calibration_check(values, pilot_choice))
         out["values_read"] = values or {}
         out["pilot"] = pilot_choice
         return out
 
     def calibration_values(self, run: _Run) -> dict:
+        """The values of the calibration check (:meth:`own_calibration`) from the cap arm's run:
+        ``KN``, ``KA``, ``n80``, ``cancellation``, ``KN_mean_ablation``, ``KA_uniform`` (None
+        where unknown), ``dense_credit`` and ``frac_over`` per side (q, k), and ``cap_holds``,
+        the calibration's "der Deckel hält" (docs/praeregistrierung.md, section 10: "Dichte
+        Neuronen tragen je Seite höchstens 1 % des Credits (wie in der Quelle); der Anteil der
+        Neuronen über dem 1,15-Fachen des Deckels wird berichtet und entscheidet nicht"): the
+        dense credit of both sides is known and at most ``endpoints.CHAIN_LIMITS
+        ["cap_dense_credit"]``.  ``frac_over`` (meta.json ``heldout_rates[side].frac_over_cap``)
+        is reported only."""
         fid = ((run.ev.get("fidelity") or {}).get("0")) or {}
         credit = run.ev.get("credit") or {}
         dc = [run.relu["dense_credit"][s] for s in SIDES] if run.relu else [NAN, NAN]
         fo = [self._heldout(run, s, "frac_over_cap") for s in SIDES]
-        limits = endpoints.CHAIN_LIMITS
-        holds = (all(math.isfinite(x) for x in dc + fo) and all(x <= limits["cap_dense_credit"] for x in dc)
-                 and all(x <= limits["cap_frac_over"] for x in fo))
+        holds = all(math.isfinite(x) and x <= endpoints.CHAIN_LIMITS["cap_dense_credit"] for x in dc)
         bj = self.baselines or {}
         return {"KN": finite(fid.get("kl_next")), "KA": finite(fid.get("kl_attn")),
                 "n80": finite(credit.get("n80_pos_median")), "cancellation": finite(credit.get("cancellation_median")),
@@ -1791,35 +2002,71 @@ class _Collector:
         return None if p is None else (p.source or self.cfg.name)
 
     def read_pilot_file(self) -> tuple[dict | None, Path | None]:
-        name = self.pilot_experiment()
-        if name is None:
-            return None, None
-        path = RunPaths.make(self.out_root, name).pilot_choice_json
-        return self.read_json(path), path
+        """The ``pilot_choice.json`` of :meth:`pilot_experiment` and its path, read once (the
+        calibration check and :meth:`pilot` both use it): ``(None, None)`` without a pilot,
+        ``(None, path)`` while the file is missing or no JSON object."""
+        if self._pilot_file is None:
+            name = self.pilot_experiment()
+            if name is None:
+                self._pilot_file = (None, None)
+            else:
+                path = RunPaths.make(self.out_root, name).pilot_choice_json
+                self._pilot_file = (self.read_json(path), path)
+        return self._pilot_file
 
     def calibration_pilot(self) -> dict:
-        """The choice of the cap family of the calibration's own pilot, recomputed with
-        ``gates.choose_setting(arms, holds=gates.cap_holds)`` from the arms of its
-        ``pilot_choice.json``; not final (``final`` False) while the file is missing.  Without a
-        pilot in the config the choice cannot be checked: not final, with a problem."""
+        """The choice of the cap family of the calibration's own pilot (docs/praeregistrierung.md,
+        section 10, "Kalibrierung": "Gewählt wird nach den Regeln 1 und 4"), recomputed with
+        ``gates.choose_family("cap", arms)`` from the arms of family ``cap`` in its
+        ``pilot_choice.json``: rule 1 with the fallback extension towards the setting that
+        misses the cap least and the next-best setting of rule 4 (``nearest``).  Not final
+        (``final`` False, the reason named under problems) without a pilot in the config, while
+        the file is missing, when it holds no arm of the cap family (every setting of the base
+        grid is then missing) and when those arms are not complete records."""
+        def not_final(missing: list[dict]) -> dict:
+            return {"chosen": None, "nearest": None, "nearest_at_edge": False, "final": False, "missing": missing,
+                    "extend": [], "at_edge": False, "eligible": 0, "outside_grid": []}
+
         choice_file, path = self.read_pilot_file()
         if path is None:
             self.problem("Kalibrierung: die Konfiguration hat keinen Piloten; die Wahl der Einstellung ist nicht "
                          "geprüft.")
-            return {"chosen": None, "final": False, "missing": [], "extend": [], "outside_grid": []}
+            return not_final([])
         if choice_file is None:
             self.problem(f"Kalibrierung: {self.rel(path)} fehlt; die Wahl des Piloten ist nicht endgültig.")
-            return {"chosen": None, "final": False, "missing": [], "extend": [], "outside_grid": []}
+            return not_final([])
         arms = [a for a in choice_file.get("arms") or [] if isinstance(a, dict) and a.get("family") == "cap"]
-        return gates.choose_setting(arms, holds=gates.cap_holds)
+        if not arms:
+            self.problem(f"Kalibrierung: {self.rel(path)} hält keinen Arm der Familie cap; die Wahl des Piloten ist "
+                         "nicht endgültig.")
+            return not_final([{"lr_factor": x, "coef": y} for x in gates.GRID_LR for y in gates.GRID_COEF])
+        try:
+            return gates.choose_family("cap", arms)
+        except (KeyError, ValueError, TypeError) as err:
+            self.problem(f"Kalibrierung: die Arme der Familie cap in {self.rel(path)} sind unvollständig ({err}); die "
+                         "Wahl des Piloten ist nicht endgültig.")
+            return not_final([])
 
     def pilot(self) -> dict | None:
         """The pilot of the experiment (``cfg.pilot``; ``source`` names the experiment whose pilot
-        it uses): ``file`` = its ``pilot_choice.json`` (None while it is missing), ``recomputed``
-        = ``gates.choose_setting`` per family from the file's arms (cap: ``gates.cap_holds``,
-        budget: ``gates.parity_holds``, linear: no criterion), and ``consistent``: whether the
-        recomputed choices are the file's (learning-rate factor and coefficient).  None without
-        a pilot."""
+        it uses), recomputed by the rules of docs/praeregistrierung.md, section 10:
+
+            experiment   the experiment whose ``pilot_choice.json`` is read
+            file         its content (None while it is missing)
+            recomputed   per family of ``gates.PILOT_FAMILIES`` (cap, budget, linear, alt_cap,
+                         alt_budget) with arms in the file: ``gates.choose_family(family, arms)``,
+                         the rule section 10 gives that family (cap families by rules 1 and 4
+                         with the fallback extension and the next-best setting ``nearest``,
+                         budget families by rule 2, the linear control by rule 3)
+            consistent   True if every recomputed choice is final and the file holds it: its
+                         entry ``<family>`` has the learning-rate factor and coefficient of the
+                         recomputed ``chosen`` (null where no setting holds), and for the cap
+                         families (:data:`PILOT_NEAREST`) its entry ``<family>_nearest`` those of
+                         the recomputed ``nearest`` where no setting holds (null otherwise; a
+                         file without the key holds null), and no family has an entry without
+                         arms of that family in the file; None while the file is missing
+
+        Every difference is named under problems.  None without a pilot."""
         choice_file, path = self.read_pilot_file()
         if path is None:
             return None
@@ -1828,27 +2075,44 @@ class _Collector:
         if choice_file is None:
             self.problem(f"{self.rel(path)} fehlt: der Pilot ist nicht abgeschlossen.")
             return out
+        where = self.rel(path)
         arms = [a for a in choice_file.get("arms") or [] if isinstance(a, dict)]
-        holds = {"cap": gates.cap_holds, "budget": gates.parity_holds, "linear": None}
         consistent = True
-        for family, rule in holds.items():
+        for family in gates.PILOT_FAMILIES:
             members = [a for a in arms if a.get("family") == family]
+            entries = {family: choice_file.get(family)}
+            if family in PILOT_NEAREST:
+                entries[f"{family}_nearest"] = choice_file.get(f"{family}_nearest")
             if not members:
+                held = [key for key, value in entries.items() if value is not None]
+                if held:
+                    consistent = False
+                    self.problem(f"Pilot: {where} hält {', '.join(held)}, aber keinen Arm der Familie {family}; nicht "
+                                 "nachgerechnet.")
                 continue
             try:
-                result = gates.choose_setting(members, holds=rule)
+                result = gates.choose_family(family, members)
             except (KeyError, ValueError, TypeError) as err:
                 self.problem(f"Pilot: die Arme der Familie {family} sind unvollständig ({err}).")
                 consistent = False
                 continue
             out["recomputed"][family] = result
-            stored, chosen = choice_file.get(family), result.get("chosen")
-            same = (stored is None and chosen is None) or (
-                isinstance(stored, dict) and chosen is not None
-                and all(_same_number(stored.get(k), chosen.get(k)) for k in ("lr_factor", "coef")))
-            if not same:
+            if not result["final"]:
                 consistent = False
-                self.problem(f"Pilot: die Wahl der Familie {family} in {self.rel(path)} ist nicht die nachgerechnete.")
+                self.problem(f"Pilot: nach den Armen in {where} ist die Wahl der Familie {family} nicht endgültig "
+                             f"({len(result['missing'])} Einstellung(en) des Grundrasters ohne Ergebnis, "
+                             f"{len(result['extend'])} Einstellung(en) der Erweiterung ausstehend).")
+                continue
+            want = {family: result["chosen"]}
+            if family in PILOT_NEAREST:
+                want[f"{family}_nearest"] = result["nearest"] if result["chosen"] is None else None
+            for key, stored in entries.items():
+                if not _same_choice(stored, want[key]):
+                    consistent = False
+                    what = (f"die Wahl der Familie {family}" if key == family
+                            else f"die nächstbeste Einstellung der Familie {family} ({key})")
+                    self.problem(f"Pilot: {what} in {where} ist nicht die nachgerechnete (gespeichert "
+                                 f"{_setting_text(stored)}; nachgerechnet {_setting_text(want[key])}).")
         out["consistent"] = consistent
         return out
 
@@ -1857,7 +2121,10 @@ class _Collector:
                neighbors: dict | None) -> dict:
         """The descriptive tables (plain values):
 
-        runs           per arm: planned seeds, seeds with a usable run, complete or not
+        runs           per arm: planned seeds, seeds with a usable run, complete or not, and
+                       ``not_run`` {seed: record} for the seeds whose meta.json records that the
+                       run did not run (``{"status": "diverged", "step", "error"}`` or
+                       ``{"status": "not_trained", "reason"}``)
         arms           per arm and seed (and mean / sample SD over seeds): KN, KA per window
                        (mean over all tokens), per position stratum, the objective and its parts,
                        parameters, rates, the credit summary of the evaluation (the source's
@@ -1867,8 +2134,11 @@ class _Collector:
                        the block shares and the shard summary
         blocks         per budget-role arm, definition and seed: dense neurons per side and per
                        head, the block's share of its head's credit per head (decomposition
-                       JSON), DC per side (sum of dc_num over sum of dc_den) and the damage per
-                       stage (mean over documents of the stage minus intact)
+                       JSON; NaN for a run whose strong links are not those of baselines.json,
+                       like every link-based number of that run), DC per side (sum of dc_num
+                       over sum of dc_den) and the damage per stage (mean over documents of the
+                       stage minus intact)
+        block_neighbors  "Block und Nachbarn", descriptive (:meth:`_block_neighbor_table`)
         neighbors      per seed of the budget arm: the neighbour summary of the decomposition
                        (the shares of credit and damage without comparison set, the blocks
                        without one, the credit ratio per block and the draw counts) as read,
@@ -1886,6 +2156,7 @@ class _Collector:
         parity         per budget arm, seed and side: the three parity ratios and the meta
                        constraint
         training_gap   the training gap (None if not computed)
+        calibration_pin  :meth:`calibration_pin` (None without ``design.calibration``)
         exploratory    head classes, terciles, documents without overlap
         provenance     commits, clean tree and times of the files that entered the bundle"""
         cfg = self.cfg
@@ -1897,7 +2168,9 @@ class _Collector:
             usable = [s for s in planned if (spec.name, s) in self.runs]
             out["runs"][spec.name] = {"planned": planned, "usable": usable, "complete": usable == planned,
                                       "in_bundle": spec.name in arms, "role": spec.role,
-                                      "design_role": _design_role(cfg, spec.name)}
+                                      "design_role": _design_role(cfg, spec.name),
+                                      "not_run": {s: dict(self.not_run[(spec.name, s)]) for s in planned
+                                                  if (spec.name, s) in self.not_run}}
             if usable:
                 out["arms"][spec.name] = self._arm_table(spec.name, usable)
         for arm in self.budget_roles:
@@ -1933,6 +2206,8 @@ class _Collector:
             for s in seeds:
                 constraint = self.runs[(name, s)].meta.get("constraint") or {}
                 out["parity"][name][s]["constraint_met"] = constraint.get("met")
+        out["block_neighbors"] = self._block_neighbor_table(neighbors)
+        out["calibration_pin"] = self.calibration_pin()
         out["paircheck"] = self._paircheck_table()
         out["exploratory"] = self._exploratory(arms)
         out["provenance"] = self._provenance()
@@ -2003,16 +2278,158 @@ class _Collector:
                 info = ((dj.get("blocks") or {}).get(name)) if isinstance(dj.get("blocks"), dict) else None
                 info = info if isinstance(info, dict) else {}
                 den = self.dc_den[(arm, r.seed)].sum(axis=1)          # links with positive mass per side
+                # the per-head credit is computed on the run's own strong links: not used when they are
+                # not those of baselines.json, like the dense credit and DC of the run
+                set_aside = (arm, r.seed) in self.links_unusable
                 rows[r.seed] = {
                     "n_dense": {side: int(blk["n_dense"][j]) for j, side in enumerate(SIDES)},
                     "dc": {side: float(blk["dc_num"][j].sum()) / float(den[j]) if den[j] > 0 else NAN
                            for j, side in enumerate(SIDES)},
-                    "per_head": {side: {k: (info.get(side) or {}).get(k) for k in ("n_dense_head", "credit_head")}
+                    "per_head": {side: {"n_dense_head": (info.get(side) or {}).get("n_dense_head"),
+                                        "credit_head": NAN if set_aside else (info.get(side) or {}).get("credit_head")}
                                  for side in SIDES},
                     "damage": {m: {stage: float(np.mean(blk["kl_stage"][m][j] - blk["kl_stage"][m][0]))
                                    for j, stage in enumerate(STAGES) if j > 0} for m in MEASURES},
                 }
             out[name] = rows
+        return out
+
+    def _block_neighbor_table(self, neighbors: dict | None) -> dict:
+        """"Block und Nachbarn", descriptive (docs/praeregistrierung.md, section 6, Nachbarn:
+        "Berichtet für Block und Nachbarn: Entfernungsschaden, Restschaden je Stufe und der
+        Anteil der Varianz des Logit-Beitrags, den der relative Abstand erklärt"); no rule reads
+        it.  ``neighbors``: the bundle's neighbour section (None without one).
+
+        ``reference``: ``KA`` = KA(A2), the attention KL of the budget arm's intact arm
+        (primary definition, scope both), mean over the seeds with a usable run and over the
+        documents, as E4's noise floor takes it (``endpoints.neighbor_specificity``); ``KN`` the
+        same for the next-token KL; ``floor`` = ``endpoints.NOISE_REL`` times each (for KA the
+        floor of E4: 0.1 % of KA(A2)); ``seeds`` the seeds they come from.
+
+        ``seeds[seed]`` for every planned seed of the budget arm: ``status`` "known", "no_block"
+        (no dense neuron under the primary definition: nothing to describe) or "unknown" with
+        ``reason`` (German): the run is unusable or did not run, the primary definition is
+        missing, its strong links are not those of baselines.json (:data:`NB_LINKS_REASON`), the
+        bundle holds no neighbour control (:data:`NB_ABSENT_REASON`) or no neighbour draw of the
+        seed covers a query head (:data:`NB_UNCOVERED_REASON`, with ``n_draws`` and
+        ``n_uncovered_draws``); an unknown seed has no other numbers.  A known seed has
+        ``n_draws`` (the stored draws) and ``n_uncovered_draws``: the draws whose set of covered
+        query heads ``V_j`` is empty (None without ``nb_covered_head``).  E4 never counts such a
+        draw (its sums over ``V_j`` are 0, no removal above the floor), so it enters no spread of
+        the seed (W3c G.3).  And three parts, each None with ``<part>_reason`` where its arrays
+        are missing or not in the planned form:
+
+            KA        per neighbour draw ``j`` with a covered query head, over its covered query
+                      heads ``V_j`` as E4 measures them (sums with sign over ``V_j`` divided by
+                      the number of query heads): ``neighbors`` = ``sum_{V_j} ka_damage_head[j,
+                      stage]``, ``block`` = ``sum_{V_j} ka_dense_head[stage]``, at every stage
+                      (``none``: the removal damage; ``mean`` to ``r8``: the residual damage), as
+                      a share of KA(A2); ``neighbors_ratio`` / ``block_ratio``: residual / removal
+                      at the stages ``mean`` to ``r8``, only for the draws whose removal lies
+                      above the floor (a draw E4 would count for that side).  Each as median,
+                      minimum and maximum over the draws with a finite value and their number
+                      ``n`` (:data:`NB_COVERED_MISSING` without ``nb_covered_head``)
+            KN        the next-token KL of the layer: ``block`` (all dense blocks replaced, one
+                      value per stage) and its ``block_ratio`` (where the removal lies above the
+                      floor), as shares of KN(A2); ``neighbors`` / ``neighbors_ratio`` as for KA
+                      over the fully matched draws among the first ``n_draws_logits`` that cover
+                      a query head (``n_draws_logits``, ``n_fully_matched``;
+                      :meth:`_descriptive_arrays`; a fully matched draw covers every head)
+            r2_dist   the share of variance of the logit contribution that the relative distance
+                      explains, per logit block, block and neighbours over the same heads
+                      (:func:`_r2_same_heads`, W3c G.4): per draw ``j`` among the first ones
+                      (``nb_blk_r2_dist``) the means of ``blk_r2_dist`` and of
+                      ``nb_blk_r2_dist[j]`` over the heads of ``V_j`` at which both are finite;
+                      ``blocks`` / ``neighbors`` the medians of these means over the draws that
+                      have such a head (``n``), ``n_left_out`` the draws that have none
+                      (:data:`NB_COVERED_MISSING` without ``nb_covered_head``)"""
+        budget = self.cfg.design.budget
+        out: dict[str, Any] = {"reference": None, "seeds": {}}
+        if not budget:
+            return out
+        runs = {int(s): self.runs.get((budget, int(s))) for s in self.arm_seeds(budget)}
+        ref_runs = {s: r for s, r in runs.items() if r is not None and "primary" in r.dec["blocks"]}
+        ka_ref = (float(np.mean([r.dec["blocks"]["primary"]["kl_stage"]["KA"][0].mean() for r in ref_runs.values()]))
+                  if ref_runs else NAN)
+        kn_intact = [r.dec["descriptive"]["kn_intact"] for r in ref_runs.values() if r.dec["descriptive"] is not None]
+        kn_ref = float(np.mean(kn_intact)) if kn_intact else NAN
+        floor = {"KA": endpoints.NOISE_REL * ka_ref, "KN": endpoints.NOISE_REL * kn_ref}
+        out["reference"] = {"KA": ka_ref, "KN": kn_ref, "floor": floor, "seeds": sorted(ref_runs)}
+        stages = list(STAGES[1:])
+
+        def share(x: np.ndarray, ref: float) -> np.ndarray:
+            return np.asarray(x, dtype=np.float64) / ref if math.isfinite(ref) and ref > 0 else np.full_like(x, NAN)
+
+        def ratios(sums: np.ndarray, lim: float) -> np.ndarray:
+            """[..., 6] -> [..., 5]: residual / removal where the removal lies above ``lim``."""
+            removal = sums[..., :1]
+            ok = np.isfinite(removal) & (removal > lim) if math.isfinite(lim) else np.zeros_like(removal, dtype=bool)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return np.where(ok, sums[..., 1:] / np.where(ok, removal, 1.0), NAN)
+
+        for seed, run in runs.items():
+            row: dict[str, Any] = {"status": "unknown", "reason": None}
+            out["seeds"][seed] = row
+            primary = None if run is None else run.dec["blocks"].get("primary")
+            if run is None:
+                row["reason"] = "Lauf des Budget-Arms unbrauchbar oder nicht gelaufen (der Grund steht bei den Problemen)"
+                continue
+            if primary is None:
+                row["reason"] = "die primäre Definition von „dicht“ fehlt in der Zerlegung"
+                continue
+            if int(primary["n_dense"].sum()) == 0:
+                row.update(status="no_block", reason="kein dichtes Neuron unter der primären Definition")
+                continue
+            if (budget, seed) in self.links_unusable:
+                row["reason"] = NB_LINKS_REASON
+                continue
+            if neighbors is None or run.dec["neighbors"] is None:
+                row["reason"] = NB_ABSENT_REASON
+                continue
+            nbr, desc = run.dec["neighbors"], run.dec["descriptive"]
+            covered = nbr["covered"]                                                   # [n, Hq] or None
+            n_draws = int(nbr["ka_damage"].shape[0])
+            # a draw whose covered query heads V_j are empty: E4 never counts it, so it enters no spread
+            entered = None if covered is None else covered.any(axis=-1)               # [n]
+            n_uncovered = None if entered is None else int((~entered).sum())
+            if n_draws and n_uncovered == n_draws:
+                row.update(reason=NB_UNCOVERED_REASON, n_draws=n_draws, n_uncovered_draws=n_uncovered)
+                continue
+            row.update(status="known", n_draws=n_draws, n_uncovered_draws=n_uncovered)
+            if covered is None:
+                row.update(KA=None, KA_reason=NB_COVERED_MISSING)
+            else:
+                cov = covered[entered][:, None, :]                                     # [n_entered, 1, Hq]
+                Hq = cov.shape[-1]
+                nb_sum = np.where(cov, nbr["ka_damage_head"][entered], 0.0).sum(axis=-1) / Hq     # [n_entered, 6]
+                blk_sum = np.where(cov, nbr["ka_dense_head"][None], 0.0).sum(axis=-1) / Hq
+                row["KA"] = {
+                    "neighbors": {st: _spread(share(nb_sum[:, i], ka_ref)) for i, st in enumerate(stages)},
+                    "block": {st: _spread(share(blk_sum[:, i], ka_ref)) for i, st in enumerate(stages)},
+                    "neighbors_ratio": {st: _spread(v) for st, v in zip(stages[1:], ratios(nb_sum, floor["KA"]).T)},
+                    "block_ratio": {st: _spread(v) for st, v in zip(stages[1:], ratios(blk_sum, floor["KA"]).T)}}
+                row["KA_reason"] = None
+            kd = None if desc is None else desc["kn_draws"]
+            if kd is None:
+                row.update(KN=None, KN_reason=(desc or {}).get("kn_reason") or "Felder fehlen")
+            else:
+                if entered is not None:
+                    kd = np.where(entered[:kd.shape[0], None], kd, NAN)
+                kb = desc["kn_block"]
+                row["KN"] = {
+                    "n_draws_logits": int(kd.shape[0]), "n_fully_matched": int(np.isfinite(kd[:, 0]).sum()),
+                    "block": {st: float(v) for st, v in zip(stages, share(kb, kn_ref))},
+                    "block_ratio": {st: float(v) for st, v in zip(stages[1:], ratios(kb, floor["KN"]))},
+                    "neighbors": {st: _spread(share(kd[:, i], kn_ref)) for i, st in enumerate(stages)},
+                    "neighbors_ratio": {st: _spread(v) for st, v in zip(stages[1:], ratios(kd, floor["KN"]).T)}}
+                row["KN_reason"] = None
+            r2 = None if desc is None else desc["r2"]
+            if r2 is None:
+                row.update(r2_dist=None, r2_reason=(desc or {}).get("r2_reason") or "Felder fehlen")
+            elif covered is None:
+                row.update(r2_dist=None, r2_reason=NB_COVERED_MISSING)
+            else:
+                row.update(r2_dist=_r2_same_heads(r2["names"], r2["block"], r2["draws"], covered), r2_reason=None)
         return out
 
     def _paircheck_table(self) -> dict:
@@ -2021,10 +2438,13 @@ class _Collector:
         and its mean) next to the one under independence, per query head the probed and the
         classified links, the links without verdict by reason (``no_pair``, ``self_link``,
         ``key_silent``), the classes and the known answer; ``{"stale": [...]}`` for a file that
-        does not belong to the run read here."""
+        does not belong to the run read here.  A run that did not run (``not_run``) has no pair
+        check and no entry."""
         out: dict[str, dict] = {}
         for arm in [a for a in (self.cfg.design.cap, self.cfg.design.budget) if a]:
             for seed in self.arm_seeds(arm):
+                if (arm, int(seed)) in self.not_run:      # did not run: named once, by read_run
+                    continue
                 path = self.paths.paircheck_json(seed, arm)
                 pj = self.read_json(path)
                 if pj is None:
@@ -2195,11 +2615,86 @@ def _same_number(a: Any, b: Any) -> bool:
     return math.isclose(x, y, rel_tol=1e-9)
 
 
+def _same_choice(stored: Any, arm: dict | None) -> bool:
+    """Does the entry ``stored`` of ``pilot_choice.json`` name the setting of the recomputed
+    ``arm`` (:meth:`_Collector.pilot`): both None, or a mapping with the same learning-rate
+    factor and coefficient (:func:`_same_number`; neither has a coefficient for the linear
+    control)."""
+    if stored is None or arm is None:
+        return stored is None and arm is None
+    return isinstance(stored, dict) and all(_same_number(stored.get(k), arm.get(k)) for k in ("lr_factor", "coef"))
+
+
+def _setting_text(entry: Any) -> str:
+    """A setting of the pilot in a problem (German): "keine" for None, else its learning-rate
+    factor and (where it has one) its coefficient; anything but a mapping as it is."""
+    if entry is None:
+        return "keine"
+    if not isinstance(entry, dict):
+        return repr(entry)
+
+    def text(x: Any) -> str:
+        v = number(x)
+        return repr(x) if v is None else f"{v:g}"
+
+    parts = [f"lr-Faktor {text(entry.get('lr_factor'))}"]
+    if "coef" in entry:
+        parts.append(f"Koeffizient {text(entry.get('coef'))}")
+    return ", ".join(parts)
+
+
 def _mean_finite(x: Any) -> float | None:
     v = numbers(x)
     if v is None or v.size == 0 or not np.isfinite(v).any():
         return None
     return float(v[np.isfinite(v)].mean())
+
+
+def _nan_median(a: np.ndarray) -> float:
+    """Median of the finite entries of the array ``a``; NaN without one."""
+    v = np.asarray(a, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    return float(np.median(v)) if v.size else NAN
+
+
+def _r2_same_heads(names: list[str], block: np.ndarray, draws: np.ndarray, covered: np.ndarray) -> dict:
+    """The distance R² of "Block und Nachbarn" (docs/praeregistrierung.md, section 6, Nachbarn:
+    "Berichtet für Block und Nachbarn: ... der Anteil der Varianz des Logit-Beitrags, den der
+    relative Abstand erklärt"), block and neighbours like for like (W3c G.4).  ``block``
+    ``[n_block, Hq]`` (``blk_r2_dist``), ``draws`` ``[n, n_block, Hq]`` (``nb_blk_r2_dist`` of the
+    first ``n`` draws), ``covered`` ``[n_draws >= n, Hq]`` (``nb_covered_head``, the heads ``V_j``
+    of draw ``j``).  For logit block ``b`` and draw ``j`` the heads ``H_jb`` are those of ``V_j``
+    at which ``block[b]`` and ``draws[j, b]`` are both finite; per draw the mean of each over
+    ``H_jb``.  Returns per block name: ``blocks`` and ``neighbors``, the medians of these means
+    over the draws with a non-empty ``H_jb`` (NaN without one), ``n`` the number of those draws and
+    ``n_left_out`` the number of draws with an empty ``H_jb`` (left out, counted)."""
+    n = draws.shape[0]
+    common = covered[:n, None, :] & np.isfinite(block)[None] & np.isfinite(draws)       # [n, n_block, Hq]
+    count = common.sum(axis=-1)                                                          # [n, n_block]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        block_mean = np.where(common, block[None], 0.0).sum(axis=-1) / count              # NaN where count == 0
+        draw_mean = np.where(common, draws, 0.0).sum(axis=-1) / count
+    return {"blocks": {b: _nan_median(block_mean[:, i]) for i, b in enumerate(names)},
+            "neighbors": {b: _nan_median(draw_mean[:, i]) for i, b in enumerate(names)},
+            "n": {b: int((count[:, i] > 0).sum()) for i, b in enumerate(names)},
+            "n_left_out": {b: int((count[:, i] == 0).sum()) for i, b in enumerate(names)}}
+
+
+def _with_check(out: dict, check: dict) -> dict:
+    """The calibration report ``out`` of :meth:`_Collector.own_calibration` with a result of
+    ``gates.calibration_check`` (or ``gates.failed_calibration``): every key of ``check``, and
+    ``problems`` the reasons of ``check`` followed by the collector's own (``out["problems"]``)."""
+    return {**out, **check, "problems": [*check["problems"], *out["problems"]]}
+
+
+def _spread(a: np.ndarray) -> dict:
+    """Median, minimum and maximum of the finite entries of the array ``a`` and their number
+    ``n``; the three None without a finite entry."""
+    v = np.asarray(a, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    if not v.size:
+        return {"median": None, "min": None, "max": None, "n": 0}
+    return {"median": float(np.median(v)), "min": float(v.min()), "max": float(v.max()), "n": int(v.size)}
 
 
 def _design_role(cfg: ExperimentCfg, arm: str) -> str | None:
@@ -2219,8 +2714,8 @@ def _design_role(cfg: ExperimentCfg, arm: str) -> str | None:
 # ============================================================================ entry point
 def collect(cfg: ExperimentCfg, out_root: str | os.PathLike, seeds: list[int] | None = None) -> dict:
     """The bundle, tables, pilot, calibration, problems and inputs of one experiment (module
-    docstring).  ``seeds``: a subset of the config's seeds (prereg section 13, the seeds that
-    ran first): the bundle's seeds are these (config order), every arm is planned for its
+    docstring).  ``seeds``: a subset of the config's seeds (an interim report on the seeds that
+    ran first, no finding): the bundle's seeds are these (config order), every arm is planned for its
     planned seeds among them (an arm planned for none of them is not planned), only their runs
     are read; the stamps are still checked against the full config (its ``config_sha256``)."""
     c = _Collector(cfg, out_root, seeds)

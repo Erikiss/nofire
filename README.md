@@ -42,6 +42,59 @@ Notebook selbst (Feld `REF`: Zweig oder vollständiger Commit-SHA).
 | [05 Auswertung](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/05_auswertung.ipynb) | Bericht und Urteil aus den Ergebnisdateien | nein |
 | [06 Checkpoints](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/06_checkpoints.ipynb) | explorativ: Trainings-Checkpoints von Pythia | ja |
 | [07 Qwen3 Arm 2](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/07_qwen_arm2.ipynb) | explorativ: Budget-Arm auf Qwen3-1.7B | ja |
+| [08 Eine Maschine](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/08_eine_maschine.ipynb) | alles auf einer Maschine mit mehreren GPUs: Vorstufen, Hauptraster mit Bericht, Sicherung | ja, mehrere eines Typs |
+
+## Ohne Colab: eine Maschine mit mehreren GPUs
+
+Notebook 08 rechnet das ganze Experiment auf einer Maschine mit mehreren GPUs, etwa einer gemieteten
+Jupyter-Maschine. Die Arbeit verteilt `python -m dauerfeuer.launch` (`upstream`, `main-grid`,
+`archive`; auch im Terminal, `--help` nennt die Optionen); jeder Befehl läuft als eigener Prozess,
+seine Ausgabe steht in `OUT/launch/`. Die Notebooks 00 bis 07 laufen dort ebenso.
+
+**Das Notebook auf die Maschine bringen.** Die Datei `notebooks/08_eine_maschine.ipynb` in Jupyter
+hochladen (oder aus einem Klon nach `~` kopieren) und diese Kopie öffnen, nie die Datei im Klon:
+Jupyter speichert Ausgaben in die geöffnete Datei, und eine geänderte Datei im Klon lässt jede
+Ergebnisdatei den Code-Stand als „+dirty“ vermerken (der Bericht nennt das); ändert `REF` das
+Notebook, scheitert zudem der Checkout. Die Zelle „Repo holen und installieren“ klont das Repo selbst
+nach `~/dauegoodfire` (oder nach `$DAUERFEUER_REPO_DIR`, einem absoluten Pfad). Wer lieber im
+Terminal klont, ohne das Token in eine Adresse, eine Datei oder die Shell-Historie zu schreiben, setzt
+danach `DAUERFEUER_REPO_DIR` auf den Klon:
+
+```bash
+read -rs GITHUB_TOKEN && export GITHUB_TOKEN   # GitHub-Token mit Lesezugriff eingeben (ohne Anzeige)
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" \
+  git clone https://github.com/Erikiss/dauegoodfire.git ~/dauegoodfire
+```
+
+**Token.** Außerhalb von Colab nimmt die Zelle „Repo holen und installieren“ das Token aus der
+Umgebungsvariable `GITHUB_TOKEN` (vor dem Start von Jupyter setzen, etwa wie oben mit `read -rs`)
+oder fragt danach. Es geht nur an den einen git-Aufruf, als Header in dessen Umgebung, nie in eine
+Adresse, eine Datei oder eine Ausgabe. `OUT` und ein gesetztes `DATA_ROOT` sind absolute Pfade (mit
+`/` am Anfang, ohne `~`); `OUT` liegt außerhalb des Klons.
+
+**Welche GPUs wofür.** Die Vorstufen nutzen höchstens drei GPUs nebeneinander (Kalibrierung, Pilot
+des Hauptrasters, Charakterisierung), das Hauptraster eine GPU je geplantem Seed, mit `EXPLORATIV`
+zwei mehr; mehr GPUs als geplante Seeds verkürzen das Hauptraster nicht. Abschnitt 12 der
+Präregistrierung schätzt ohne Messung: das Hauptraster mit drei Seeds samt Auswertung etwa 20 bis
+35 A100-Stunden (mit fünf Seeds etwa 35 bis 60), die Kalibrierung etwa 5, den Pilot etwa 3 bis 5.
+Das sind GPU-Stunden, keine Wartezeit; auf einer Maschine mit mindestens drei A100 schätzt
+Abschnitt 12 zusammen etwa 12 bis 18 Stunden (Kalibrierung etwa 5, dann ein Seed etwa 7 bis 12,
+dazu Vergleich und Bericht). Gemessen wird auf der Maschine selbst: Die Zusammenfassung der
+Vorstufen nennt die Hochrechnung nach Abschnitt 12 aus `bench`, die GPU, auf der sie gemessen ist,
+und ob sie über der Schwelle für die Kürzung liegt. Darüber startet das Hauptraster nicht; die
+Kürzung der Ränge 2 und 4 kommt als Commit ins Repo (im Notebook über `REF` geholt) und in den
+Nachtrag. Die Hochrechnung, auf der die Entscheidung beruht, hält der Launcher vor dem ersten Schritt
+in `OUT/launch/hochrechnung_<experiment>.json` fest. Hat das Hauptraster begonnen, misst er nicht neu
+und wendet die Schwelle nicht mehr an (über Kürzungen ist dann entschieden); er setzt es nur auf
+dem GPU-Typ fort, auf dem es lief, auf einem anderen nur mit `--accept-other-gpu-type` (nach
+Entscheidung, mit Vermerk im Nachtrag). Alle GPUs müssen vom selben Typ sein; der Launcher prüft das
+vor jeder Arbeit.
+
+**Mehrere getrennte Maschinen** brauchen einen gemeinsamen `OUT` (etwa denselben Ordner im Drive).
+Dann statt Notebook 08: Notebook 04 auf jeder Maschine mit eigenen `SEEDS`; zuerst eine Maschine
+allein, bis ihre nativen Baselines da sind (`dauerfeuer evaluate --baselines-only`), dann die
+übrigen; alle GPUs vom selben Typ; zum Schluss Notebook 05.
 
 ## Ohne Notebook
 

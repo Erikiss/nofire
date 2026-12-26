@@ -200,9 +200,10 @@ def test_default_arms_and_run_summary(run):
     roles.design.budget = None
     assert pc.default_arms(roles) == ["A1"]
     assert run.summary == {"checked": [[0, "A1"], [0, "A2"]], "skipped": [],
-                           "missing_weights": [[1, "A1"], [1, "A2"]], "not_planned": []}
+                           "missing_weights": [[1, "A1"], [1, "A2"]], "not_planned": [], "skipped_not_run": []}
     assert pc.run_paircheck(run.sess, seeds=[0], arms=["A2"]) == {"checked": [], "skipped": [[0, "A2"]],
-                                                                 "missing_weights": [], "not_planned": []}
+                                                                 "missing_weights": [], "not_planned": [],
+                                                                 "skipped_not_run": []}
     with pytest.raises(ValueError, match="unknown arms"):
         pc.run_paircheck(run.sess, arms=["nope"])
 
@@ -872,17 +873,18 @@ def test_pairs_that_are_not_planned_are_left_out(tmp_path):
     for seed in (0, 1):
         make_arm_weights(sess, seed, sess.cfg.arm("A1"))
     assert pc.run_paircheck(sess) == {"checked": [[0, "A1"]], "skipped": [], "missing_weights": [[0, "A2"]],
-                                      "not_planned": []}
+                                      "not_planned": [], "skipped_not_run": []}
     assert not sess.paths.paircheck_json(1, "A1").exists()
     # asked for by name: left out all the same, and named
     assert pc.run_paircheck(sess, seeds=[1], arms=["A1", "A2"]) == {
-        "checked": [], "skipped": [], "missing_weights": [], "not_planned": [[1, "A1"], [1, "A2"]]}
+        "checked": [], "skipped": [], "missing_weights": [], "not_planned": [[1, "A1"], [1, "A2"]],
+        "skipped_not_run": []}
     assert pc.run_paircheck(sess, arms=["A1", "A3"]) == {"checked": [], "skipped": [[0, "A1"]],
                                                          "missing_weights": [[0, "A3"], [1, "A3"]],
-                                                         "not_planned": [[1, "A1"]]}
+                                                         "not_planned": [[1, "A1"]], "skipped_not_run": []}
     assert pc.run_paircheck(sess, seeds=[1, 0]) == {"checked": [], "skipped": [[0, "A1"]],
                                                     "missing_weights": [[0, "A2"]],
-                                                    "not_planned": [[1, "A1"], [1, "A2"]]}
+                                                    "not_planned": [[1, "A1"], [1, "A2"]], "skipped_not_run": []}
     assert not sess.paths.paircheck_json(1, "A1").exists()
 
 
@@ -1006,3 +1008,29 @@ def test_all_links_are_used_when_fewer_than_requested_and_none_is_recorded_as_no
     with pytest.raises(ValueError, match="paircheck_resamples"):
         sess.cfg.eval.paircheck_resamples = 0
         pc.paircheck_arm(sess, 0, "A1", force=True)
+
+
+def test_arms_that_did_not_run_are_skipped_named_and_never_fail_the_stage(tmp_path, capsys):
+    """docs/praeregistrierung.md, sections 4 and 12 (W3b P2.3): a planned pair whose meta.json
+    records that the arm did not run (``diverged``, or ``not_trained`` for a budget arm whose
+    source did not run) is skipped with a log line and listed under ``skipped_not_run`` before
+    its weights are looked at -- weights next to such a record are not checked, and nothing is
+    written for it -- and the stage goes on with the other pairs."""
+    sess = make_session(tmp_path, "neox", cfg=small_cfg())
+    paths = sess.paths
+    for seed in (0, 1):
+        make_arm_weights(sess, seed, sess.cfg.arm("A1"))
+    write_json(paths.arm_meta(0, "A1"), {"diverged": {"step": 3, "error": "gradient is not finite"}})
+    write_json(paths.arm_meta(0, "A2"), {"not_trained": {"reason": "budget source A1 diverged"}})
+    capsys.readouterr()
+    assert pc.run_paircheck(sess) == {"checked": [[1, "A1"]], "skipped": [], "missing_weights": [[1, "A2"]],
+                                      "not_planned": [], "skipped_not_run": [[0, "A1"], [0, "A2"]]}
+    out = capsys.readouterr().out
+    assert ("paircheck seed 0 arm A1: skipped, its training diverged at step 3 (gradient is not finite); the arm has "
+            "not run (docs/praeregistrierung.md, sections 4 and 12)") in out
+    assert ("paircheck seed 0 arm A2: skipped, it was not trained (budget source A1 diverged); the arm has not run "
+            "(docs/praeregistrierung.md, sections 4 and 12)") in out
+    assert not paths.paircheck_json(0, "A1").exists() and not paths.paircheck_json(0, "A2").exists()
+    assert pc.run_paircheck(sess, seeds=[0], arms=["A2", "A1"], force=True) == {
+        "checked": [], "skipped": [], "missing_weights": [], "not_planned": [],
+        "skipped_not_run": [[0, "A2"], [0, "A1"]]}

@@ -17,11 +17,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from dauerfeuer import collect, endpoints, gates, pilot
 from dauerfeuer import data as D
-from dauerfeuer import endpoints, gates, pilot
 from dauerfeuer.cli import resolve_config
-from dauerfeuer.config import (DESIGN_RANKS, ConfigError, DataCfg, DesignCfg, EvalCfg, ExperimentCfg, PilotCfg,
-                               TrainCfg, config_from_dict, config_to_dict, load_config)
+from dauerfeuer.config import (DESIGN_RANKS, RULE_VALUES, ConfigError, DataCfg, DesignCfg, EvalCfg, ExperimentCfg,
+                               PilotCfg, RuleCfg, TrainCfg, config_from_dict, config_to_dict, load_config)
 from dauerfeuer.neurons import QKSide
 from dauerfeuer.session import data_tag
 from dauerfeuer.train import total_steps
@@ -369,11 +369,13 @@ def test_pilot_grid_is_that_of_the_preregistration():
     assert (gates.EXTEND_LR, gates.EXTEND_COEF) == ({0.3: 0.1, 3.0: 10.0}, {1.0: 0.1, 100.0: 1000.0})
     assert pilot._base_grid(True) == [{"lr_factor": x, "coef": y} for x in (0.3, 1.0, 3.0) for y in (1.0, 10.0, 100.0)]
     assert pilot._base_grid(False) == [{"lr_factor": x} for x in (0.3, 1.0, 3.0)]
-    # the roles of the main grid: stage 2 adds the path arm of rank 8 and the control with 9 neurons
+    # the roles of the main grid: stage 2 adds the path arm of rank 8 and the control with 9 neurons;
+    # stage 1 trains the 5 % cap arm and stage 2 its budget arm at every setting as well (section 10)
     core = _load("pythia410m_core.yaml")
     roles = pilot._roles(core)
     assert {k: getattr(v, "name", v) for k, v in roles.items()} == {
-        "cap": "A1", "budget": "A2", "linear": "LIN", "path": "A4r8", "capacity": "K8", "path_rank": 8}
+        "cap": "A1", "budget": "A2", "linear": "LIN", "path": "A4r8", "capacity": "K8", "path_rank": 8,
+        "alt_cap": "A1c5", "alt_budget": "A2c5"}
     assert roles["capacity"].extra_neurons == 9
     stage1 = pilot.round_config(core, "s1", [pilot._variant(core.arm("A1"), "cap_l0p3_c1", 0.3, 1.0)], core.pilot.steps)
     assert (stage1.name, stage1.seeds, stage1.train.max_steps) == ("pythia410m_core__pilot_s1", [100], 1220)
@@ -634,6 +636,27 @@ def _arm_entry(doc: dict, name: str) -> dict:
     (lambda d: d["design"].update(kind=True), r"design\.kind must be one of .*, got True"),
     (lambda d: d["design"].update(kind="main_grid"), r"design\.kind main_grid needs design\.calibration"),
     (lambda d: d["design"].update(kind="calibration"), r"design\.kind calibration needs design\.reference"),
+    # the switches of the decision rule (docs/praeregistrierung.md, section "Was Erik vor dem Start anders
+    # entscheiden kann"): two values each, the error names them
+    (lambda d: d.update(rule={"seed_criterion": "vorzeichen"}),
+     r"rule\.seed_criterion must be one of \['wortlaut_plus', 'vorzeichen_t'\] \(docs/praeregistrierung\.md, section "
+     r"13\), got 'vorzeichen'"),
+    (lambda d: d.update(rule={"sesoi": "aus"}), r"rule\.sesoi must be one of \['an', 'wortlaut'\]"),
+    (lambda d: d.update(rule={"uncovered_blocks": None}),
+     r"rule\.uncovered_blocks must be one of \['nicht_erfuellt', 'vorbehalt'\] .*, got None"),
+    (lambda d: d.update(rule={"block_path": True}), r"rule\.block_path must be one of \['vorbehalt', 'bedingung'\]"),
+    (lambda d: d.update(rule={"negative_gap_lock": "jeder seed"}),
+     r"rule\.negative_gap_lock must be one of \['belegt', 'jeder_seed'\]"),
+    (lambda d: d.update(rule={"sesoi_rows": "an"}), r"rule: unknown keys \['sesoi_rows'\]"),
+    (lambda d: d.update(rule=["an"]), r"rule: expected a mapping, got list"),
+    # the main grid: centring in all arms alike, the budget hinge in all budget arms alike (same section)
+    (lambda d: (d["design"].update(kind="main_grid", calibration="c"), _arm_entry(d, "A3").update(center_inputs=False)),
+     r"design: kind main_grid: center_inputs must be the same in every arm \(Abschnitt 13: in allen Armen\), got "
+     r"True in \['A1', 'A4r1', 'A4r2', 'K0', 'K1', 'K2', 'A1c5', 'LIN', 'A2', 'A2c5', 'A2dense'\]; False in "
+     r"\['A3'\]"),
+    (lambda d: (d["design"].update(kind="main_grid", calibration="c"), _arm_entry(d, "A2c5").update(budget_mode="max")),
+     r"design: kind main_grid: budget_mode must be the same in every arm with budget_from \(Abschnitt 13: in allen "
+     r"Armen\), got 'equal' in \['A2', 'A2dense'\]; 'max' in \['A2c5'\]"),
 ])
 def test_every_rejection_names_its_key(tmp_path, change, message):
     """The validation gaps closed in wave 2 (``load_config``, as a user reaches them): each
@@ -721,3 +744,134 @@ def test_a_null_kind_is_refused_in_a_config_file_whose_design_gives_anything(tmp
     nothing = {**bare, "design": empty}
     assert config_to_dict(load_config(_write(tmp_path / "empty.yaml", nothing))) == nothing
     assert load_config(_write(tmp_path / "kind.yaml", {**bare, "design": {"kind": None}})).design == DesignCfg()
+
+
+# ---------------------------------------------------------------------------- the switches of the decision rule
+RULE_DEFAULT = {"seed_criterion": "wortlaut_plus", "sesoi": "an", "uncovered_blocks": "nicht_erfuellt",
+                "block_path": "vorbehalt", "negative_gap_lock": "belegt"}
+RULE_ALTERNATIVE = {"seed_criterion": "vorzeichen_t", "sesoi": "wortlaut", "uncovered_blocks": "vorbehalt",
+                    "block_path": "bedingung", "negative_gap_lock": "jeder_seed"}
+
+
+def test_the_rule_switches_and_their_defaults_are_those_of_section_13_and_of_the_rule_code():
+    """docs/praeregistrierung.md, section "Was Erik vor dem Start anders entscheiden kann": five
+    points of the decision rule, each a switch with the "Vorgabe" as default and one alternative.
+    The rule code takes the same keys and values
+    (``endpoints.RULE_VALUES``, ``RULE_DEFAULTS``, ``normalise_rule``)."""
+    assert RULE_VALUES == {key: (RULE_DEFAULT[key], RULE_ALTERNATIVE[key]) for key in RULE_DEFAULT}
+    assert dataclasses.asdict(RuleCfg()) == RULE_DEFAULT
+    assert [f.name for f in dataclasses.fields(RuleCfg)] == list(RULE_DEFAULT)
+    assert {k: tuple(v) for k, v in endpoints.RULE_VALUES.items()} == RULE_VALUES
+    assert endpoints.RULE_DEFAULTS == RULE_DEFAULT
+    assert endpoints.normalise_rule(dataclasses.asdict(RuleCfg(**RULE_ALTERNATIVE))) == RULE_ALTERNATIVE
+    # a config without a rule section has the defaults (every shipped config but the core config)
+    for name in NAMES:
+        assert dataclasses.asdict(_load(name).rule) == RULE_DEFAULT, name
+
+
+def test_the_core_config_writes_its_rule_switches_out_with_the_alternative_named():
+    """configs/pythia410m_core.yaml holds the section ``rule`` with every switch at its default,
+    and one comment per switch that names the alternative and the row of the section (the row
+    may continue on the next comment line)."""
+    text = (CONFIGS / "pythia410m_core.yaml").read_text(encoding="utf-8")
+    raw = yaml.safe_load(text)
+    assert raw["rule"] == RULE_DEFAULT
+    assert dataclasses.asdict(_load("pythia410m_core.yaml").rule) == RULE_DEFAULT
+    rows = {"seed_criterion": "Seed-Kriterium", "sesoi": "Kleinster relevanter Effekt",
+            "uncovered_blocks": "Nachbarn ohne Vergleich", "block_path": "Block und Pfad", "negative_gap_lock": "Sperre"}
+    lines = text.splitlines()
+    for key, value in RULE_DEFAULT.items():
+        at = [i for i, line in enumerate(lines) if line.startswith(f"  {key}: {value}  # alternative ")]
+        assert len(at) == 1, key
+        comment = lines[at[0]].split("#", 1)[1]
+        if lines[at[0] + 1].startswith("  # "):
+            comment += " " + lines[at[0] + 1].split("#", 1)[1].strip()
+        assert comment.startswith(f" alternative {RULE_ALTERNATIVE[key]}: ") and f'(row "{rows[key]}")' in comment, key
+
+
+@pytest.mark.parametrize("rule", [RULE_ALTERNATIVE, {"sesoi": "wortlaut"}, {}])
+def test_the_rule_section_survives_the_round_trip_and_changes_the_configuration_hash(tmp_path, rule):
+    """``rule`` is part of ``config_to_dict`` (YAML and a run directory's config.json read it back
+    the same) and therefore of the configuration hash: a switch changed after the first training
+    step fails the check "Daten" through the hash.  A key left out keeps its default."""
+    doc = config_to_dict(_load("smoke_pythia70m.yaml"))
+    assert doc["rule"] == RULE_DEFAULT
+    base = collect.config_sha256(_load("smoke_pythia70m.yaml"))
+    doc["rule"] = dict(rule)
+    cfg = load_config(_write(tmp_path / "r.yaml", doc))
+    want = {**RULE_DEFAULT, **rule}
+    assert dataclasses.asdict(cfg.rule) == want and config_to_dict(cfg)["rule"] == want
+    assert config_from_dict(json.loads(json.dumps(config_to_dict(cfg))), "config.json") == cfg
+    assert (collect.config_sha256(cfg) == base) == (want == RULE_DEFAULT)
+    # a run directory's config.json written before the section existed reads as the defaults
+    old = {k: v for k, v in config_to_dict(cfg).items() if k != "rule"}
+    assert dataclasses.asdict(config_from_dict(old, "config.json").rule) == RULE_DEFAULT
+
+
+def test_every_combination_of_the_rule_switches_survives_the_round_trip_with_its_own_hash(tmp_path):
+    """All 2^5 = 32 combinations of the five switches of section 13 ("Was Erik vor dem Start
+    anders entscheiden kann"): each, written to a config file and read back (YAML) and through a
+    run directory's config.json (JSON), is the same configuration with those switches, and the
+    32 configuration hashes are 32 different values; the one of the defaults is the hash of the
+    config as shipped (without a rule section)."""
+    shipped = _load("smoke_pythia70m.yaml")
+    doc = config_to_dict(shipped)
+    keys = list(RULE_DEFAULT)
+    hashes = {}
+    for n in range(2 ** len(keys)):
+        rule = {key: RULE_VALUES[key][(n >> i) & 1] for i, key in enumerate(keys)}
+        cfg = load_config(_write(tmp_path / f"rule{n}.yaml", {**doc, "rule": rule}))
+        assert dataclasses.asdict(cfg.rule) == rule and config_to_dict(cfg)["rule"] == rule
+        assert config_from_dict(json.loads(json.dumps(config_to_dict(cfg))), "config.json") == cfg
+        hashes[n] = collect.config_sha256(cfg)
+    assert len(hashes) == 32 and len(set(hashes.values())) == 32
+    assert hashes[0] == collect.config_sha256(shipped)
+
+
+def test_a_rule_switch_set_in_code_is_checked_by_validate():
+    """``ExperimentCfg.validate`` checks the switches again (a RuleCfg changed after it was built)."""
+    cfg = _load("smoke_pythia70m.yaml")
+    cfg.rule.sesoi = "aus"
+    with pytest.raises(ConfigError, match=r"rule\.sesoi must be one of \['an', 'wortlaut'\]"):
+        cfg.validate()
+    cfg.rule = {"sesoi": "an"}
+    with pytest.raises(ConfigError, match=r"rule must be a mapping of the switches of the decision rule"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("kind, extra", [("exploratory", {}), ("smoke", {}),
+                                         ("calibration", {"reference": {"KN": 0.0062}})])
+def test_outside_the_main_grid_the_build_choices_may_differ_between_arms(tmp_path, kind, extra):
+    """docs/praeregistrierung.md, section "Was Erik vor dem Start anders entscheiden kann" ("beide
+    in allen Armen gleich") binds the main grid only: an exploratory
+    experiment, the smoke test and the calibration may compare arms with and without centring
+    and with both budget hinges."""
+    doc = config_to_dict(_load("smoke_pythia70m.yaml"))
+    doc["design"].update(kind=kind, **extra)
+    _arm_entry(doc, "A3").update(center_inputs=False)
+    _arm_entry(doc, "A2c5").update(budget_mode="max")
+    cfg = load_config(_write(tmp_path / "k.yaml", doc))
+    assert (cfg.arm("A3").center_inputs, cfg.arm("A2c5").budget_mode) == (False, "max")
+    # the same choices in every arm are a main grid as well
+    doc["design"].update(kind="main_grid", calibration="c", reference={})
+    for arm in doc["arms"]:
+        arm["center_inputs"] = False
+        if arm["budget_from"] is not None:
+            arm["budget_mode"] = "max"
+    cfg = load_config(_write(tmp_path / "main.yaml", doc))
+    assert {a.center_inputs for a in cfg.arms} == {False}
+    assert {a.budget_mode for a in cfg.arms if a.budget_from} == {"max"}
+
+
+def test_the_schedule_of_the_source_is_marked_as_our_reading():
+    """``train.decay_start_frac``: the comment of every config that marks the value marks it as an
+    ASSUMPTION (our reading of the source's schedule), not as SOURCE (ZAHL-06)."""
+    marked = 0
+    for name in NAMES:
+        for line in (CONFIGS / name).read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith("decay_start_frac:") and "#" in line:
+                marked += 1
+                comment = line.split("#", 1)[1]
+                assert comment.strip().startswith("ASSUMPTION: our reading of the source's schedule"), (name, line)
+                assert "SOURCE" not in comment, (name, line)
+    assert marked >= 1

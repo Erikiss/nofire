@@ -2477,14 +2477,16 @@ def test_pairs_the_config_does_not_plan_are_left_out_and_named_when_asked_for(tm
     sess = make_session(tmp_path, "neox", cfg=cfg)
     nothing = {"decomposed": [], "skipped": [], "missing_eval": []}
     assert dc.run_decomposition(sess) == {**nothing, "missing_weights": [[0, "A2dense"], [1, "A2"], [1, "A2dense"]],
-                                          "not_planned": []}
+                                          "not_planned": [], "skipped_not_run": []}
     assert dc.run_decomposition(sess, seeds=[0], arms=["A2"]) == {**nothing, "missing_weights": [],
-                                                                 "not_planned": [[0, "A2"]]}
+                                                                 "not_planned": [[0, "A2"]], "skipped_not_run": []}
     # the seeds given, the default arms; the arms given, every seed of the config
     assert dc.run_decomposition(sess, seeds=[1, 0]) == {
-        **nothing, "missing_weights": [[1, "A2"], [1, "A2dense"], [0, "A2dense"]], "not_planned": [[0, "A2"]]}
+        **nothing, "missing_weights": [[1, "A2"], [1, "A2dense"], [0, "A2dense"]], "not_planned": [[0, "A2"]],
+        "skipped_not_run": []}
     assert dc.run_decomposition(sess, arms=["A2dense", "A2"]) == {
-        **nothing, "missing_weights": [[0, "A2dense"], [1, "A2dense"], [1, "A2"]], "not_planned": [[0, "A2"]]}
+        **nothing, "missing_weights": [[0, "A2dense"], [1, "A2dense"], [1, "A2"]], "not_planned": [[0, "A2"]],
+        "skipped_not_run": []}
     assert dc.run_decomposition(sess, seeds=[1], arms=["A2"])["not_planned"] == []
     with pytest.raises(ValueError, match=r"seeds \[2\] are not in the config"):
         dc.run_decomposition(sess, seeds=[0, 2])
@@ -2511,7 +2513,8 @@ def test_arm_without_dense_neurons_holds_intact_values_and_stays_idempotent(tmp_
     assert stored["rate_q_stream"].max() < 0.1 and stored["rate_k_stream"].max() < 0.1
     summary = dc.run_decomposition(sess)
     assert summary == {"decomposed": [[0, "A2"]], "skipped": [], "missing_eval": [],
-                       "missing_weights": [[0, "A2dense"], [1, "A2"], [1, "A2dense"]], "not_planned": []}
+                       "missing_weights": [[0, "A2dense"], [1, "A2"], [1, "A2dense"]], "not_planned": [],
+                       "skipped_not_run": []}
     res = read_json(sess.paths.decompose_json(0, "A2"))
     npz = load_npz(sess.paths.decompose_npz(0, "A2"))
     names = [d[0] for d in expected_definitions(cfg)]
@@ -2564,7 +2567,7 @@ def test_arm_without_dense_neurons_holds_intact_values_and_stays_idempotent(tmp_
     assert dc.decompose_arm(sess, 0, "A2") == res
     assert dc.run_decomposition(sess, seeds=[0], arms=["A2"]) == {"decomposed": [], "skipped": [[0, "A2"]],
                                                                  "missing_eval": [], "missing_weights": [],
-                                                                 "not_planned": []}
+                                                                 "not_planned": [], "skipped_not_run": []}
     assert stamp == [os.stat(p).st_mtime_ns for p in (sess.paths.decompose_json(0, "A2"),
                                                       sess.paths.decompose_npz(0, "A2"))]
     forced = dc.run_decomposition(sess, seeds=[0], arms=["A2"], force=True)
@@ -2930,10 +2933,11 @@ def test_a_stale_result_stops_the_run_at_its_pair(tmp_path):
     assert not sess.paths.decompose_json(2, "A2").exists() and not sess.paths.decompose_npz(2, "A2").exists()
     summary = dc.run_decomposition(sess, seeds=[1], arms=["A2"], force=True)
     assert summary == {"decomposed": [[1, "A2"]], "skipped": [], "missing_eval": [], "missing_weights": [],
-                       "not_planned": []}
+                       "not_planned": [], "skipped_not_run": []}
     assert read_json(sess.paths.decompose_json(1, "A2"))["eval_npz_sha256"] == sha256_file(sess.paths.eval_npz(1, "A2"))
     assert dc.run_decomposition(sess, arms=["A2"]) == {"decomposed": [[2, "A2"]], "skipped": [[0, "A2"], [1, "A2"]],
-                                                       "missing_eval": [], "missing_weights": [], "not_planned": []}
+                                                       "missing_eval": [], "missing_weights": [], "not_planned": [],
+                                                       "skipped_not_run": []}
 
 
 @pytest.mark.parametrize("arch", ["neox", "qwen"])
@@ -3024,3 +3028,33 @@ def test_decomposition_under_reduced_float32_precision_equals_the_exact_one(tmp_
     assert all(np.array_equal(xstats[k], medium_xstats[k]) for k in ("mean", "cov"))
     for key in ("layer", "intact", "fit", "neighbors", "blocks_logit", "npz_sha256", "xstats_sha256"):
         assert highest[key] == medium[key], key
+
+
+def test_arms_that_did_not_run_are_skipped_named_and_never_fail_the_stage(tmp_path, capsys):
+    """docs/praeregistrierung.md, sections 4 and 12 (W3b P2.3): a planned pair whose meta.json
+    records that the arm did not run (``diverged``, or ``not_trained`` for a budget arm whose
+    source did not run) is skipped with a log line and listed under ``skipped_not_run`` before
+    its inputs are looked at -- weights and an evaluation next to such a record are not
+    decomposed, and nothing is written for it -- and the stage goes on with the other pairs (a
+    pair decomposed, pairs without inputs listed as before)."""
+    cfg = tiny_cfg(seeds=(0, 1))
+    sess = make_session(tmp_path, "neox", cfg=cfg)
+    paths = sess.paths
+    write_eval_npz(sess, 1, "A2", sparse_arm(sess, seed=1, arm="A2"))  # complete inputs, but A2 diverged
+    write_json(paths.arm_meta(1, "A2"), {"diverged": {"step": 4, "error": "loss is not finite"}})
+    write_json(paths.arm_meta(0, "A2"), {"not_trained": {"reason": "budget source A1 diverged"}})
+    write_eval_npz(sess, 0, "A2dense", sparse_arm(sess, seed=0, arm="A2dense"))
+    capsys.readouterr()
+    assert dc.run_decomposition(sess) == {"decomposed": [[0, "A2dense"]], "skipped": [], "missing_eval": [],
+                                          "missing_weights": [[1, "A2dense"]], "not_planned": [],
+                                          "skipped_not_run": [[0, "A2"], [1, "A2"]]}
+    out = capsys.readouterr().out
+    assert ("decompose seed 0 arm A2: skipped, it was not trained (budget source A1 diverged); the arm has not run "
+            "(docs/praeregistrierung.md, sections 4 and 12)") in out
+    assert ("decompose seed 1 arm A2: skipped, its training diverged at step 4 (loss is not finite); the arm has not "
+            "run (docs/praeregistrierung.md, sections 4 and 12)") in out
+    for seed in (0, 1):
+        assert not paths.decompose_json(seed, "A2").exists() and not paths.decompose_npz(seed, "A2").exists()
+    assert dc.run_decomposition(sess, force=True, arms=["A2"]) == {
+        "decomposed": [], "skipped": [], "missing_eval": [], "missing_weights": [], "not_planned": [],
+        "skipped_not_run": [[0, "A2"], [1, "A2"]]}

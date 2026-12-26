@@ -35,7 +35,9 @@ Charakterisierung, sofern sie nicht schon vor dem Festschreiben in der Präregis
 Was: Erik übernimmt jede Vorgabe von Abschnitt 13: drei Seeds (0, 1, 2); Seed-Kriterium nach
 dem Wortlaut des Auftrags plus Vorzeichen und gepaartem t-Test; eine belegte Lücke unter
 10 % ist ein Nein; ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt; F zwischen Block
-und Pfad ist ein Vorbehalt; Kürzungen ab 48 A100-Stunden Hochrechnung; die Sperre „L_m < 0
+und Pfad ist ein Vorbehalt; Kürzungen über 48 Stunden Hochrechnung auf der GPU des Hauptrasters
+(auf einer A100 also über 48 A100-Stunden; der Wortlaut ist am 26.12. vor dem Festschreiben an
+Abschnitt 12 angeglichen, auf A100 ändert das nichts); die Sperre „L_m < 0
 belegt“ wie in Abschnitt 5; Zentrierung an; die Budget-Hinge hält das Budget von beiden
 Seiten. Er gibt das Hauptraster vorab frei.
 Warum: Eriks Nachricht in der Arbeitssitzung am 26.12.2026, vor dem Festschreiben.

@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import json
 import math
+import re
 import shutil
 import types
 
@@ -13,13 +14,17 @@ import pytest
 import torch
 
 from conftest import make_arm_weights, make_pool, make_session, tiny_arms, tiny_cfg
-from dauerfeuer import gates, losses, measure, neurons, precision, train
-from dauerfeuer.config import ArmSpec, ConfigError, TrainCfg
+from dauerfeuer import gates, losses, measure, neurons, pilot, pins, precision, train
+from dauerfeuer.config import ArmSpec, ConfigError, DesignCfg, PilotCfg, TrainCfg
 from dauerfeuer.init_ica import build_student, fit_basis
 from dauerfeuer.neurons import PIN_EPS, STUDENT_FORMAT, FoldedQK, FoldedSide, load_folded, save_folded
+from dauerfeuer.paths import RunPaths
+from dauerfeuer.session import Session, record_config
 from dauerfeuer.utils import as_float, atomic_torch_save, read_json, sha256_file, torch_load, write_json
 
 SIDES = ("q", "k")
+# what run_training returns besides seeds, phases, trained and skipped when every arm ran
+NOTHING_NOT_RUN = {"diverged": {}, "not_trained": {}}
 
 
 def _model(arch, tiny_neox, tiny_qwen):
@@ -94,7 +99,7 @@ def test_full_run_writes_all_outputs(full_run):
     sess, result = full_run
     cfg, paths, g = sess.cfg, sess.paths, sess.adapter.geometry
     assert result == {"seeds": [0, 1], "phases": [1, 2], "skipped": [],
-                      "trained": ["seed0/phase1", "seed0/phase2", "seed1/phase1", "seed1/phase2"]}
+                      "trained": ["seed0/phase1", "seed0/phase2", "seed1/phase1", "seed1/phase2"], **NOTHING_NOT_RUN}
     steps, tokens = 4, 4 * cfg.train.batch_seqs * cfg.data.seq_len
     settings_sha = train.resolve_settings(sess, cfg.arms)[1]["sha256"]
     for seed in cfg.seeds:
@@ -116,11 +121,13 @@ def test_full_run_writes_all_outputs(full_run):
             assert done["experiment"] == cfg.name and done["pool_sha256"] is None
             assert (done["student_format"], done["settings_sha256"]) == (STUDENT_FORMAT, settings_sha)
             assert done["trainer_format"] == train.TRAINER_FORMAT == "pinned-carrier-1"
+            assert done["diverged"] == {} and done["not_trained"] == {}  # every arm ran
             # checkpoint: exactly the documented layout, plain data (weights_only load)
             ckpt = torch_load(paths.train_ckpt(seed, phase))
-            assert set(ckpt) == {"step", "arm_steps", "seed", "phase", "experiment", "config_sha256", "pool_sha256",
-                                 "student_format", "settings_sha256", "trainer_format", "budget_sources_sha256",
-                                 "wall_seconds", "arms"}
+            assert set(ckpt) == {"step", "arm_steps", "diverged", "seed", "phase", "experiment", "config_sha256",
+                                 "pool_sha256", "student_format", "settings_sha256", "trainer_format",
+                                 "budget_sources_sha256", "wall_seconds", "arms"}
+            assert ckpt["diverged"] == {}
             assert ckpt["arm_steps"] == {name: steps for name in ckpt["arms"]}  # every arm at the end
             assert (ckpt["student_format"], ckpt["settings_sha256"]) == (STUDENT_FORMAT, settings_sha)
             assert ckpt["trainer_format"] == train.TRAINER_FORMAT
@@ -302,7 +309,7 @@ def test_finished_phases_are_skipped_and_force_retrains(tmp_path, tiny_neox, mon
     assert train.run_training(sess, phases=(1,))["trained"] == ["seed0/phase1"]
     assert not sess.paths.train_done(0, 2).exists()
     assert train.run_training(sess, phases=[2, 1]) == {"seeds": [0], "phases": [1, 2], "skipped": ["seed0/phase1"],
-                                                       "trained": ["seed0/phase2"]}
+                                                       "trained": ["seed0/phase2"], **NOTHING_NOT_RUN}
     before = {name: load_folded(str(sess.paths.weights(0, name)))[0] for name in ("A1", "A2")}
     basis_before = sess.paths.basis(0).read_bytes()
     steps_run = []
@@ -336,7 +343,7 @@ def test_finished_phases_are_skipped_and_force_retrains(tmp_path, tiny_neox, mon
     file_before = sha256_file(sess.paths.weights(0, "A2"))
     sess.paths.arm_meta(0, "A2").unlink()
     assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "skipped": ["seed0/phase1"],
-                                        "trained": ["seed0/phase2"]}
+                                        "trained": ["seed0/phase2"], **NOTHING_NOT_RUN}
     assert steps_run == [] and sess.paths.arm_meta(0, "A2").exists()
     assert torch.equal(load_folded(str(sess.paths.weights(0, "A2")))[0].q.W, before["A2"].q.W)
     assert sha256_file(sess.paths.weights(0, "A2")) == file_before
@@ -1095,6 +1102,28 @@ def test_an_interrupted_qwen_run_resumes_to_the_same_result(tmp_path, tiny_qwen)
     _assert_same_results(sess, ref)
 
 
+def test_a_rerun_that_trains_nothing_writes_nothing(tmp_path, tiny_neox, monkeypatch):
+    """A finished seed rerun takes no step and changes no file of the seed -- also the done marker
+    of its phase without arms (here phase 2) is left as it was, when the rerun's provenance (its
+    time) differs.  A marker of that phase that says something else is written anew."""
+    from dauerfeuer import session as session_module
+
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "LIN")], seeds=(0,))
+    sess = make_session(tmp_path, cfg=cfg, model=tiny_neox)
+    assert train.run_training(sess)["skipped"] == ["seed0/phase2"]
+    files = {p: p.read_bytes() for p in sess.paths.seed_dir(0).rglob("*") if p.is_file()}
+    real = session_module.provenance
+    monkeypatch.setattr(session_module, "provenance", lambda: {**real(), "time_utc": "2099-01-01T00:00:00Z"})
+    assert train.run_training(sess)["trained"] == []
+    assert {p: p.read_bytes() for p in sess.paths.seed_dir(0).rglob("*") if p.is_file()} == files
+    marker = sess.paths.train_done(0, 2)
+    write_json(marker, {**read_json(marker), "note": "something else"})
+    train.run_training(sess)
+    stored = read_json(marker)
+    assert stored["note"] == "no arms in this phase" and stored["provenance"]["time_utc"] == "2099-01-01T00:00:00Z"
+    assert (stored["arms"], stored["steps"], stored["diverged"], stored["not_trained"]) == ([], 0, {}, {})
+
+
 def test_only_a_fitting_checkpoint_is_continued(tmp_path, tiny_neox, uninterrupted):
     sess = make_session(tmp_path, cfg=_resume_cfg(), model=tiny_neox)
     path = sess.paths.train_ckpt(0, 1)
@@ -1133,8 +1162,13 @@ def _one_arm_cfg():
 
 @pytest.mark.parametrize("what", ["loss", "gradient"])
 def test_non_finite_values_never_reach_a_checkpoint(tmp_path, tiny_neox, monkeypatch, what):
+    """A non-finite loss (or only gradient) at the third step: the step leaves no trace -- the
+    checkpoint holds exactly the state (weights and optimiser) of an undisturbed run stopped
+    after two steps, finite -- and the arm has diverged (docs/praeregistrierung.md, section 12):
+    no weight file, the phase finished with its done marker, and a rerun takes no step of it."""
     ref = make_session(tmp_path / "ref", cfg=_one_arm_cfg(), model=tiny_neox)
-    train.run_training(ref)
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(ref, _stop_after=2)
     sess = make_session(tmp_path / "poisoned", cfg=_one_arm_cfg(), model=tiny_neox)
     calls = {"n": 0}
     real_nmse, real_kl = losses.output_nmse, losses.pattern_kl
@@ -1150,16 +1184,29 @@ def test_non_finite_values_never_reach_a_checkpoint(tmp_path, tiny_neox, monkeyp
 
     with monkeypatch.context() as patch:
         patch.setattr(losses, "output_nmse" if what == "loss" else "pattern_kl", nmse if what == "loss" else kl)
-        with pytest.raises(FloatingPointError, match=f"step 2: non-finite {what}"):
-            train.run_training(sess)
-    ckpt = torch_load(sess.paths.train_ckpt(0, 1))
-    assert ckpt["step"] == 2
+        result = train.run_training(sess)
+    assert result["trained"] == ["seed0/phase1"] and list(result["diverged"]) == ["0/A1"]
+    assert result["diverged"]["0/A1"]["step"] == 2 and result["not_trained"] == {}
+    assert result["diverged"]["0/A1"]["error"].startswith(f"arm A1, step 2: non-finite {what}")
+    ckpt, undisturbed = torch_load(sess.paths.train_ckpt(0, 1)), torch_load(ref.paths.train_ckpt(0, 1))
+    assert ckpt["step"] == 2 and ckpt["arm_steps"] == {"A1": 2} and undisturbed["arm_steps"] == {"A1": 2}
+    assert ckpt["diverged"] == {"A1": result["diverged"]["0/A1"]}
     assert all(bool(torch.isfinite(v).all()) for v in ckpt["arms"]["A1"]["model"].values())
+    assert _same_tree(ckpt["arms"], undisturbed["arms"])  # weights and optimiser state as before the failed step
     assert [r["step"] for r in train.read_log(sess.paths.train_log(0, 1))] == [0, 1]
-    assert not sess.paths.train_done(0, 1).exists() and not sess.paths.weights(0, "A1").exists()
-    # the failed step left no trace: the run continues to the result of an undisturbed run
-    train.run_training(sess)
-    _assert_same_results(sess, ref)
+    assert not sess.paths.weights(0, "A1").exists()
+    done = read_json(sess.paths.train_done(0, 1))
+    assert done["diverged"] == {"A1": result["diverged"]["0/A1"]}
+    # every arm of the phase diverged: the done marker counts the two steps taken, not the phase's 4
+    assert train.total_steps(sess) == 4 and done["steps"] == read_json(sess.paths.arm_meta(0, "A1"))["steps"] == 2
+    step_tokens = sess.cfg.train.batch_seqs * sess.pool.seq_len
+    assert done["tokens_seen"] == read_json(sess.paths.arm_meta(0, "A1"))["tokens_seen"] == 2 * step_tokens
+    # the phase is finished: the rerun takes no step and reports the arm again
+    steps = _poison(monkeypatch, "A1", 0, what, {"on": False})
+    assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": [],
+                                        "skipped": ["seed0/phase1", "seed0/phase2"],
+                                        "diverged": result["diverged"], "not_trained": {}}
+    assert steps == [] and not sess.paths.weights(0, "A1").exists()
 
 
 def _poison(monkeypatch, arm_name: str, from_step: int, what: str, state: dict) -> list[tuple[str, int]]:
@@ -1188,73 +1235,284 @@ def _poison(monkeypatch, arm_name: str, from_step: int, what: str, state: dict) 
 
 
 @pytest.mark.parametrize("what", ["loss", "gradient"])
-def test_a_diverged_arm_stops_alone_and_a_rerun_retries_it(tmp_path, tiny_neox, monkeypatch, what):
-    """One arm meets a non-finite loss (or gradient) from step 2 on: it stops with its weights
-    from before that step and the other arms of the phase are trained to the end and finalised
-    (the pilot needs their numbers for the decision rule 4 then asks for).  The diverged arm
-    gets a meta.json saying so and no weight file, the phase no done marker, and the run ends
-    with ``TrainingDiverged``.  A rerun retries only the diverged arm, from its step: while the
-    step stays non-finite it stops again after one step; once it is finite, the arm is trained
-    to the end and every result equals that of an undisturbed run."""
+def test_a_diverged_arm_stops_alone_and_is_never_trained_again(tmp_path, tiny_neox, monkeypatch, what):
+    """docs/praeregistrierung.md, section 12: one arm meets a non-finite loss (or gradient) from
+    step 2 on.  It stops before that step and has not run; the other arms of the phase are
+    trained to the end and finalised exactly as without it, and the phase gets its done marker,
+    which lists the arm under ``diverged``.  The arm gets a meta.json saying so (held-out numbers
+    NaN) and no weight file; ``run_training`` returns it and raises nothing.  A rerun takes no
+    step of it -- also once its steps would be finite: a diverged arm is not trained again.
+    Only ``force`` retrains the phase from step 0 (here, finite: the undisturbed result)."""
     cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "A3", "LIN")], seeds=(0,))
     ref = make_session(tmp_path / "ref", cfg=cfg, model=tiny_neox)
     train.run_training(ref)
     sess = make_session(tmp_path / "run", cfg=cfg, model=tiny_neox)
     paths, state = sess.paths, {"on": True}
     calls = _poison(monkeypatch, "A3", 2, what, state)
-    with pytest.raises(train.TrainingDiverged, match=rf"arms \['A3'\] diverged \(arm A3, step 2: non-finite {what}"
-                       ) as info:
-        train.run_training(sess)
-    assert isinstance(info.value, FloatingPointError)
-    assert list(info.value.diverged) == ["A3"] and info.value.diverged["A3"]["step"] == 2
+    result = train.run_training(sess)
+    assert result["trained"] == ["seed0/phase1"] and result["skipped"] == ["seed0/phase2"]  # phase 2: no arms
+    assert list(result["diverged"]) == ["0/A3"] and result["not_trained"] == {}
+    record = result["diverged"]["0/A3"]
+    assert record["step"] == 2 and record["error"].startswith(f"arm A3, step 2: non-finite {what}")
     for name in ("A1", "LIN"):  # finished, exactly as without the diverged arm
         (got, got_meta), (want, want_meta) = (load_folded(str(s.paths.weights(0, name))) for s in (sess, ref))
         assert got_meta == want_meta and _same_tree(got.state(), want.state()), name
         assert _without_timing(read_json(paths.arm_meta(0, name))) == _without_timing(
             read_json(ref.paths.arm_meta(0, name))), name
     meta = read_json(paths.arm_meta(0, "A3"))
-    assert meta["diverged"] == info.value.diverged["A3"] and meta["steps"] == 2
-    assert math.isnan(as_float(meta["heldout_loss"])) and meta["heldout_rates"] is None
+    assert meta["diverged"] == record and meta["steps"] == 2 and "not_trained" not in meta
+    assert meta["tokens_seen"] == 2 * cfg.train.batch_seqs * cfg.data.seq_len
+    assert math.isnan(as_float(meta["heldout_loss"])) and meta["heldout_rates"] is None and meta["constraint"] is None
     assert (meta["experiment"], meta["config_sha256"], meta["trainer_format"]) == (cfg.name, sess.sha,
                                                                                     train.TRAINER_FORMAT)
-    assert not paths.weights(0, "A3").exists() and not paths.train_done(0, 1).exists()
+    assert "calibration_sha256" not in meta  # not the main grid
+    assert not paths.weights(0, "A3").exists()
+    done = read_json(paths.train_done(0, 1))
+    assert done["arms"] == ["A1", "A3", "LIN"] and done["diverged"] == {"A3": record} and done["not_trained"] == {}
+    assert done["steps"] == 4
     ckpt = torch_load(paths.train_ckpt(0, 1))
     assert ckpt["arm_steps"] == {"A1": 4, "A3": 2, "LIN": 4} and ckpt["step"] == 2
+    assert ckpt["diverged"] == {"A3": record}
     assert all(bool(torch.isfinite(t).all()) for t in ckpt["arms"]["A3"]["model"].values())
     steps = {}
     for r in train.read_log(paths.train_log(0, 1)):
         steps.setdefault(r["arm"], []).append(r["step"])
     assert steps == {"A1": [0, 1, 2, 3], "A3": [0, 1], "LIN": [0, 1, 2, 3]}
-    # still non-finite: the rerun takes one step of the diverged arm and stops again
-    del calls[:]
-    with pytest.raises(train.TrainingDiverged, match=r"arms \['A3'\] diverged"):
-        train.run_training(sess)
-    assert calls == [("A3", 2)]
-    # finite again: only the diverged arm trains, from where it stopped, to the undisturbed result
+    # the rerun, still non-finite and once finite again: no step, the same report
+    files = {p: p.read_bytes() for p in paths.seed_dir(0).rglob("*") if p.is_file()}
+    for on in (True, False):
+        state["on"] = on
+        del calls[:]
+        assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": [],
+                                            "skipped": ["seed0/phase1", "seed0/phase2"],
+                                            "diverged": {"0/A3": record}, "not_trained": {}}
+        assert calls == []
+    assert {p: p.read_bytes() for p in paths.seed_dir(0).rglob("*") if p.is_file()} == files
+    # a checkpoint the phase continues from keeps the arm stopped: the done marker removed, the phase is
+    # finalised again from its final checkpoint without a step
+    paths.train_done(0, 1).unlink()
+    assert train.run_training(sess)["diverged"] == {"0/A3": record} and calls == []
+    assert read_json(paths.train_done(0, 1))["diverged"] == {"A3": record}
+    # force: the phase from step 0, every arm (finite now: the undisturbed result)
+    assert train.run_training(sess, force=True) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase1"],
+                                                    "skipped": ["seed0/phase2"], **NOTHING_NOT_RUN}
+    assert sorted(set(calls)) == [(n, s) for n in ("A1", "A3", "LIN") for s in range(4)]
+    _assert_same_results(sess, ref)
+
+
+@pytest.mark.parametrize("what", ["loss", "gradient"])
+def test_a_divergence_is_recorded_at_once_and_survives_an_interruption(tmp_path, tiny_neox, monkeypatch, what):
+    """docs/praeregistrierung.md, section 12 ("Ein divergierter Arm wird nicht wiederholt"), W3b
+    P2-F2: the checkpoint is written right after the step in which an arm diverged, not only at
+    the next regular one.  A1 diverges at step 2 (4 steps, a checkpoint every 2) and the run is
+    interrupted after step 3, before the regular checkpoint after step 4: the checkpoint on disk
+    records the divergence, A1 at step 2 and LIN at step 3.  The resumed run, in which A1's steps
+    would now be finite (e.g. other GPU arithmetic), takes no step of A1 and only step 3 of LIN;
+    A1 has no weight file and its meta.json records the divergence of the interrupted run; LIN
+    ends exactly as in an undisturbed run."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None)]
+    cfg = tiny_cfg(arms=arms, seeds=(0,))
+    assert (cfg.train.ckpt_every, cfg.train.max_steps) == (2, 4)
+    ref = make_session(tmp_path / "ref", cfg=cfg, model=tiny_neox)
+    train.run_training(ref)
+    sess = make_session(tmp_path / "run", cfg=cfg, model=tiny_neox)
+    paths, state = sess.paths, {"on": True}
+    calls = _poison(monkeypatch, "A1", 2, what, state)
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, _stop_after=3)
+    assert calls == [(name, step) for step in range(3) for name in ("A1", "LIN")]
+    ckpt = torch_load(paths.train_ckpt(0, 1))
+    assert ckpt["arm_steps"] == {"A1": 2, "LIN": 3} and ckpt["step"] == 2 and list(ckpt["diverged"]) == ["A1"]
+    record = ckpt["diverged"]["A1"]
+    assert record["step"] == 2 and record["error"].startswith(f"arm A1, step 2: non-finite {what}")
     state["on"] = False
     del calls[:]
-    assert train.run_training(sess)["trained"] == ["seed0/phase1"]
-    assert calls == [("A3", 2), ("A3", 3)]
-    _assert_same_results(sess, ref, ordered_logs=False)
+    result = train.run_training(sess)
+    assert calls == [("LIN", 3)]
+    assert result["trained"] == ["seed0/phase1"] and result["diverged"] == {"0/A1": record}
+    assert not paths.weights(0, "A1").exists() and read_json(paths.arm_meta(0, "A1"))["diverged"] == record
+    assert read_json(paths.train_done(0, 1))["diverged"] == {"A1": record}
+    (got, got_meta), (want, want_meta) = (load_folded(str(s.paths.weights(0, "LIN"))) for s in (sess, ref))
+    assert got_meta == want_meta and _same_tree(got.state(), want.state())
+
+
+def test_a_checkpoint_from_before_divergences_were_recorded_is_not_continued(tmp_path, tiny_neox, monkeypatch):
+    """A checkpoint without ``diverged`` (written before divergences were recorded) whose arms
+    stand at different steps comes from a divergence: continuing it would train the diverged
+    arm again, so it is refused (rerun with force).  One whose arms stand at the same step is
+    continued as before."""
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "LIN")], seeds=(0,))
+    sess = make_session(tmp_path, cfg=cfg, model=tiny_neox)
+    path = sess.paths.train_ckpt(0, 1)
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, phases=(1,), _stop_after=2)
+    good = torch_load(path)
+    old = {k: v for k, v in good.items() if k != "diverged"}
+    torch.save({**old, "arm_steps": {"A1": 1, "LIN": 2}, "step": 1}, path)
+    with pytest.raises(RuntimeError, match=r"written before divergences were recorded, and its arms stand at different "
+                                           r"steps \(\{'A1': 1, 'LIN': 2\}\).*not trained again.*force=True"):
+        train.run_training(sess, phases=(1,))
+    torch.save({**good, "diverged": {"A1": {"step": 0, "error": "x"}}}, path)  # A1 recorded at another step
+    with pytest.raises(RuntimeError, match="does not fit"):
+        train.run_training(sess, phases=(1,))
+    torch.save(old, path)
+    assert train.run_training(sess, phases=(1,))["trained"] == ["seed0/phase1"]
 
 
 def test_phase2_products_paired_with_a_budget_source_that_diverged_are_removed(tmp_path, tiny_neox, monkeypatch):
-    """A budget source retrained with --force that diverges loses its weight file (it is not the
-    result of this training), so the phase-2 products made against its old weights are removed
-    with it, and phase 2 does not start before phase 1 is finished."""
+    """Phase 2 does not start before phase 1 is finished.  A budget source retrained with
+    --force that diverges loses its weight file (it is not the result of this training), so the
+    phase-2 products made against its old weights are removed with it; phase 1 is finished (its
+    done marker lists the source as diverged), and phase 2 then leaves the budget arm untrained
+    (section 12): ``not_trained`` in its meta.json and in the done marker, no weight file,
+    ``budgets.json`` naming the source as diverged.  The source retrained with --force once more,
+    now without diverging: the products of phase 2 made against the marker are removed with
+    phase 1's finalisation, and the next run trains the budget arm against the new weights."""
     arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5)]
     sess = make_session(tmp_path, cfg=tiny_cfg(arms=arms, seeds=(0,)), model=tiny_neox)
     paths = sess.paths
+    with pytest.raises(FileNotFoundError, match=r"phase 2 needs a finished phase 1 .*train phase 1 first"):
+        train.run_training(sess, phases=(2,))
     train.run_training(sess)
     phase2 = [paths.budgets(0), paths.weights(0, "A2"), paths.arm_meta(0, "A2"), paths.train_done(0, 2)]
     assert all(p.exists() for p in phase2)
-    _poison(monkeypatch, "A1", 1, "loss", {"on": True})
-    with pytest.raises(train.TrainingDiverged, match=r"arms \['A1'\] diverged"):
-        train.run_training(sess, phases=(1,), force=True)
+    state = {"on": True}
+    calls = _poison(monkeypatch, "A1", 1, "loss", state)
+    result = train.run_training(sess, phases=(1,), force=True)
+    assert list(result["diverged"]) == ["0/A1"] and result["diverged"]["0/A1"]["step"] == 1
     assert not paths.weights(0, "A1").exists() and read_json(paths.arm_meta(0, "A1"))["diverged"]["step"] == 1
     assert [p for p in phase2 if p.exists()] == []
-    with pytest.raises(FileNotFoundError, match=r"phase 2 needs a finished phase 1 .*train phase 1 first"):
-        train.run_training(sess, phases=(2,))
+    del calls[:]
+    result = train.run_training(sess, phases=(2,))
+    assert result == {"seeds": [0], "phases": [2], "trained": ["seed0/phase2"], "skipped": [], "diverged": {},
+                      "not_trained": {"0/A2": "budget source A1 diverged"}}
+    assert calls == []  # nothing to train
+    meta = read_json(paths.arm_meta(0, "A2"))
+    assert meta["not_trained"] == {"reason": "budget source A1 diverged"} and "diverged" not in meta
+    assert meta["budget"]["source_weights_sha256"] == train.DIVERGED_SOURCE == "diverged"
+    assert not paths.weights(0, "A2").exists()
+    done = read_json(paths.train_done(0, 2))
+    assert done["arms"] == ["A2"] and done["not_trained"] == {"A2": {"reason": "budget source A1 diverged"}}
+    assert done["diverged"] == {} and done["steps"] == 0
+    budgets = read_json(paths.budgets(0))
+    assert budgets["weights_sha256"] == {"A1": "diverged"} and "A1" not in budgets
+    assert budgets["n_tokens"] is None and budgets["matmul_tf32"] is None
+    # the whole run reports both, and trains nothing again
+    diverged = read_json(paths.arm_meta(0, "A1"))["diverged"]
+    assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": [],
+                                        "skipped": ["seed0/phase1", "seed0/phase2"], "diverged": {"0/A1": diverged},
+                                        "not_trained": {"0/A2": "budget source A1 diverged"}}
+    assert calls == []
+    # the source retrained without diverging: the products of phase 2 made against its marker go, A2 trains
+    state["on"] = False
+    assert train.run_training(sess, phases=(1,), force=True)["diverged"] == {}
+    assert paths.weights(0, "A1").exists() and "diverged" not in read_json(paths.arm_meta(0, "A1"))
+    assert [p for p in phase2 if p.exists()] == []
+    del calls[:]
+    assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase2"],
+                                        "skipped": ["seed0/phase1"], **NOTHING_NOT_RUN}
+    assert {name for name, _ in calls} == {"A2"}
+    meta = read_json(paths.arm_meta(0, "A2"))
+    assert "not_trained" not in meta and paths.weights(0, "A2").exists()
+    assert meta["budget"]["source_weights_sha256"] == train._weights_sha256(paths.weights(0, "A1"))
+    assert read_json(paths.budgets(0))["weights_sha256"] == {"A1": meta["budget"]["source_weights_sha256"]}
+
+
+def test_the_results_of_an_arm_that_did_not_run_are_removed_with_its_weights(tmp_path, tiny_neox, monkeypatch):
+    """W3b P2-F4: an arm trained, evaluated, decomposed and pair-checked, then retrained with
+    --force and diverging, keeps none of it: its weight file and its evaluation, decomposition
+    and pair-check files (JSON and NPZ) are removed when it is finalised as not run, and so are
+    those of the budget arm that is then not trained -- they are results of a training that no
+    longer exists.  The results of an arm that ran (LIN) stay as they were, byte for byte."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
+            ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5)]
+    sess = make_session(tmp_path, cfg=tiny_cfg(arms=arms, seeds=(0,)), model=tiny_neox)
+    paths = sess.paths
+    train.run_training(sess)
+    results = {name: [paths.eval_json(0, name), paths.eval_npz(0, name), paths.decompose_json(0, name),
+                      paths.decompose_npz(0, name), paths.paircheck_json(0, name)] for name in ("A1", "LIN", "A2")}
+    for name, files in results.items():  # what the later stages wrote from the first training
+        for path in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(f"{name} {path.name}".encode())
+    _poison(monkeypatch, "A1", 2, "loss", {"on": True})
+    result = train.run_training(sess, force=True)
+    assert list(result["diverged"]) == ["0/A1"] and result["not_trained"] == {"0/A2": "budget source A1 diverged"}
+    for name in ("A1", "A2"):
+        assert [p for p in [paths.weights(0, name), *results[name]] if p.exists()] == [], name
+        assert paths.arm_meta(0, name).exists()
+    assert [p.read_bytes() for p in results["LIN"]] == [f"LIN {p.name}".encode() for p in results["LIN"]]
+    assert paths.weights(0, "LIN").exists()
+
+
+def _source_cfg(name, arms, budget_arms):
+    """A one-seed config of ``arms`` (phase 1) and ``budget_arms`` (phase 2, ``(name, source)``)."""
+    specs = [ArmSpec(name=a, rate_cap=0.2) for a in arms]
+    specs += [ArmSpec(name=a, rate_cap=None, budget_from=source, init_rate=0.5) for a, source in budget_arms]
+    return tiny_cfg(name=name, arms=specs, seeds=(0,))
+
+
+def test_a_budget_arm_whose_source_did_not_run_is_not_trained(tmp_path, tiny_neox, monkeypatch):
+    """docs/praeregistrierung.md, section 12: a budget arm whose budget would come from a diverged
+    arm is not trained and has not run; the other budget arms of its phase train as without it.
+    Known answer: the budget arm of the other source equals that of an undisturbed run (same
+    weights, same budgets of its source), the not-trained arm's meta.json records the reason and
+    the source's marker, the done marker of phase 2 lists it, and ``run_training`` returns it."""
+    cfg = _source_cfg("exp", ["A1", "A1c"], [("A2", "A1"), ("A2c", "A1c")])
+    ref = make_session(tmp_path / "ref", cfg=cfg, model=tiny_neox)
+    train.run_training(ref)
+    sess = make_session(tmp_path / "run", cfg=cfg, model=tiny_neox)
+    paths = sess.paths
+    calls = _poison(monkeypatch, "A1", 1, "loss", {"on": True})
+    result = train.run_training(sess)
+    assert result["trained"] == ["seed0/phase1", "seed0/phase2"] and list(result["diverged"]) == ["0/A1"]
+    assert result["not_trained"] == {"0/A2": "budget source A1 diverged"}
+    assert ("A2", 0) not in calls and ("A2c", 3) in calls
+    for name in ("A1c", "A2c"):  # as in the undisturbed run
+        (got, got_meta), (want, want_meta) = (load_folded(str(s.paths.weights(0, name))) for s in (sess, ref))
+        assert got_meta == want_meta and _same_tree(got.state(), want.state()), name
+    assert read_json(paths.budgets(0))["A1c"] == read_json(ref.paths.budgets(0))["A1c"]
+    assert read_json(paths.budgets(0))["weights_sha256"] == {
+        "A1": "diverged", "A1c": read_json(ref.paths.budgets(0))["weights_sha256"]["A1c"]}
+    meta = read_json(paths.arm_meta(0, "A2"))
+    assert meta["not_trained"] == {"reason": "budget source A1 diverged"}
+    assert (meta["steps"], meta["tokens_seen"], meta["n_parameters"], meta["init"], meta["lr"]) == (0, 0, None, None,
+                                                                                                    None)
+    assert meta["budget"] == {"source": "A1", "source_weights_sha256": "diverged",
+                              "ramp_frac": cfg.arm("A2").budget_ramp_frac, "mode": cfg.arm("A2").budget_mode}
+    assert math.isnan(as_float(meta["heldout_pattern_kl"])) and meta["heldout_rates"] is None
+    assert meta["settings"]["entry"] == "config" and meta["phase"] == 2 and meta["sparsity"] == "budget"
+    assert not paths.weights(0, "A2").exists()
+    done = read_json(paths.train_done(0, 2))
+    assert done["arms"] == ["A2", "A2c"] and done["not_trained"] == {"A2": {"reason": "budget source A1 diverged"}}
+    assert done["diverged"] == {} and done["steps"] == 4
+    del calls[:]
+    again = train.run_training(sess)
+    assert again["trained"] == [] and calls == []
+    assert (again["diverged"], again["not_trained"]) == (result["diverged"], result["not_trained"])
+
+
+def test_a_budget_source_of_another_experiment_that_did_not_run(tmp_path, tiny_neox, monkeypatch):
+    """An external budget source (``"<experiment>:<arm>"``, same seed and output root; e.g.
+    configs/qwen3_arm2.yaml) that diverged, or was itself not trained, is handled as an own one:
+    the budget arm is not trained, with the reason naming the source.  One that was never trained
+    (no weights, no record of not running) stops training: train that experiment first."""
+    source = make_session(tmp_path, cfg=_source_cfg("src", ["A1"], [("A2", "A1")]), model=tiny_neox)
+    user = make_session(tmp_path, cfg=_source_cfg("use", [], [("B1", "src:A1"), ("B2", "src:A2")]), model=tiny_neox)
+    with pytest.raises(FileNotFoundError, match=r"budget sources \['src:A1 .*', 'src:A2 .*'\].*train that experiment "
+                                                r"first"):
+        train.run_training(user)
+    calls = _poison(monkeypatch, "A1", 0, "gradient", {"on": True})
+    assert train.run_training(source)["not_trained"] == {"0/A2": "budget source A1 diverged"}
+    del calls[:]
+    result = train.run_training(user)
+    assert result["trained"] == ["seed0/phase2"] and result["skipped"] == ["seed0/phase1"] and calls == []
+    assert result["not_trained"] == {"0/B1": "budget source src:A1 diverged",
+                                     "0/B2": "budget source src:A2 not trained"}
+    for name, marker in (("B1", "diverged"), ("B2", "not_trained")):
+        meta = read_json(user.paths.arm_meta(0, name))
+        assert meta["budget"]["source_weights_sha256"] == marker and not user.paths.weights(0, name).exists()
+    assert read_json(user.paths.budgets(0))["weights_sha256"] == {"src:A1": "diverged", "src:A2": "not_trained"}
 
 
 # ---------------------------------------------------------------------------- budgets and phases
@@ -1287,7 +1545,7 @@ def test_budget_arms_are_never_paired_with_other_phase1_weights(tmp_path, tiny_n
     want = _rates(folded, _stream_x(sess))
     # -> phase 2 is not "finished" any more; budgets are measured again and A2 is retrained
     assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "skipped": ["seed0/phase1"],
-                                        "trained": ["seed0/phase2"]}
+                                        "trained": ["seed0/phase2"], **NOTHING_NOT_RUN}
     budgets = read_json(paths.budgets(0))
     assert budgets["weights_sha256"] != first_budgets["weights_sha256"]
     for side in SIDES:
@@ -1320,16 +1578,16 @@ def test_phase_2_needs_phase_1_and_an_empty_phase_is_marked(tmp_path, tiny_neox)
     cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "LIN")], seeds=(0,))
     sess = make_session(tmp_path / "b", cfg=cfg, model=tiny_neox)
     assert train.run_training(sess, phases=(2,)) == {"seeds": [0], "phases": [2], "trained": [],
-                                                     "skipped": ["seed0/phase2"]}
+                                                     "skipped": ["seed0/phase2"], **NOTHING_NOT_RUN}
     assert _files(sess) == ["config.json", "seed0/train/phase2.done.json"]  # nothing was computed for it
     assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase1"],
-                                        "skipped": ["seed0/phase2"]}
+                                        "skipped": ["seed0/phase2"], **NOTHING_NOT_RUN}
     done = read_json(sess.paths.train_done(0, 2))
     assert done["arms"] == [] and done["steps"] == 0 and done["config_sha256"] == sess.sha
     assert not sess.paths.budgets(0).exists()
     assert train.run_training(sess)["skipped"] == ["seed0/phase1", "seed0/phase2"]
     assert train.run_training(sess, force=True) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase1"],
-                                                    "skipped": ["seed0/phase2"]}
+                                                    "skipped": ["seed0/phase2"], **NOTHING_NOT_RUN}
     assert sess.paths.train_done(0, 2).exists()
 
 
@@ -1366,7 +1624,7 @@ def test_a_lost_file_never_costs_trained_arms(tmp_path, tiny_neox, monkeypatch):
     # budgets.json is gone: measured again, equal to the recorded budgets, nothing else touched
     paths.budgets(0).unlink()
     assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": [],
-                                        "skipped": ["seed0/phase1", "seed0/phase2"]}
+                                        "skipped": ["seed0/phase1", "seed0/phase2"], **NOTHING_NOT_RUN}
     assert steps == [] and _without(_snapshot(sess), budgets_json) == _without(first, budgets_json)
     assert _without_timing(read_json(paths.budgets(0))) == _without_timing(first_budgets)
     # budgets.json is gone and the budget arm records another budget: refused, nothing changes
@@ -1417,7 +1675,7 @@ def test_a_lost_result_file_is_finalised_again_never_retrained(tmp_path, tiny_ne
     rewritten = {"seed0/arms/A1/meta.json", "seed0/arms/A3/meta.json", "seed0/train/phase1.done.json"}
     paths.arm_meta(0, "A3").unlink()
     assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase1"],
-                                        "skipped": ["seed0/phase2"]}
+                                        "skipped": ["seed0/phase2"], **NOTHING_NOT_RUN}
     now = _snapshot(sess)
     assert steps == [] and set(now) == set(first)
     assert {k for k in first if now[k] != first[k]} <= rewritten  # meta files and done marker only
@@ -1625,7 +1883,7 @@ def test_an_external_budget_source_is_paired_by_its_weights(tmp_path, tiny_neox)
         train.run_training(sess)
     train.run_training(src)
     assert train.run_training(sess) == {"seeds": [0], "phases": [1, 2], "trained": ["seed0/phase2"],
-                                        "skipped": ["seed0/phase1"]}
+                                        "skipped": ["seed0/phase1"], **NOTHING_NOT_RUN}
     source = src.paths.weights(0, "A1")
     budgets = read_json(sess.paths.budgets(0))
     assert budgets["weights_sha256"] == {"src:A1": train._weights_sha256(source)}
@@ -2072,3 +2330,597 @@ def test_log_cadence_seeding_and_wall_clock(tmp_path, tiny_neox, monkeypatch):
         for name in ("A1", "LIN"):
             meta = read_json(sess.paths.arm_meta(seed, name))
             assert meta["wall_seconds"] == 10.0 and meta["last_log"]["step"] == 4
+
+
+# ---------------------------------------------------------------------------- settings from the pilot (wave 3b)
+NO_CAP = "Bei keiner Einstellung hält der Deckel."
+NO_BUDGET = "Bei keiner Einstellung hält das Budget."
+NO_ALT_BUDGET = "Bei keiner Einstellung hält das Budget 5 %."
+BASIS = "Die Runden des Piloten haben nicht dieselbe ICA-Basis (Seed 100)."
+PAIR_DESIGN = DesignCfg(cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3", path={2: "A4r2"},
+                        capacity={2: "K2"}, linear="LIN", alt_cap="A1c5", alt_budget="A2c5")
+PAIR_ARMS = [*tiny_arms(), ArmSpec(name="A1c5", rate_cap=0.1),
+             ArmSpec(name="A2c5", rate_cap=None, budget_from="A1c5", init_rate=0.1)]
+ROLES = {"cap": "A1", "budget": "A2", "linear": "LIN", "path": "A4r2", "capacity": "K2", "path_rank": 2,
+         "alt_cap": "A1c5", "alt_budget": "A2c5", "rule6": True}
+# the setting of every entry of a pilot choice (factor, coefficient), none equal to the config's base values
+# (factor 1, train.cap_coef 10) or to one another
+ENTRY = {"cap": (0.3, 1.0), "cap_nearest": (0.1, 1000.0), "budget": (3.0, 100.0), "linear": (3.0, None),
+         "alt_cap": (1.0, 100.0), "alt_cap_nearest": (10.0, 0.1), "alt_budget": (0.3, 100.0)}
+CONFIG = (1.0, 10.0)
+
+
+def _pilot_session(tmp_path, design=PAIR_DESIGN, arms=None) -> Session:
+    """A session of a config with a pilot of its own (no model and token pool: resolving the
+    settings reads files only)."""
+    cfg = tiny_cfg(name="exp", arms=PAIR_ARMS if arms is None else arms, seeds=(0,))
+    cfg.design = design
+    cfg.pilot = PilotCfg(seed=100, steps=3)
+    cfg.validate()
+    paths = RunPaths.make(tmp_path, cfg.name)
+    record_config(cfg, paths)
+    return Session(cfg=cfg, paths=paths, device=torch.device("cpu"), model=None, tokenizer=None, adapter=None,
+                   pool=None)
+
+
+def _write_choice(sess, entries: dict, blockers=(), roles=None) -> None:
+    """A complete pilot choice for ``sess`` holding exactly ``entries`` (entry -> key of ``ENTRY``
+    or None; an entry not given is not in the file), the gate's ``blockers`` and, if given,
+    ``roles``."""
+    doc = {**sess.stamp(), "pilot_inputs_sha256": pilot.pilot_inputs_sha256(sess.cfg), "seed": 100, "steps": 3,
+           "complete": True, "gate": {"blockers": list(blockers), "pending": [], "needs_full_lin": False,
+                                      "clear": not blockers}}
+    for key, value in entries.items():
+        lr, coef = ENTRY[key] if value is not None else (None, None)
+        doc[key] = None if value is None else {"lr_factor": lr, **({} if coef is None else {"coef": coef})}
+    if roles is not None:
+        doc["roles"] = roles
+    write_json(sess.paths.pilot_choice_json, doc)
+
+
+def _line(kind: str, arms: list[str], role: str | None = None) -> str:
+    """The line ``train._accepted_blockers`` writes for arms on an entry other than their own."""
+    return {
+        "config": f"no setting chosen by the pilot for the arms {arms}: they train with the config's base values",
+        "cap_fallback": f"no budget setting chosen by the pilot (its budget arm {role} held at no setting): the budget "
+                        f"arms {arms} train with the cap arm's setting, which the pilot did not try on a budget arm",
+        "alt_cap_fallback": f"no budget setting of the alternative cap chosen by the pilot (its budget arm {role} held "
+                            f"at no setting): the arms {arms} train with the setting of the alternative cap arm, which "
+                            "the pilot did not try on a budget arm",
+        "cap_nearest": f"no cap setting held in the pilot: the arms {arms} train with the nearest setting "
+                       "(cap_nearest, docs/praeregistrierung.md, section 10, rule 4), at which the cap did not hold",
+        "alt_cap_nearest": f"no setting of the alternative cap held in the pilot: the arms {arms} train with its "
+                           "nearest setting (alt_cap_nearest), at which that cap did not hold",
+    }[kind]
+
+
+CAPS, BUDGETS = ["A1", "A3", "A4r2", "K2"], ["A2", "A2dense"]
+PAIR_NAMES = [a.name for a in PAIR_ARMS]
+ALL = {"cap": "cap", "budget": "budget", "linear": "linear", "alt_cap": "alt_cap", "alt_budget": "alt_budget",
+       "cap_nearest": None, "alt_cap_nearest": None}
+# name -> (entries of the choice, roles, gate blockers, {arm: entry} for the arms not on their own family's
+# entry, the lines of the accepted blockers)
+SETTINGS_CASES = {
+    "every family chosen": (ALL, ROLES, [], {}, []),
+    "no cap setting held: the nearest one, also for the budget arms": (
+        {**ALL, "cap": None, "budget": None, "cap_nearest": "cap_nearest"}, ROLES, [NO_CAP, NO_BUDGET],
+        {**dict.fromkeys(CAPS + BUDGETS, "cap_nearest")},
+        [NO_CAP, NO_BUDGET, _line("cap_nearest", CAPS + BUDGETS)]),
+    "no budget setting held: the cap arm's setting": (
+        {**ALL, "budget": None}, ROLES, [NO_BUDGET], dict.fromkeys(BUDGETS, "cap_fallback"),
+        [NO_BUDGET, _line("cap_fallback", BUDGETS, "A2")]),
+    "a pilot without a budget arm: the cap setting by design": (
+        {**ALL, "budget": None}, {**ROLES, "budget": None}, [], dict.fromkeys(BUDGETS, "cap"), []),
+    "no budget of the 5 % cap held: the 5 % cap arm's setting": (
+        {**ALL, "alt_budget": None}, ROLES, [NO_ALT_BUDGET], {"A2c5": "alt_cap_fallback"},
+        [NO_ALT_BUDGET, _line("alt_cap_fallback", ["A2c5"], "A2c5")]),
+    "the 5 % cap held at no setting: its nearest one": (
+        {**ALL, "alt_cap": None, "alt_budget": None, "alt_cap_nearest": "alt_cap_nearest"}, ROLES,
+        ["Bei keiner Einstellung hält der Deckel 5 %."], {"A1c5": "alt_cap_nearest", "A2c5": "alt_cap_nearest"},
+        ["Bei keiner Einstellung hält der Deckel 5 %.", _line("alt_cap_nearest", ["A1c5", "A2c5"])]),
+    "nothing delivered: the config's base values": (
+        dict.fromkeys(ALL), ROLES, [NO_CAP], dict.fromkeys(PAIR_NAMES, "config"),
+        [NO_CAP, _line("config", PAIR_NAMES)]),
+    "no linear setting: the cap's factor": (
+        {**ALL, "linear": None}, ROLES, [], {"LIN": "cap"}, []),
+    "no linear and no cap setting: the nearest one's factor": (
+        {**ALL, "linear": None, "cap": None, "cap_nearest": "cap_nearest"}, ROLES, [NO_CAP],
+        dict.fromkeys(CAPS + ["LIN"], "cap_nearest"), [NO_CAP, _line("cap_nearest", CAPS + ["LIN"])]),
+    "no budget setting, a cap and a nearest one: the cap arm's setting comes first": (
+        {**ALL, "budget": None, "alt_budget": None, "cap_nearest": "cap_nearest", "alt_cap_nearest": "alt_cap_nearest"},
+        ROLES, [NO_BUDGET, NO_ALT_BUDGET], {**dict.fromkeys(BUDGETS, "cap_fallback"), "A2c5": "alt_cap_fallback"},
+        [NO_BUDGET, NO_ALT_BUDGET, _line("cap_fallback", BUDGETS, "A2"), _line("alt_cap_fallback", ["A2c5"], "A2c5")]),
+    # W3c L.3: a key the file does not have counts as null -- a file written before the pilot trained the 5 % pair
+    # delivered no setting of the 5 % families, so their arms train with the config's base values after a decision
+    # (rule 5), never with a setting of the 7 % families (W3b: the cap and the budget order, without a decision)
+    "a pilot without the 5 % pair (an older file without its keys): the config's base values": (
+        {k: v for k, v in ALL.items() if not k.startswith("alt_") and k != "cap_nearest"},
+        {k: v for k, v in ROLES.items() if not k.startswith("alt_")}, [], {"A1c5": "config", "A2c5": "config"},
+        [_line("config", ["A1c5", "A2c5"])]),
+    "a file without the key alt_budget: the 5 % cap arm's setting": (
+        {k: v for k, v in ALL.items() if k != "alt_budget"}, ROLES, [], {"A2c5": "alt_cap_fallback"},
+        [_line("alt_cap_fallback", ["A2c5"], "A2c5")]),
+    "a file without the keys alt_cap and alt_cap_nearest: the 5 % cap arm on the config's base values": (
+        {k: v for k, v in ALL.items() if k not in ("alt_cap", "alt_cap_nearest")}, ROLES, [], {"A1c5": "config"},
+        [_line("config", ["A1c5"])]),
+    # W3b P2.1: the key decides, not the roles -- the pilot writes alt_cap and alt_budget, null without the pair,
+    # so no setting of the 5 % families was delivered: the config's base values, a decision (rule 5)
+    "a pilot without the 5 % pair (its keys and roles null): the config's base values": (
+        {**ALL, "alt_cap": None, "alt_budget": None}, {**ROLES, "alt_cap": None, "alt_budget": None}, [],
+        {"A1c5": "config", "A2c5": "config"}, [_line("config", ["A1c5", "A2c5"])]),
+    # review of W3c, L-F3: with cap_nearest set, a setting of the 7 % cap family is there to be taken -- the arms of
+    # the 5 % pair still never take it (their orders end at alt_cap_nearest), whether their keys are missing, null,
+    # or alt_budget alone is missing; before these cases an order that went on to cap_nearest passed every case
+    "an older file without the 5 % keys, the cap held at no setting: the 5 % pair not on cap_nearest": (
+        {"cap": None, "budget": None, "linear": "linear", "cap_nearest": "cap_nearest"},
+        {k: v for k, v in ROLES.items() if not k.startswith("alt_")}, [NO_CAP, NO_BUDGET],
+        {**dict.fromkeys(CAPS + BUDGETS, "cap_nearest"), "A1c5": "config", "A2c5": "config"},
+        [NO_CAP, NO_BUDGET, _line("config", ["A1c5", "A2c5"]), _line("cap_nearest", CAPS + BUDGETS)]),
+    "the 5 % keys null, the cap held at no setting: the 5 % pair not on cap_nearest": (
+        {**ALL, "cap": None, "budget": None, "cap_nearest": "cap_nearest", "alt_cap": None, "alt_budget": None},
+        {**ROLES, "alt_cap": None, "alt_budget": None}, [NO_CAP, NO_BUDGET],
+        {**dict.fromkeys(CAPS + BUDGETS, "cap_nearest"), "A1c5": "config", "A2c5": "config"},
+        [NO_CAP, NO_BUDGET, _line("config", ["A1c5", "A2c5"]), _line("cap_nearest", CAPS + BUDGETS)]),
+    "no key alt_budget, the other 5 % keys null, the cap on cap_nearest: the 5 % pair not on cap_nearest": (
+        {k: v for k, v in {**ALL, "cap": None, "budget": None, "cap_nearest": "cap_nearest", "alt_cap": None}.items()
+         if k != "alt_budget"},
+        {**ROLES, "alt_cap": None, "alt_budget": None}, [NO_CAP, NO_BUDGET],
+        {**dict.fromkeys(CAPS + BUDGETS, "cap_nearest"), "A1c5": "config", "A2c5": "config"},
+        [NO_CAP, NO_BUDGET, _line("config", ["A1c5", "A2c5"]), _line("cap_nearest", CAPS + BUDGETS)]),
+}
+
+
+@pytest.mark.parametrize("case", list(SETTINGS_CASES))
+def test_every_arm_takes_the_first_entry_of_its_family_that_the_choice_holds(tmp_path, case):
+    """docs/praeregistrierung.md, section 10, rules 4 and 5, with the order of W3b P2.1 (known
+    answers: every entry of the choice has a setting of its own).  Family of an arm: the
+    design's ``alt_cap`` / ``alt_budget`` arm, else linear, cap or budget.  cap: cap,
+    cap_nearest; budget: budget, cap ("cap_fallback" when the pilot had a budget arm),
+    cap_nearest; linear: linear, the factor of cap, of cap_nearest; alt_cap: alt_cap,
+    alt_cap_nearest; alt_budget: alt_budget, alt_cap ("alt_cap_fallback"), alt_cap_nearest; a
+    key the choice does not have counts as null (W3c L.3: an older file without ``alt_cap`` /
+    ``alt_budget`` delivered no setting of that family, as a key that is there and null);
+    config's base values last.  Every arm off its own family's chosen setting needs the blockers
+    accepted, one line per kind naming the arms, after the gate's blockers."""
+    entries, roles, blockers, off, lines = SETTINGS_CASES[case]
+    sess = _pilot_session(tmp_path)
+    _write_choice(sess, entries, blockers, roles)
+    specs, settings = train.resolve_settings(sess, sess.cfg.arms)
+    own = {"A1": "cap", "A3": "cap", "A4r2": "cap", "K2": "cap", "LIN": "linear", "A2": "budget",
+           "A2dense": "budget", "A1c5": "alt_cap", "A2c5": "alt_budget"}
+    want_entry = {**own, **off}
+    assert {name: a["entry"] for name, a in settings["arms"].items()} == want_entry
+    for spec in specs:
+        entry = want_entry[spec.name]
+        lr, coef = CONFIG if entry == "config" else ENTRY[{"cap_fallback": "cap", "alt_cap_fallback": "alt_cap"}.get(
+            entry, entry)]
+        if spec.name == "LIN":  # the factor only: no hinge
+            assert (spec.lr_scale, settings["arms"]["LIN"]["coef"]) == (lr, None), entry
+        else:
+            assert (spec.lr_scale, spec.cap_coef) == (lr, coef), (spec.name, entry)
+            assert (settings["arms"][spec.name]["lr_factor"], settings["arms"][spec.name]["coef"]) == (lr, coef)
+    for kind in ("unchosen", "cap_fallback", "alt_cap_fallback", "cap_nearest", "alt_cap_nearest"):
+        listed = [name for name, entry in want_entry.items() if entry == ("config" if kind == "unchosen" else kind)]
+        assert settings[kind] == listed, kind
+    assert settings["calibration_run"] is False
+    if lines:
+        with pytest.raises(RuntimeError, match=r"the pilot's gate is not clear .*--accept-pilot-blockers"):
+            train._accepted_blockers(settings, False)
+    assert train._accepted_blockers(settings, True) == lines
+
+
+def test_the_gate_names_the_blocker_a_calibration_run_trains_through():
+    """``train.NO_CAP_BLOCKER`` is the very line ``gates.pilot_gate`` writes when the cap holds at
+    no setting (rule 5): the calibration run lets that line, and only that one, pass."""
+    final_none = {"final": True, "chosen": None, "missing": []}
+    gate = gates.pilot_gate(final_none, final_none, None, None, None, None)
+    assert gate["blockers"][0] == train.NO_CAP_BLOCKER == NO_CAP
+
+
+def _calibration_session(tmp_path, model=None):
+    cfg = tiny_cfg(name="cal", arms=[ArmSpec(name="A1", rate_cap=0.2)], seeds=(0,))
+    cfg.design = DesignCfg(kind="calibration", cap="A1", reference=dict(gates.TABLE7))
+    cfg.pilot = PilotCfg(seed=100, steps=3)
+    cfg.validate()
+    if model is not None:
+        return make_session(tmp_path, cfg=cfg, model=model)
+    paths = RunPaths.make(tmp_path, cfg.name)
+    record_config(cfg, paths)
+    return Session(cfg=cfg, paths=paths, device=torch.device("cpu"), model=None, tokenizer=None, adapter=None,
+                   pool=None)
+
+
+def test_a_calibration_run_trains_arm_1_with_the_nearest_setting(tmp_path, tiny_neox):
+    """docs/praeregistrierung.md, section 10, "Kalibrierung": "Hält der Deckel im Pilot der
+    Kalibrierung bei keiner Einstellung (nach der Erweiterung), läuft Arm 1 trotzdem, mit der
+    nächstbesten Einstellung (Regel 4)".  The calibration's A1 takes ``cap_nearest`` with no
+    decision: it is listed nowhere, and the gate's blocker "Bei keiner Einstellung hält der
+    Deckel." does not stop it -- neither in training nor in the CLI's check; any other blocker
+    of the gate still does.  The arm trains (known answer: its meta.json records the nearest
+    setting, entry "cap_nearest", nothing accepted)."""
+    from dauerfeuer import cli
+
+    sess = _calibration_session(tmp_path, tiny_neox)
+    _write_choice(sess, {"cap": None, "cap_nearest": "cap_nearest"}, [NO_CAP], {"cap": "A1", "budget": None})
+    specs, settings = train.resolve_settings(sess, sess.cfg.arms)
+    assert settings["arms"]["A1"] == {"lr_factor": 0.1, "coef": 1000.0, "entry": "cap_nearest"}
+    assert (specs[0].lr_scale, specs[0].cap_coef) == (0.1, 1000.0)
+    assert settings["calibration_run"] is True and settings["cap_nearest"] == [] and settings["unchosen"] == []
+    assert train._accepted_blockers(settings, False) == []
+    args = cli.build_parser().parse_args(["train", "--config", "c.yaml", "--out", str(tmp_path)])
+    cli.check_pilot_choice(sess.cfg, args)  # no SystemExit: nothing to decide
+    assert train.run_training(sess)["trained"] == ["seed0/phase1"]
+    meta = read_json(sess.paths.arm_meta(0, "A1"))
+    assert meta["settings"] == {"lr_factor": 0.1, "coef": 1000.0, "source": "pilot_choice", "entry": "cap_nearest",
+                                "file": str(sess.paths.pilot_choice_json), "blockers_accepted": []}
+    assert meta["cap_coef"] == 1000.0 and meta["arm_spec"]["lr_scale"] == 0.1
+    # another blocker of the calibration's gate still needs the decision
+    _write_choice(sess, {"cap": None, "cap_nearest": "cap_nearest"}, [NO_CAP, BASIS], {"cap": "A1", "budget": None})
+    _, settings = train.resolve_settings(sess, sess.cfg.arms)
+    with pytest.raises(RuntimeError, match=r"blockers \['Die Runden des Piloten haben nicht dieselbe ICA-Basis"):
+        train._accepted_blockers(settings, False)
+    assert train._accepted_blockers(settings, True) == [BASIS]
+    with pytest.raises(SystemExit, match=r"has blockers \['Die Runden des Piloten haben nicht dieselbe ICA-Basis "
+                                         r"\(Seed 100\)\.'\]"):
+        cli.check_pilot_choice(sess.cfg, args)
+    cli.check_pilot_choice(sess.cfg, cli.build_parser().parse_args(
+        ["train", "--config", "c.yaml", "--out", str(tmp_path), "--accept-pilot-blockers"]))
+
+
+def test_in_a_calibration_run_only_the_cap_family_takes_the_nearest_setting_without_a_decision(tmp_path):
+    """W3b P2.1: the exception of the calibration run covers the cap family on ``cap_nearest``
+    only.  A calibration config with a linear control and a budget arm whose pilot delivered no
+    cap, budget or linear setting but a nearest one (known answer: factor 0.1, coefficient 1000):
+    every arm trains on it, A1 listed nowhere, LIN (the factor only) and A2 listed under
+    ``cap_nearest``, which needs the decision; of the gate's blockers only "Bei keiner Einstellung
+    hält der Deckel." passes."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
+            ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5)]
+    cfg = tiny_cfg(name="cal", arms=arms, seeds=(0,))
+    cfg.design = DesignCfg(kind="calibration", cap="A1", reference=dict(gates.TABLE7))
+    cfg.pilot = PilotCfg(seed=100, steps=3)
+    cfg.validate()
+    paths = RunPaths.make(tmp_path, cfg.name)
+    record_config(cfg, paths)
+    sess = Session(cfg=cfg, paths=paths, device=torch.device("cpu"), model=None, tokenizer=None, adapter=None,
+                   pool=None)
+    _write_choice(sess, {"cap": None, "budget": None, "linear": None, "cap_nearest": "cap_nearest"},
+                  [NO_CAP, NO_BUDGET], {"cap": "A1", "budget": "A2", "linear": "LIN"})
+    specs, settings = train.resolve_settings(sess, cfg.arms)
+    assert settings["arms"] == {"A1": {"lr_factor": 0.1, "coef": 1000.0, "entry": "cap_nearest"},
+                                "LIN": {"lr_factor": 0.1, "coef": None, "entry": "cap_nearest"},
+                                "A2": {"lr_factor": 0.1, "coef": 1000.0, "entry": "cap_nearest"}}
+    assert {s.name: (s.lr_scale, s.cap_coef) for s in specs} == {"A1": (0.1, 1000.0), "LIN": (0.1, None),
+                                                                 "A2": (0.1, 1000.0)}
+    assert settings["calibration_run"] is True and settings["unchosen"] == []
+    assert settings["cap_nearest"] == ["LIN", "A2"]
+    with pytest.raises(RuntimeError, match=r"blockers \['Bei keiner Einstellung hält das Budget\.', \"no cap setting "
+                                           r"held in the pilot: the arms \['LIN', 'A2'\].*--accept-pilot-blockers"):
+        train._accepted_blockers(settings, False)
+    assert train._accepted_blockers(settings, True) == [NO_BUDGET, _line("cap_nearest", ["LIN", "A2"])]
+
+
+def test_a_calibration_whose_pilot_delivered_no_cap_setting_stays_pending(tmp_path, tiny_neox):
+    """No cap setting at all -- neither a chosen nor a nearest one (no setting of the grid with a
+    known nearness, e.g. every one diverged): Arm 1 has no setting to run with, so the
+    calibration stays pending ("Solange ... der Lauf von Arm 1 fehlt, steht die Kalibrierung
+    aus"): training and the CLI refuse, also with the blockers accepted, and nothing is
+    written.  The same choice in a config that is not a calibration run trains on the config's
+    base values once the blockers are accepted (``unchosen``)."""
+    from dauerfeuer import cli
+
+    sess = _calibration_session(tmp_path, tiny_neox)
+    _write_choice(sess, {"cap": None, "cap_nearest": None}, [NO_CAP], {"cap": "A1", "budget": None})
+    _, settings = train.resolve_settings(sess, sess.cfg.arms)
+    assert settings["unchosen"] == ["A1"]
+    for accept in (False, True):
+        with pytest.raises(RuntimeError, match=r"cal is a calibration run \(design.reference\), and its pilot .* chose "
+                                               r"no setting for the arms \['A1'\] and has no nearest setting for them "
+                                               r"either .*the calibration stays pending"):
+            train.run_training(sess, accept_blockers=accept)
+    assert not any(sess.paths.root.glob("seed*"))
+    for accept in ([], ["--accept-pilot-blockers"]):
+        args = cli.build_parser().parse_args(["run-all", "--config", "c.yaml", "--out", str(tmp_path), *accept])
+        with pytest.raises(SystemExit, match=r"has no cap setting, neither a chosen nor a nearest one .*the "
+                                             r"calibration stays pending.*also not with --accept-pilot-blockers; "
+                                             r"`dauerfeuer report --config c.yaml"):
+            cli.check_pilot_choice(sess.cfg, args)
+    other = _pilot_session(tmp_path / "other", design=DesignCfg(cap="A1"), arms=[ArmSpec(name="A1", rate_cap=0.2)])
+    _write_choice(other, {"cap": None, "cap_nearest": None}, [NO_CAP], {"cap": "A1", "budget": None})
+    _, settings = train.resolve_settings(other, other.cfg.arms)
+    train._refuse_failed_calibration(other, settings)  # not a calibration run: nothing refused here
+    assert train._accepted_blockers(settings, True) == [NO_CAP, _line("config", ["A1"])]
+
+
+# ---------------------------------------------------------------------------- the calibration that counts (wave 3b)
+def _main_grid_cfg():
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5)]
+    cfg = tiny_cfg(name="grid", arms=arms, seeds=(0,))
+    cfg.design = DesignCfg(kind="main_grid", cap="A1", budget="A2", calibration="cal")
+    cfg.validate()
+    return cfg
+
+
+def test_every_meta_of_the_main_grid_records_the_calibration_pinned_at_its_first_step(tmp_path, tiny_neox,
+                                                                                      monkeypatch):
+    """docs/praeregistrierung.md, section 10: for the measuring chain counts the calibration whose
+    report exists before the first training step of the main grid; training writes its
+    fingerprint (``pins``) into the meta.json of every arm of the main grid.  The first call of
+    ``run_training`` that trains records it in ``calibration_pin.json`` before that step (a
+    refused call records nothing): here the fingerprint of a failed calibration, accepted.  Every
+    arm finalised later records the pinned fingerprint, whatever the report says by then -- the
+    later phase, a phase retrained with force, the arms that did not run -- and the pin is never
+    rewritten.  Without a report before the first step the pin is null (the calibration accepted
+    as missing) and stays null when a report appears.  A config that is not the main grid gets
+    neither the key nor a pin."""
+    out = tmp_path / "grid"
+    sess = make_session(out, cfg=_main_grid_cfg(), model=tiny_neox)
+    paths = sess.paths
+    pin = train.calibration_pin_path(paths)
+    assert pin == paths.root / "calibration_pin.json"
+    with pytest.raises(RuntimeError, match=r"calibration has not passed.*--accept-calibration"):
+        train.run_training(sess)
+    assert not pin.exists() and not paths.seed_dir(0).exists()
+    report = pins.calibration_report_path(out, "cal")
+    failed = {"experiment": "cal", "passed": False, "outside_factor3": ["n80"], "checks": {"KN": True, "n80": False},
+              "values": {"KN": 0.01, "n80": 4000}, "pending": []}
+    write_json(report, failed)
+    first = pins.calibration_fingerprint(failed)
+    assert pins.read_calibration_fingerprint(out, "cal") == first and len(first) == 64
+    train.run_training(sess, phases=(1,), accept_calibration=True)
+    doc = read_json(pin)
+    assert (doc["experiment"], doc["config_sha256"], doc["calibration"], doc["report"], doc["calibration_sha256"]) == (
+        "grid", sess.sha, "cal", str(report), first)
+    meta = read_json(paths.arm_meta(0, "A1"))
+    assert meta["calibration_sha256"] == first
+    assert meta["settings"]["blockers_accepted"] == ["Die Kalibrierung (cal) ist verfehlt (nicht erfüllt: n80)."]
+    # the calibration passes later: the later phase, phase 1 retrained with force and the arms that did not
+    # run record the pinned fingerprint
+    write_json(report, {**failed, "passed": True, "outside_factor3": [], "checks": {"KN": True, "n80": True}})
+    assert pins.read_calibration_fingerprint(out, "cal") not in (first, None)
+    assert train.run_training(sess, phases=(2,))["trained"] == ["seed0/phase2"]  # passed: no decision needed
+    assert train.run_training(sess, phases=(1,), force=True)["trained"] == ["seed0/phase1"]
+    assert [read_json(paths.arm_meta(0, name))["calibration_sha256"] for name in ("A1", "A2")] == [first, first]
+    state = {"on": True}
+    _poison(monkeypatch, "A1", 1, "loss", state)
+    result = train.run_training(sess, force=True)
+    assert list(result["diverged"]) == ["0/A1"] and list(result["not_trained"]) == ["0/A2"]
+    assert [read_json(paths.arm_meta(0, name))["calibration_sha256"] for name in ("A1", "A2")] == [first, first]
+    assert read_json(pin) == doc  # never rewritten
+    state["on"] = False
+    # no report before the first step: null, also once a report exists
+    late = make_session(tmp_path / "late", cfg=_main_grid_cfg(), model=tiny_neox)
+    train.run_training(late, phases=(1,), accept_calibration=True)
+    assert read_json(train.calibration_pin_path(late.paths))["calibration_sha256"] is None
+    assert read_json(late.paths.arm_meta(0, "A1"))["settings"]["blockers_accepted"][0].startswith(
+        "Die Kalibrierung (cal) fehlt")
+    write_json(pins.calibration_report_path(tmp_path / "late", "cal"), failed)
+    train.run_training(late, accept_calibration=True)
+    assert [read_json(late.paths.arm_meta(0, name))["calibration_sha256"] for name in ("A1", "A2")] == [None, None]
+    assert read_json(train.calibration_pin_path(late.paths))["calibration_sha256"] is None
+    # not the main grid: no key, no pin
+    other = make_session(tmp_path / "other", cfg=_one_arm_cfg(), model=tiny_neox)
+    train.run_training(other)
+    assert "calibration_sha256" not in read_json(other.paths.arm_meta(0, "A1"))
+    assert not train.calibration_pin_path(other.paths).exists()
+
+
+def test_a_calibration_report_overwritten_after_the_first_step_is_missing_from_the_chain(tmp_path, tiny_neox,
+                                                                                        monkeypatch):
+    """W3b P2-F1 (section 10: "überschreibt er den Bericht, fehlt die Kalibrierung in der
+    Messkette").  The main grid takes its first steps with the calibration report R1 and is
+    interrupted; a later calibration run under the same name overwrites the report (R2).  The
+    resumed training, the phases finalised again from their final checkpoints (meta files lost)
+    and a forced retraining in which A1 diverges (A2 then not trained) all record R1, the
+    fingerprint pinned before the first step, never R2; and the collector, reading R2, finds the
+    calibration missing from the measuring chain.  A pin that is missing while training products
+    exist, unreadable, or of another experiment, calibration or form stops the training before
+    any step."""
+    from dauerfeuer import collect
+
+    report = pins.calibration_report_path(tmp_path, "cal")
+    r1_doc = {"experiment": "cal", "passed": True, "outside_factor3": False, "checks": {"KN": True},
+              "values": {"KN": 0.0063}}
+    write_json(report, r1_doc)
+    r1 = pins.calibration_fingerprint(r1_doc)
+    sess = make_session(tmp_path, cfg=_main_grid_cfg(), model=tiny_neox)
+    paths, pin = sess.paths, train.calibration_pin_path(sess.paths)
+    with pytest.raises(train.TrainingInterrupted):
+        train.run_training(sess, _stop_after=2)
+    assert read_json(pin)["calibration_sha256"] == r1 and not paths.arm_meta(0, "A1").exists()
+    r2_doc = {**r1_doc, "values": {"KN": 0.01}}
+    write_json(report, r2_doc)
+    r2 = pins.calibration_fingerprint(r2_doc)
+    assert pins.read_calibration_fingerprint(tmp_path, "cal") == r2 != r1
+
+    def recorded():
+        return [read_json(paths.arm_meta(0, name))["calibration_sha256"] for name in ("A1", "A2")]
+
+    assert train.run_training(sess)["trained"] == ["seed0/phase1", "seed0/phase2"]  # resumed
+    assert recorded() == [r1, r1]
+    for name in ("A1", "A2"):
+        paths.arm_meta(0, name).unlink()
+    assert train.run_training(sess)["trained"] == ["seed0/phase1", "seed0/phase2"]  # finalised again
+    assert recorded() == [r1, r1]
+    _poison(monkeypatch, "A1", 1, "gradient", {"on": True})
+    result = train.run_training(sess, force=True)
+    assert list(result["diverged"]) == ["0/A1"] and list(result["not_trained"]) == ["0/A2"]
+    assert recorded() == [r1, r1]
+    doc = read_json(pin)
+    assert doc["calibration_sha256"] == r1
+    # the collector reads R2 and compares it with what every meta.json records
+    problems = [p for p in collect.collect(sess.cfg, tmp_path)["problems"] if "Kalibrierung" in p]
+    assert problems == ["Die Kalibrierung, mit der das Hauptraster gestartet ist, ist nicht die, die jetzt vorliegt "
+                        f"(Fingerabdruck jetzt {r2[:12]}; 0 von 2 Läufen halten ihn fest, die übrigen halten "
+                        f"{r1[:12]}: A1 (Seed 0), A2 (Seed 0)): die Kalibrierung fehlt in der Messkette."]
+    # a pin that cannot be trusted stops the training before any step
+    files = {p: p.read_bytes() for p in paths.seed_dir(0).rglob("*") if p.is_file()}
+    pin.unlink()
+    with pytest.raises(RuntimeError, match=r"calibration_pin.json is missing, but the main grid grid has trained "
+                                           r"already \(seed0/train/phase1.ckpt.pt, .*Restore the file"):
+        train.run_training(sess, force=True)
+    for bad in ({**doc, "experiment": "other"}, {**doc, "calibration": "other"}, {**doc, "calibration_sha256": "x"},
+                {k: v for k, v in doc.items() if k != "calibration_sha256"}, [doc]):
+        write_json(pin, bad)
+        with pytest.raises(RuntimeError, match="is not the calibration pin of the main grid grid"):
+            train.run_training(sess, force=True)
+    pin.write_text("{", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="cannot read the calibration pin"):
+        train.run_training(sess, force=True)
+    assert {p: p.read_bytes() for p in paths.seed_dir(0).rglob("*") if p.is_file()} == files
+
+
+# ---------------------------------------------------------------------------- changes before the main grid (wave 3b)
+def test_switches_of_the_decision_rule_are_edits_before_the_first_step(tmp_path):
+    """docs/praeregistrierung.md, sections 12 and 13 (W3b P2.4): between the pilot and the first
+    step of the main grid the switches of the decision rule (the ``rule`` section) may change like
+    the seeds and the cuts, one line per changed switch ``rule.<key>: <old> -> <new>`` (a switch
+    missing on one side, as in a config recorded before the section existed, is None); every
+    other difference stays refused (None) -- also the centring of the encoder input and the
+    budget mode, decided before the pilot."""
+    from dauerfeuer.session import config_to_dict, cut_changes
+
+    cfg = tiny_cfg(arms=[a for a in tiny_arms() if a.name in ("A1", "A2")], seeds=(0, 1))
+    old = config_to_dict(cfg)
+    assert cut_changes(old, old) == []
+    rule = old.get("rule")
+    assert isinstance(rule, dict) and rule, "the config has a rule section (package C)"
+    key = sorted(rule)[0]
+    switched = {**old, "rule": {**rule, key: f"{rule[key]}-switched"}}
+    assert cut_changes(old, switched) == [f"rule.{key}: {rule[key]} -> {rule[key]}-switched"]
+    both = {**switched, "seeds": [0]}
+    assert cut_changes(old, both) == ["seeds [0, 1] -> [0]", f"rule.{key}: {rule[key]} -> {rule[key]}-switched"]
+    recorded_before = {k: v for k, v in old.items() if k != "rule"}  # a config.json from before the section
+    assert cut_changes(recorded_before, old) == [f"rule.{k}: None -> {rule[k]}" for k in sorted(rule)]
+    for edit in ({"rule": "not a mapping"}, {"train": {**old["train"], "lr": 0.5}},
+                 {"arms": [{**old["arms"][0], "center_inputs": not old["arms"][0].get("center_inputs", True)},
+                           old["arms"][1]]},
+                 {"arms": [old["arms"][0], {**old["arms"][1], "budget_mode": "per_side"}]}):
+        assert cut_changes(old, {**switched, **edit}) is None, edit
+
+
+def test_a_switch_of_the_decision_rule_is_recorded_like_a_cut_and_refused_after_the_first_step(tmp_path):
+    """docs/praeregistrierung.md, sections 12 and 13: the experiment's own session
+    (``open_session``) records a switch of the decision rule before the first training step, with
+    the edit in the history of config.json; recording without cuts allowed refuses it, naming
+    where it is recorded; once the directory holds results it is a deviation and refused, and
+    config.json stays as it was."""
+    from dauerfeuer.session import open_session
+
+    cfg = tiny_cfg(name="rules", arms=[ArmSpec(name="A1", rate_cap=0.2)], seeds=(0,))
+    open_session(cfg, tmp_path, need_model=False, need_pool=False)
+    switched = dataclasses.replace(cfg, rule=dataclasses.replace(cfg.rule, sesoi="wortlaut"))
+    switched.validate()
+    paths = RunPaths.make(tmp_path, "rules")
+    with pytest.raises(RuntimeError, match=re.escape(
+            "(only rule.sesoi: an -> wortlaut; such a cut before the first training step is recorded only where the "
+            "experiment's own session is opened, session.open_session, and so is a switch of the decision rule)")):
+        record_config(switched, paths)
+    sess = open_session(switched, tmp_path, need_model=False, need_pool=False)
+    doc = read_json(sess.paths.config_json)
+    assert [h["replaced_by"]["changes"] for h in doc["history"]] == [["rule.sesoi: an -> wortlaut"]]
+    assert doc["config"]["rule"]["sesoi"] == "wortlaut"
+    write_json(paths.arm_meta(0, "A1"), {"steps": 1})  # a result: training has begun
+    back = dataclasses.replace(switched, rule=cfg.rule)
+    before = paths.config_json.read_bytes()
+    with pytest.raises(RuntimeError, match=re.escape(
+            "(only rule.sesoi: wortlaut -> an), but the directory already holds results (") + r".*" + re.escape(
+            "): a cut, another seed or another switch of the decision rule after the first step of the main grid is a "
+            "deviation (docs/praeregistrierung.md, sections 12 and 13)")):
+        open_session(back, tmp_path, need_model=False, need_pool=False)
+    assert paths.config_json.read_bytes() == before
+
+
+def test_a_refused_cut_names_the_cut_list_of_section_12(tmp_path):
+    """W3b P2.4: the refusal of a plan of the main grid that section 12 does not allow names the
+    rule as it now stands: cuts only above 48 A100 hours, then the ranks 2 and 4 (A4r2, A4r4, K2,
+    K4); never A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8, LIN, A1c5 or A2c5.  (Which plans are
+    refused is ``endpoints.cuts_not_allowed``: here K0, which section 12 never cuts.)"""
+    from dauerfeuer.session import open_session
+
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A3", rate_cap=0.2, static_bias=True),
+            *[ArmSpec(name=f"A4r{r}", rate_cap=0.2, static_bias=True, dense_rank=r) for r in (1, 2, 4, 8)],
+            *[ArmSpec(name=f"K{r}", rate_cap=0.2, extra_neurons=n)
+              for r, n in ((0, 1), (1, 2), (2, 3), (4, 5), (8, 9))],
+            ArmSpec(name="A1c5", rate_cap=0.05),
+            ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
+            ArmSpec(name="A2", rate_cap=None, budget_from="A1"),
+            ArmSpec(name="A2c5", rate_cap=None, budget_from="A1c5"),
+            ArmSpec(name="A2dense", rate_cap=None, budget_from="A1", init="ica_identity", budget_ramp_frac=0.5)]
+    cfg = tiny_cfg(name="grid", arms=arms, seeds=(0, 1, 2))
+    cfg.design = DesignCfg(kind="main_grid", cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3",
+                           path={1: "A4r1", 2: "A4r2", 4: "A4r4", 8: "A4r8"},
+                           capacity={0: "K0", 1: "K1", 2: "K2", 4: "K4", 8: "K8"}, linear="LIN", alt_cap="A1c5",
+                           alt_budget="A2c5", calibration="cal")
+    cfg.validate()
+    open_session(cfg, tmp_path, need_model=False, need_pool=False)
+    capacity = {r: a for r, a in cfg.design.capacity.items() if a != "K0"}
+    cut = dataclasses.replace(cfg, arms=[a for a in cfg.arms if a.name != "K0"],
+                              design=dataclasses.replace(cfg.design, capacity=capacity))
+    cut.validate()
+    with pytest.raises(RuntimeError, match=r"section 12 allows, so it is not recorded: .*capacity\[0\].*" + re.escape(
+            ". Section 12 cuts only when the projection is above 48 A100 hours, and then the ranks 2 and 4 (A4r2, "
+            "A4r4, K2, K4); it never cuts A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8, LIN, A1c5 or A2c5")):
+        open_session(cut, tmp_path, need_model=False, need_pool=False)
+
+
+def test_what_a_meta_json_says_about_an_arm_that_did_not_run(tmp_path):
+    """``session.arm_not_run`` (known answers): ``("diverged", {"step", "error"})`` and
+    ``("not_trained", {"reason"})`` from the meta.json of the pair, a record that is not a mapping
+    as its text; None without meta.json, for an arm that ran, and for a null record.
+    ``not_run_text`` is the phrase every later stage logs."""
+    from dauerfeuer.session import NOT_RUN_KEYS, arm_not_run, not_run_text
+
+    paths = RunPaths.make(tmp_path, "exp")
+    assert NOT_RUN_KEYS == ("diverged", "not_trained")
+    assert arm_not_run(paths, 0, "A1") is None
+    for meta, state, text in (
+            ({"diverged": {"step": 7, "error": "loss is not finite"}, "steps": 7},
+             ("diverged", {"step": 7, "error": "loss is not finite"}),
+             "its training diverged at step 7 (loss is not finite)"),
+            ({"not_trained": {"reason": "budget source A1 diverged"}, "steps": 0},
+             ("not_trained", {"reason": "budget source A1 diverged"}),
+             "it was not trained (budget source A1 diverged)"),
+            ({"diverged": "gradient is not finite"}, ("diverged", {"error": "gradient is not finite"}),
+             "its training diverged at step None (gradient is not finite)"),
+            ({"not_trained": "budget source src:A1 not trained"},
+             ("not_trained", {"reason": "budget source src:A1 not trained"}),
+             "it was not trained (budget source src:A1 not trained)")):
+        write_json(paths.arm_meta(0, "A1"), meta)
+        assert arm_not_run(paths, 0, "A1") == state, meta
+        assert not_run_text(state) == text
+    for meta in ({"steps": 100}, {"diverged": None, "not_trained": None}, ["not", "an", "object"]):
+        write_json(paths.arm_meta(0, "A1"), meta)
+        assert arm_not_run(paths, 0, "A1") is None, meta
+
+
+# ---------------------------------------------------------------------------- run control of wave 3c
+def test_no_file_names_the_exception_of_a_diverged_training_any_more():
+    """W3c L.4: the exception of a diverged training (``train.Training`` + ``Diverged``, one word),
+    which nothing raises since a diverging arm no longer stops the training
+    (docs/praeregistrierung.md, section 12: the others finish), is gone -- ``dauerfeuer.train`` has
+    no such attribute, and no text file (code, notebooks, scripts, Markdown, YAML) under
+    dauerfeuer/, tests/, checks/, scripts/ and notebooks/ names it, in a docstring or anywhere
+    else.  The name is put together here, so that this file does not name it."""
+    from pathlib import Path
+
+    name = "Training" + "Diverged"
+    assert not hasattr(train, name)
+    root = Path(train.__file__).resolve().parents[1]
+    suffixes = {".py", ".ipynb", ".md", ".sh", ".yaml", ".yml", ".toml", ".txt"}
+    named = [str(path.relative_to(root)) for top in ("dauerfeuer", "tests", "checks", "scripts", "notebooks")
+             for path in sorted((root / top).rglob("*"))
+             if path.is_file() and path.suffix in suffixes and "__pycache__" not in path.parts
+             and name in path.read_text(encoding="utf-8", errors="replace")]
+    assert named == []
+
+
+def test_a_family_the_pilot_does_not_have_has_no_entries():
+    """``train._entries`` knows the five pilot families of ``train._family`` and no other: each
+    starts with its own key, and an unknown family raises ``ValueError`` instead of taking the
+    order of another family (before W3c L.3 every family it did not name took the budget order)."""
+    for family in ("cap", "budget", "linear", "alt_cap", "alt_budget"):
+        assert train._entries(family, {})[0] == (family, family)
+    with pytest.raises(ValueError, match=r"^unknown pilot family 'alt_linear' \(known: cap, budget, linear, alt_cap, "
+                                         r"alt_budget\)$"):
+        train._entries("alt_linear", {})

@@ -402,7 +402,7 @@ zurückgehaltenen Strom, gemessen auf den Auswertungsdokumenten.
 Tests: S_m(nichts) gegen 0, S_m(nichts) / KL_m(A2) gegen 0,10 und ρ_m(8) gegen 0,10, für
 beide Maße. M_D ist die Menge der Maße, für die S_m(nichts) > 0 belegt ist und
 S_m(nichts) / KL_m(A2) < 0,10 nicht belegt ist. Zu M_D gehört außerdem jedes Maß in M*, für
-das in jedem Seed S_m(nichts, σ) ≥ 0,5 · L_m(σ) gilt: Dort kostet das Entfernen des Blocks
+das in jedem Seed mit dichtem Block S_m(nichts, σ) ≥ 0,5 · L_m(σ) gilt: Dort kostet das Entfernen des Blocks
 mindestens die halbe Lücke (M* wie bei E1). Für einen Seed mit dichtem Block ist c(σ) die
 kleinste Stufe j mit S_m(j, σ) ≤ 0,10 · S_m(nichts, σ) für alle Maße in M_D.
 
@@ -684,6 +684,8 @@ Auslöser eintritt:
 | R_m > 1 für ein Maß in M* und den Arm mit Rang r*. | „Der Pfad-Arm ist treuer als A2.“ |
 | Auf den Auswertungsdokumenten hat A2 in einem Seed auf einer Seite mehr als 105 % der aktiven Neuronen von A1. | „Im Auswertungsfenster ist das Budget nicht gleich.“ |
 | Die Lücke im Treue-Fehler der Trainings-Batches (A1 minus A2, geglättet) hat sich im letzten Viertel des Trainings mehr als halbiert. | „Die Lücke schrumpft noch; mehr Training könnte sie schließen.“ |
+| Baselines und Läufe des Hauptrasters liefen nicht alle auf einem GPU-Typ (Abschnitt 12; der Vergleich zählt nicht mit). | „Messaufbau: Das Hauptraster lief auf mehreren GPU-Typen (…). Abschnitt 12 verlangt einen.“ |
+| Eine Auswertung ohne Plan des Hauptrasters (etwa explorativ, Abschnitt 9) hat einen Arm einer Variante mit nur einem Seed. | „Kontrolle mit einem Seed.“ |
 
 „Geglättet“ in der Zeile zur Lücke: Das Trainingsziel auf dem zurückgehaltenen Strom wird nur
 am Ende gemessen. Für den Verlauf dient deshalb der Treue-Fehler auf den Trainings-Batches
@@ -748,8 +750,8 @@ Zusätze und eigene Festlegungen:
   Urteil.
 - Als Skala der Attention-KL dient die gleichverteilte Attention statt einer
   Mittelwert-Ablation von q und k.
-- Gekürzt wird schon ab 48 Stunden Hochrechnung auf der GPU des Hauptrasters (auf einer A100
-  also A100-Stunden), also innerhalb „einiger Dutzend“; die Kürzung streicht die Ränge 2 und 4,
+- Gekürzt wird schon über 48 Stunden Hochrechnung auf der GPU des Hauptrasters (auf einer A100
+  also über 48 A100-Stunden), also innerhalb „einiger Dutzend“; die Kürzung streicht die Ränge 2 und 4,
   die der Auftrag für Arm 4 nennt (Abschnitt 12).
 - Das Seed-Kriterium verlangt über den Auftrag hinaus gleiche Vorzeichen und einen
   gepaarten t-Test.
@@ -776,7 +778,7 @@ Zusätze und eigene Festlegungen:
   deshalb eigene Einstellungen für A1c5 und A2c5 (Abschnitt 10).
 - Unterraum wird in keiner Variante wiederholt, auch der Teil „Block“ nicht, obwohl er
   keinen Pfad-Arm braucht. Ein Nein, das allein auf „Unterraum widerlegt (Block)“ ruht, kann
-  deshalb keine Variante entkräften; der Befund nennt das.
+  deshalb keine Variante entkräften; der Befund nennt unter „Beruht auf“, worauf ein Nein ruht.
 - Ein Ja verlangt nicht, dass Block und Pfad dasselbe tun. Das steht als Vorbehalt daneben.
 - 200 statt 24 Auswertungsdokumente, AdamW statt NorMuonH, zentrierte Eingabe der
   Query-Neuronen (Abschnitt 2).
@@ -1034,7 +1036,7 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
 | Kleinster relevanter Effekt | Eine belegte Lücke unter 10 % ist ein Nein. | Wortlaut (`sesoi: wortlaut`): Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10“ in der Zeile „erfüllt“, und „widerlegt“ verlangt zusätzlich, dass die Zeile „erfüllt“ nicht gilt. |
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor (`uncovered_blocks: vorbehalt`): Bedingung (c) unter Nachbarn entfällt, fehlende Angaben machen die Spezifität weiter unprüfbar. Der größte Anteil solcher Blöcke am dichten Credit und am Schaden S_KA(nichts) über die Seeds mit Block steht als Vorbehalt neben dem Urteil. |
 | Block und Pfad | F zwischen Block und Pfad ist ein Vorbehalt. | Teil der Bedingung (`block_path: bedingung`): Unterraum ist nur erfüllt, wenn F zwischen dem Block und dem Pfad des Arms mit Rang r* in jedem Seed mit Block als Punktschätzung bei mindestens 0,5 liegt; sonst, und wenn r* unbekannt ist, ist Unterraum unklar. Der Vorbehalt bleibt. |
-| Budget | Kürzungen ab 48 Stunden Hochrechnung auf der GPU des Hauptrasters (Abschnitt 12) | anderer Wert |
+| Budget | Kürzungen über 48 Stunden Hochrechnung auf der GPU des Hauptrasters (Abschnitt 12) | anderer Wert |
 | Sperre „L_m < 0 belegt“ | E2 ist weder erfüllt noch widerlegt, solange für ein Maß L_m < 0 belegt ist (Abschnitt 5). | Die Sperre greift nur, wenn L_m < 0 zusätzlich in jedem Seed als Punktschätzung gilt (`negative_gap_lock: jeder_seed`). In der Kennlinie (Abschnitt 14) gab das 44 der 107 richtigen Nein zurück, die die Sperre dort verhinderte; kein Urteil wurde falsch. Wofür die Sperre da ist, ein A2, das wirklich schlechter abschneidet als A1, kommt in der Simulation nicht vor: Wie oft sie dann zu Recht greift und die Klausel das verhindert, ist nicht gemessen. |
 | Zentrierung (vor dem Piloten) | Jede Seite ohne Pinning liest x − c (Abschnitt 2), in allen Armen. Das hat eine Folge für E4: Nach dem Modell aus Abschnitt 14 lässt ein Neuron mit 20 bis 50 % Feuerrate nach Mittelwert und linearer Näherung 18 bis 51 % seines Entfernungseffekts übrig, unter 10 % erst ab etwa 63 %. Bildet A2 wie in Sondierung 3 keine Neuronen ab 50 %, ist E4 weitgehend durch die Feuerraten bestimmt: „erfüllt“ ist kaum erreichbar, „widerlegt (nicht ersetzbar)“ wahrscheinlich. | Ohne Zentrierung (`center_inputs: false`): A2 bildet seine stärksten dichten Neuronen schneller, aber mit AdamW verstummt die Mehrheit der Query-Neuronen von A1 (Sondierung 2), was den Preis des Deckels aufbläht. |
 | Budget-Hinge (vor dem Piloten) | Die Hinge hält das Budget von beiden Seiten (Abschnitt 8). | Einseitig nach dem Wortlaut „höchstens so hoch“ (`budget_mode: max` in allen Budget-Armen). Auf den kleinen Testmodellen lag A2 damit am Ende bei 57 bis 74 % seines Budgets; dann nutzt es sein Budget nicht, E2 ist kaum widerlegbar, und der Preis des Deckels ist unterschätzt. |

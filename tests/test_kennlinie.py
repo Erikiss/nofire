@@ -6,10 +6,19 @@
   the document noise and the state of the generator after the bundle are those of ``sim.py`` at
   commit 4f98f41 (known answers in :data:`LAYER_FORM`, made with :func:`fingerprint` from that
   file), and the per-head form is what ``add_head_keys`` of
-  ``tests/test_endpoints_rule_variants_gates.py`` derives from the layer form.
+  ``tests/test_endpoints_rule_variants_gates.py`` derives from the layer form.  Since wave 3b it
+  also writes A1's smoothed fidelity error at the end (``training_gap["cap_end"]``, a constant), so
+  that the trigger "A2 holt noch auf" of section 4 is checked and does not fire, and the budget
+  arms' numbers on the evaluation documents lie within [0.95, 1.05] (section 5, E2).
 - ``run.py`` makes an analysis in which the rule code names an input problem an error row, never a
   row with a verdict, and ends with status 5 when an experiment ended in an error row; it records
-  the argv it was given, from which ``compare.py`` reads which experiments a run asked for.
+  the argv it was given, from which ``compare.py`` reads which experiments a run asked for.  Its
+  alternative seed criterion is the rule switch of section 13 and gives the analysis of the
+  monkeypatch it replaces; its counterfactuals follow the consequences that section 4 gives an A2
+  that is not trained out since wave 3b.
+- ``tables.py`` counts, from the stored per-seed values, the experiments in which the alternative
+  "Sperre nur bei L_m < 0 in jedem Seed" of section 13 gives back a Nein that the lock prevented,
+  and says so in words also without 3-seed rows; ``tables.md`` is what it makes of ``results/``.
 - ``compare.py`` names every experiment that both sides asked for and that lacks a verdict on a
   side, and ends with status 1 then.
 """
@@ -52,6 +61,7 @@ add_head_keys = _load("_rule_variants_gates_for_kennlinie", ROOT / "tests" / "te
 
 NEW_DESIGN = ("kind", "planned", "n_docs", "n_docs_subspace", "n_draws", "n_nb_f", "full_plan")
 NEW_NEIGHBORS = ("ka_damage_head", "covered", "ka_dense_head", "uncovered_damage_share")
+NEW_TRAINING_GAP = ("cap_end",)                 # wave 3b
 
 
 def fingerprint(x) -> str:
@@ -98,10 +108,12 @@ def fingerprint(x) -> str:
 
 def layer_form(bundle: dict) -> dict:
     """The bundle in the form ``sim.py`` wrote before wave 2c: without the design keys and the
-    per-head neighbour arrays that wave 2c added, and with every neighbour value of F as the
-    neighbour's sums alone.  The input is not changed."""
+    per-head neighbour arrays that wave 2c added and the key of ``training_gap`` that wave 3b
+    added, and with every neighbour value of F as the neighbour's sums alone.  The input is not
+    changed."""
     out = dict(bundle)
     out["design"] = {k: v for k, v in bundle["design"].items() if k not in NEW_DESIGN}
+    out["training_gap"] = {k: v for k, v in bundle["training_gap"].items() if k not in NEW_TRAINING_GAP}
     if "neighbors" in bundle:
         out["neighbors"] = {k: v for k, v in bundle["neighbors"].items() if k not in NEW_NEIGHBORS}
     out["subspace"] = dict(bundle["subspace"])
@@ -203,14 +215,17 @@ def test_layer_form_and_random_stream_are_those_of_4f98f41(key):
 
 @pytest.mark.parametrize("key", list(LAYER_FORM), ids=lambda k: "-".join(map(str, k)))
 def test_per_head_form_is_add_head_keys_of_the_layer_form(key):
-    """Every key that add_head_keys derives, bit for bit; the design keys of wave 2c are the only
-    other keys (also in the 3-seed slice of a 5-seed bundle, which adds ``full_plan``)."""
+    """Every key that add_head_keys derives, bit for bit; the design keys of wave 2c and
+    ``training_gap["cap_end"]`` of wave 3b are the only other keys (also in the 3-seed slice of a
+    5-seed bundle, which adds ``full_plan``)."""
     bundle, _, _ = sim.bundle_for(*key)
     pairs = [(bundle, NEW_DESIGN[:-1])] + ([(sim.slice_seeds(bundle, 3), NEW_DESIGN)] if key[4] == 5 else [])
     for b, design_keys in pairs:
         assert {k for k in b["design"] if k in NEW_DESIGN} == set(design_keys)
+        assert {k for k in b["training_gap"] if k in NEW_TRAINING_GAP} == set(NEW_TRAINING_GAP)
         ref = add_head_keys(copy.deepcopy(layer_form(b)))
-        got = dict(b, design={k: v for k, v in b["design"].items() if k not in NEW_DESIGN})
+        got = dict(b, design={k: v for k, v in b["design"].items() if k not in NEW_DESIGN},
+                   training_gap={k: v for k, v in b["training_gap"].items() if k not in NEW_TRAINING_GAP})
         assert fingerprint(got) == fingerprint(ref), key
 
 
@@ -286,6 +301,41 @@ def test_the_rule_code_names_no_input_problem(key):
         assert res["input_problems"] == [], (key, res["input_problems"][:3])
 
 
+@pytest.mark.parametrize("S", [3, 5])
+@pytest.mark.parametrize("world", sim.WORLD_ORDER)
+def test_training_gap_and_eval_parity_known_answer(world, S):
+    """Wave 3b: ``training_gap`` with A1's error at the end, 1.0.  The trigger "A2 holt noch auf"
+    of section 4 is then checked: 0.09 - max(0.10, 0) = -0.01 is not above 0.25 x 0.10 nor above
+    0.025 x 1.0, so it does not fire (False, not None); the caveat "Die Lücke schrumpft noch"
+    (0.09 < 0.5 x 0.10) does not hold.  Every budget arm's numbers on the evaluation documents are
+    0.99 (world A1: 1.02) per seed and side, within [0.95, 1.05] (section 5, E2)."""
+    b, _, _ = sim.bundle_for(world, 0.02, 3.0, 4, S)
+    assert b["training_gap"] == {"gap_75": 0.10, "gap_end": 0.09, "cap_end": 1.0}
+    assert endpoints.training_gap_grows(b) is False and endpoints.training_gap_shrinks(b) is False
+    assert set(b["chain"]["budget"]) == {"A2", "A2dense", "A2c5"}
+    want = 1.02 if world == "A1" else 0.99
+    for arm, v in b["chain"]["budget"].items():
+        assert np.array_equal(v["active_ratio_eval"], np.full((S, 2), want)), arm
+        assert 0.95 <= v["active_ratio_eval"].min() and v["active_ratio_eval"].max() <= 1.05, arm
+    s = sim.slice_seeds(b, 3)
+    assert s["training_gap"] == b["training_gap"] and endpoints.training_gap_grows(s) is False
+
+
+@pytest.mark.parametrize("world", sim.WORLD_ORDER)
+def test_the_growth_trigger_is_checked_and_the_eval_demands_of_e2_hold(world):
+    """In the analysis of every world: "A2 holt noch auf" checked and False, no "Auslöser nicht
+    prüfbar" among the caveats not checked; E2's demands on the evaluation documents hold
+    (``eval_ratio_ok``: at most 105 %, ``eval_budget_used``: at least 95 %) and the budget is used
+    on the held-out stream."""
+    b, _, _ = sim.bundle_for(world, 0.02, 0.0, 5, 3)
+    res = endpoints.analyse(b, reps=200, reps_median=50, boot_seed=0)
+    assert res["input_problems"] == []
+    assert res["main"]["training_gap_grows"] is False
+    assert not [c for c in res["caveats_not_checked"] if c.startswith("Auslöser nicht prüfbar")]
+    gap = res["main"]["gap"]
+    assert (gap["eval_ratio_ok"], gap["eval_budget_used"], gap["budget_arm_uses_budget"]) == (True, True, True)
+
+
 # ------------------------------------------------------------------------------------------- run.py
 @pytest.fixture
 def few_reps(monkeypatch):
@@ -332,6 +382,214 @@ def test_run_exit_status_and_recorded_argv(tmp_path, monkeypatch, few_reps, caps
     assert err.count("1 of 1 experiments ended in an error row") == 2 and "input problems" in err
     got = tables.load([str(bad)])
     assert got["rows"] == {} and len(got["errors"]) == 2
+
+
+def _old_monkeypatch_analysis(bundle: dict) -> dict:
+    """The analysis as ``run.py`` made the alternative seed criterion before wave 3b: a
+    monkeypatch of ``stats.seed_criterion`` with "met" = consistent sign and paired t-test (clauses
+    1 and 3), accepting the keyword ``mode`` that the rule code passes since wave 3b."""
+    from dauerfeuer import stats
+    orig = stats.seed_criterion
+
+    def crit(a, b, mode=None):
+        out = orig(a, b)
+        if out["met"] is None:
+            return out
+        return {**out, "met": bool(out["consistent_sign"] and out["paired_t"])}
+    stats.seed_criterion = crit
+    try:
+        return endpoints.analyse(bundle, reps=run.REPS, reps_median=run.REPS_MEDIAN, boot_seed=run.BOOT_SEED)
+    finally:
+        stats.seed_criterion = orig
+
+
+def test_the_alternative_seed_criterion_is_the_rule_switch():
+    """``run.analyse(b, "st")`` is the analysis with ``seed_criterion: vorzeichen_t`` (section 13),
+    "pre" the one with the defaults; both name their rule.  Known answers: the analysis of the old
+    monkeypatch, every key but ``rule`` bit for bit, and the verdicts of the stored row of H1,
+    τ 5 %, 3 τ, idx 3 (``results/seeds5.jsonl.gz``, rule code 2e1c46b with the monkeypatch): with
+    three seeds "ne" and with the alternative "ja", the same with five seeds."""
+    run._import_package(None)
+    b, _, _ = sim.bundle_for("H1", 0.05, 3.0, 3, 5)
+    for bb, want in ((sim.slice_seeds(b, 3), ("ne", "ja")), (b, ("ne", "ja"))):
+        pre, st = run.analyse(bb), run.analyse(bb, "st")
+        assert pre["rule"] == endpoints.RULE_DEFAULTS
+        assert st["rule"] == {**endpoints.RULE_DEFAULTS, "seed_criterion": "vorzeichen_t"}
+        assert (run.VERDICT[pre["verdict"]], run.VERDICT[st["verdict"]]) == want
+        old = _old_monkeypatch_analysis(bb)
+        assert old.pop("rule") == endpoints.RULE_DEFAULTS
+        assert fingerprint({k: v for k, v in st.items() if k != "rule"}) == fingerprint(old)
+    with pytest.raises(ValueError, match="criterion must be one of"):
+        run.analyse(b, "vorzeichen_t")
+
+
+def test_a_five_seed_experiment_has_its_four_analyses():
+    """Before wave 3b the monkeypatch took no ``mode`` and every 5-seed experiment became an error
+    row with the rule code of wave 3b.  Known answer: the verdicts of the stored row (see above)."""
+    run._CV["cv"] = run._import_package(None)["cv"]
+    row = run.experiment(("H1", 0.05, 3.0, 3, 5))
+    assert "error" not in row, row.get("error")
+    assert {a: r["v"] for a, r in row["a"].items()} == {"3": "ne", "3st": "ja", "5": "ne", "5st": "ja"}
+
+
+def test_counterfactuals_of_an_a2_that_is_not_trained_out():
+    """H1, τ 1 %, idx 54: A2 is not trained out (by chance), and the ranks 2, 4 and 8 carry by the
+    tests.  Since wave 3b the rule withdraws the fulfilments of E3, Kapazität and with r* that of
+    Unterraum (section 4): "ne".  ``cf.train`` lifts that: the verdict of the rule code before wave
+    3b, "ja" (stored row, ``results/h1_a3_a4.jsonl.gz``: "ja", conditions PPPPPP, r* 2).  r* is
+    unknown because A2 is not trained out, not because of a smaller rank, so ``cf.rstar`` is the
+    verdict (before the fix: the error row "min() iterable argument is empty")."""
+    run._CV["cv"] = run._import_package(None)["cv"]
+    row = run.experiment(("H1", 0.01, 0.0, 54, 3))
+    assert "error" not in row, row.get("error")
+    assert (row["v"], row["c"], row["tr"], row["ru"], row["rk"], row["cr"]) == ("ne", "PPPUUU", 0, 1, None, [])
+    assert row["cf"] == {"lock": "ne", "train": "ja", "rstar": "ne"}
+
+
+@pytest.fixture(scope="module")
+def stored_rows() -> dict:
+    """The stored rows of ``results/`` (rule code 2e1c46b) by key (world, tau, shared, idx, seeds)."""
+    return tables.load([str(KL / "results")])["rows"]
+
+
+def _a2_trained_out(monkeypatch) -> None:
+    """Make the rule code count every budget arm as trained out (the premise ``cf.train`` lifts)."""
+    real = endpoints.trained_out
+
+    def trained_out(bundle, budget, cap, other_start=None):
+        return True if budget == bundle["design"]["budget"] else real(bundle, budget, cap, other_start)
+    monkeypatch.setattr(endpoints, "trained_out", trained_out)
+
+
+def test_cf_rstar_where_a_smaller_rank_keeps_r_star_unknown(stored_rows):
+    """H1, τ 2 %, ohne, idx 172: A2 is trained out, only rank 8 carries by the tests, and the control
+    of rank 1 is not evaluable, so r* is unknown because of a smaller rank (section 5, Kapazität;
+    ``r_star_unknown_reason`` "smaller_rank"), the part "Pfad" of Unterraum is unclear, and the
+    verdict is "ne".  ``cf.rstar`` evaluates the part "Pfad" at rank 8 and gives the Ja that this
+    experiment adds to the Table 8 column "unbekanntes r* verhindert ein Ja" (section 14: 16 of
+    3 240); A2 is trained out, so ``cf.train`` is the verdict.  Known answer: the stored row (rule
+    code 2e1c46b) has the same verdict, conditions, r* and counterfactuals."""
+    run._import_package(None)
+    key = ("H1", 0.02, 0.0, 172, 3)
+    b, _, _ = sim.bundle_for(*key)
+    res = run.analyse(b)
+    main = res["main"]
+    assert (main["budget_arm_trained_out"], main["carrying_ranks"], main["r_star"],
+            main["r_star_unknown_reason"]) == (True, [8], None, "smaller_rank")
+    assert main["ranks_usable"][1] == {"path": True, "control": False} and main["ranks_cut"] == []
+    rec = run.compact(b, res)
+    assert (rec["v"], rec["c"], rec["rs"], rec["tr"], rec["rk"], rec["ru"], rec["cr"]) == \
+        ("ne", "PPPPPU", ["U:Unt"], 1, None, 1, [8])
+    assert rec["cf"] == {"lock": "ne", "train": "ne", "rstar": "ja"}
+    old = stored_rows[key]
+    assert {f: old[f] for f in ("v", "c", "rs", "tr", "rk", "ru", "cr", "cf")} == \
+        {f: rec[f] for f in ("v", "c", "rs", "tr", "rk", "ru", "cr", "cf")}
+
+
+def test_a_path_refutation_of_unterraum_needs_a_trained_out_a2(stored_rows, monkeypatch):
+    """N5 (F of block and path 0,10: Unterraum false), τ 2 %, ohne, idx 91: A2 is not trained out
+    (by chance), and the ranks 4 and 8 carry by the tests.  With the rule code of 2e1c46b r* was 4
+    and Unterraum refuted through the part "Pfad" (stored row: "nein", conditions PPPPPF, r* 4, the
+    Nein rests on Unterraum).  Since wave 3b r* is unknown while A2 is not trained out (section 4),
+    so the part "Pfad" is unclear; the part "Block" refutes nothing with such an A2; E3 and
+    Kapazität are unclear: "ne", conditions PPPUUU.  ``cf.train`` lifts the premise (r* 4 again)
+    and gives "nein", the verdict of the analysis in which the rule code counts A2 as trained out;
+    r* is unknown because of A2, not a smaller rank, so ``cf.rstar`` is the verdict."""
+    run._import_package(None)
+    key = ("N5", 0.02, 0.0, 91, 3)
+    old = stored_rows[key]
+    assert (old["v"], old["c"], old["rs"], old["tr"], old["rk"], old["cr"], old["ro"]) == \
+        ("nein", "PPPPPF", ["F:Unt"], 0, 4, [4, 8], ["Unt"])
+    b, _, _ = sim.bundle_for(*key)
+    res = run.analyse(b)
+    main = res["main"]
+    assert (main["budget_arm_trained_out"], main["r_star"], main["r_star_unknown_reason"],
+            main["carrying_ranks"], main["carrying_ranks_withdrawn_not_trained_out"]) == \
+        (False, None, "not_trained_out", [], [4, 8])
+    assert run._r_star_trained(main) == 4
+    rec = run.compact(b, res)
+    assert (rec["v"], rec["c"], rec["rs"], rec["rk"], rec["ru"], rec["cr"], rec["ro"]) == \
+        ("ne", "PPPUUU", ["U:E3", "U:Kap", "U:Unt"], None, 1, [], [])
+    assert rec["cf"] == {"lock": "ne", "train": "nein", "rstar": "ne"}
+    _a2_trained_out(monkeypatch)
+    forced = run.analyse(b)
+    assert forced["main"]["r_star"] == 4 and forced["conditions"]["same_subspace"] == "fail"
+    assert run.VERDICT[forced["verdict"]] == rec["cf"]["train"] == "nein"
+
+
+def test_no_counterfactual_lifts_an_unknown_r_star_with_both_reasons(monkeypatch):
+    """N6 (E4 false), τ 1 %, ohne, idx 36: A2 is not trained out, the ranks 2, 4 and 8 carry by the
+    tests, and the control of rank 1 is not evaluable, so r* is unknown for both reasons; the rule
+    code names "not_trained_out".  ``cf.train`` lifts only that premise: r* stays unknown
+    (``_r_star_trained`` None, the same r* as the analysis in which the rule code counts A2 as
+    trained out) and the verdict is the Nein of E4; ``cf.rstar`` is the verdict.  One of the two
+    such experiments of the stored runs (README, "Was die Regel ändert")."""
+    run._import_package(None)
+    b, _, _ = sim.bundle_for("N6", 0.01, 0.0, 36, 3)
+    res = run.analyse(b)
+    main = res["main"]
+    assert (main["budget_arm_trained_out"], main["r_star_unknown_reason"],
+            main["carrying_ranks_withdrawn_not_trained_out"]) == (False, "not_trained_out", [2, 4, 8])
+    assert main["ranks_usable"][1] == {"path": True, "control": False} and run._r_star_trained(main) is None
+    assert (run.VERDICT[res["verdict"]], run.counterfactuals(b, res)) == ("ne", {"lock": "ne", "train": "nein",
+                                                                               "rstar": "ne"})
+    _a2_trained_out(monkeypatch)
+    forced = run.analyse(b)
+    assert forced["main"]["r_star"] is None and forced["main"]["r_star_unknown_reason"] == "smaller_rank"
+    assert run.VERDICT[forced["verdict"]] == "nein"
+
+
+@pytest.mark.parametrize("key,cf", [(("N2g0", 0.02, 3.0, 0, 3), "lock"), (("N2g5", 0.02, 0.0, 6, 3), "train")],
+                         ids=["lock", "train"])
+def test_a_counterfactual_refutation_of_e2_needs_the_budget_used_on_the_evaluation_documents(key, cf):
+    """Section 5, E2 "widerlegt" (wave 3b): also at least 95 % of A1's active neurons on the
+    evaluation documents.  N2g0 idx 0: only the lock keeps E2 from "widerlegt" (``cf.lock`` "nein");
+    N2g5 idx 6: only an A2 that is not trained out (``cf.train`` "nein", nothing else withdrawn).
+    With A2 at 94 % on the evaluation documents E2 is not refuted even with the premise lifted: the
+    counterfactual is the verdict, "ne"."""
+    run._import_package(None)
+    b, _, _ = sim.bundle_for(*key)
+    res = run.analyse(b)
+    assert run.VERDICT[res["verdict"]] == "ne" and run.counterfactuals(b, res)[cf] == "nein"
+    b["chain"]["budget"]["A2"]["active_ratio_eval"] = np.full((3, 2), 0.94)
+    res = run.analyse(b)
+    assert res["main"]["gap"]["eval_budget_used"] is False and res["main"]["gap"]["eval_ratio_ok"] is True
+    assert run.VERDICT[res["verdict"]] == "ne" and run.counterfactuals(b, res) == {"lock": "ne", "train": "ne",
+                                                                                   "rstar": "ne"}
+
+
+def test_r_star_of_a_trained_out_a2_known_answer():
+    """``run._r_star_trained``: the smallest withdrawn carrying rank if every smaller rank is
+    evaluable (path arm and control) or cut (section 5, Kapazität)."""
+    ok = {r: {"path": True, "control": True} for r in endpoints.RANKS}
+    main = {"budget_arm_trained_out": False, "carrying_ranks_withdrawn_not_trained_out": [2, 4, 8],
+            "ranks_usable": ok, "ranks_cut": []}
+    assert run._r_star_trained(main) == 2
+    assert run._r_star_trained({**main, "budget_arm_trained_out": None}) == 2
+    no_ctrl_1 = {**ok, 1: {"path": True, "control": False}}
+    assert run._r_star_trained({**main, "ranks_usable": no_ctrl_1}) is None
+    no_2_4 = {**ok, 2: {"path": False, "control": False}, 4: {"path": False, "control": True}}
+    assert run._r_star_trained({**main, "carrying_ranks_withdrawn_not_trained_out": [8], "ranks_usable": no_2_4}) is None
+    assert run._r_star_trained({**main, "carrying_ranks_withdrawn_not_trained_out": [8], "ranks_usable": no_2_4,
+                                "ranks_cut": [2, 4]}) == 8
+    assert run._r_star_trained({**main, "carrying_ranks_withdrawn_not_trained_out": []}) is None
+    with pytest.raises(ValueError):
+        run._r_star_trained({**main, "budget_arm_trained_out": True})
+
+
+def test_a_rule_code_without_rule_switches_is_refused(monkeypatch):
+    """The rule code of 2e1c46b (no ``rule`` in ``analyse``) would make every experiment an error
+    row; ``run.py`` refuses it at the start and names the harness that runs it."""
+    monkeypatch.delattr(endpoints, "normalise_rule")
+    with pytest.raises(RuntimeError, match="has no rule switches.*98a8d80"):
+        run._import_package(None)
+
+
+def test_counterfactuals_need_the_default_rule():
+    run._import_package(None)
+    b, _, _ = sim.bundle_for("H1", 0.02, 0.0, 0, 3)
+    with pytest.raises(ValueError, match="default rule"):
+        run.counterfactuals(b, run.analyse(b, "st"))
 
 
 # --------------------------------------------------------------------------------------- compare.py
@@ -404,3 +662,101 @@ def test_compare_rejects_a_start_row_without_an_argv_of_run_py(tmp_path):
     bad = write(tmp_path / "bad.jsonl.gz", [{"_meta": {"event": "start", "argv": ["--worlds", "H1"]}}, row(0)])
     with pytest.raises(ValueError, match="does not hold an argv of run.py"):
         compare.asked(tables.load([bad]))
+
+
+# ---------------------------------------------------------------------------------------- tables.py
+def test_lock_needs_every_seed_known_answer():
+    """Section 13, row "Sperre „L_m < 0 belegt“", alternative "nur bei L_m < 0 in jedem Seed": the
+    lock of a row stays iff a measure with "L_m < 0 belegt" has l_m < 0 in every seed (stored l_m
+    per seed has the sign of L_m); a zero is not below zero, a stored -0.0 is (a negative value
+    rounded to four places)."""
+    r = {"neg": ["KA"], "l": {"KA": [-0.1, -0.2, -0.3], "KN": [0.1, 0.2, 0.3]}}
+    assert tables.lock_needs_every_seed(r) is False
+    assert tables.lock_needs_every_seed({**r, "l": {"KA": [-0.1, 0.0, -0.3]}}) is True
+    assert tables.lock_needs_every_seed({**r, "l": {"KA": [-0.1, -0.0, -0.3]}}) is False
+    assert tables.lock_needs_every_seed({**r, "l": {"KA": [-0.1, 0.2, -0.3]}}) is True
+    both = {"neg": ["KA", "KN"], "l": {"KA": [-0.1, 0.2, -0.3], "KN": [-0.1, -0.2, -0.3]}}
+    assert tables.lock_needs_every_seed(both) is False
+    both["l"]["KN"] = [-0.1, -0.2, 0.01]
+    assert tables.lock_needs_every_seed(both) is True
+    assert tables.lock_needs_every_seed({"neg": [], "l": {}}) is True
+    for l in ({"KN": [-0.1, -0.2, -0.3]}, {"KA": [-0.1, None, -0.3]}, {"KA": []}):
+        with pytest.raises(ValueError, match="no per-seed l_KA"):
+            tables.lock_needs_every_seed({**r, "l": l})
+
+
+def _cf_row(i: int, v: str, lock: str = "ne", train: str = "ne", rstar: str = "ne", neg=(), ka=(0.1, 0.1, 0.1)) -> dict:
+    return {"i": i, "v": v, "cf": {"lock": lock, "train": train, "rstar": rstar}, "neg": list(neg),
+            "l": {"KA": list(ka), "KN": [0.1, 0.1, 0.1]}}
+
+
+def test_table_8_known_answer():
+    """Hand-made rows.  N2g0, τ 2 %, ohne: the lock prevents a Nein in idx 0 (KA below zero in one
+    seed only: given back) and idx 1 (KA below zero in every seed: not given back), "nicht
+    austrainiert" one in idx 2; τ 5 %: the lock one more (given back, idx 3).  H1: "nicht
+    austrainiert" prevents a Ja (idx 0), an unknown r* one (idx 1)."""
+    cells = {("N2g0", 0.02, 0.0, 3): [_cf_row(0, "ne", lock="nein", neg=["KA"], ka=(-0.1, 0.1, 0.1)),
+                                      _cf_row(1, "ne", lock="nein", neg=["KA"], ka=(-0.1, -0.0, -0.2)),
+                                      _cf_row(2, "ne", train="nein"), _cf_row(4, "nein", lock="nein", neg=["KA"])],
+             ("N2g0", 0.05, 0.0, 3): [_cf_row(3, "ne", lock="nein", neg=["KA"], ka=(0.0, -0.1, -0.1))],
+             ("H1", 0.02, 0.0, 3): [_cf_row(0, "ne", train="ja"), _cf_row(1, "ne", rstar="ja"), _cf_row(2, "ja")]}
+    assert tables.lock_counts(cells) == {"N2g0": (2, 3), "H1": (0, 0)}
+    out = tables.t_withdrawn(cells)
+    assert "| N2g0 | 5 | 3 | 2 | 1 | 3 | 0 | 0 | 0,00 |" in out
+    assert "| H1 | 3 | 0 | 0 | 0 | – | 1 | 1 | 33,33 |" in out
+    assert ("Sperre nur bei L_m < 0 in jedem Seed (Abschnitt 13, `negative_gap_lock: jeder_seed`): in den Welten, in "
+            "denen ein Nein richtig ist (N2g0), 2 der 3 verhinderten richtigen Nein zurück (N2g0 2 von 3); in den "
+            "übrigen Welten (H1) verhinderte die Sperre kein Nein.") in out
+    assert "- N2g0, τ = 2 %, gem. Anteil ohne, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 0 (von 4)" in out
+    assert "- H1, τ = 2 %, gem. Anteil ohne, nicht austrainiert, Ja: idx 0 (von 3)" in out
+
+
+def test_lock_count_of_the_stored_results():
+    """Section 13, row "Sperre „L_m < 0 belegt“": the alternative "gab ... 44 der 107 richtigen Nein
+    zurück, die die Sperre dort verhinderte" -- from the stored rows (rule code 2e1c46b, 3 seeds,
+    the balanced cells of the tables), per world."""
+    cells, _ = tables.balanced(tables.load([str(KL / "results")])["rows"])
+    counts = tables.lock_counts(cells)
+    assert {w: c for w, c in counts.items() if c != (0, 0)} == {"N2g0": (18, 53), "N2g2": (8, 20), "N2g5": (1, 3),
+                                                                 "A1": (17, 31)}
+    assert set(counts) == set(tables.WORLD_ORDER)
+    assert "44 der 107 verhinderten richtigen Nein zurück (N2g0 18 von 53, N2g2 8 von 20, N2g5 1 von 3, A1 17 von 31)" \
+        in tables.lock_sentence(counts)
+
+
+LOCK_HEAD = "Sperre nur bei L_m < 0 in jedem Seed (Abschnitt 13, `negative_gap_lock: jeder_seed`): "
+
+
+def test_lock_sentence_without_3_seed_rows():
+    """Rows with five seeds only (``tables.py --all`` on a file of 5-seed rows): no cell for the
+    count.  Before the fix the sentence ended in ": ."; Table 8 then has its rows and this line."""
+    assert tables.lock_sentence({}) == LOCK_HEAD + "keine 3-Seed-Experimente."
+    cells = {("H1", 0.05, 0.0, 5): [{"i": 0, "a": {"3": {"v": "ne"}}}]}
+    assert tables.lock_counts(cells) == {}
+    assert LOCK_HEAD + "keine 3-Seed-Experimente." in tables.t_withdrawn(cells)
+
+
+def test_lock_sentence_calls_a_nein_given_back_where_a_nein_is_wrong_a_wrong_one():
+    """In H1, H2, A2, A3 and A4 the gap is real, and the lock only keeps E2 from "widerlegt": a Nein
+    the alternative gives back there is wrong.  Before the fix the sentence called it "Nein" and,
+    without a world in which a Nein is right, began with "; in den übrigen Welten"."""
+    assert tables.lock_sentence({"N1": (0, 0), "H1": (1, 2), "A3": (0, 1)}) == LOCK_HEAD + (
+        "in den Welten, in denen ein Nein richtig ist (N1), verhinderte die Sperre kein Nein; in den übrigen Welten "
+        "(H1, A3) 1 der 3 verhinderten falschen Nein zurück (H1 1 von 2, A3 0 von 1).")
+    assert tables.lock_sentence({"A3": (0, 1)}) == LOCK_HEAD + (
+        "in den Welten (A3) 0 der 1 verhinderten falschen Nein zurück (A3 0 von 1).")
+    assert tables.lock_sentence({"A4": (0, 0), "H1": (0, 0)}) == LOCK_HEAD + (
+        "in den Welten (H1, A4) verhinderte die Sperre kein Nein.")
+
+
+def test_the_stored_tables_are_those_of_the_stored_rows():
+    """``tables.md`` is what ``tables.py`` makes of ``results/`` (README, "Dateien"), so that the
+    README and section 14 can cite it.  In wave 3b ``tables.py`` gained the Table 8 columns "davon
+    zurück ..." and "„nicht austrainiert“ verhindert ein Ja" and the lock count, which the README
+    cites, while ``tables.md`` stayed as before.  After a change of ``tables.py`` or ``results/``:
+    ``python checks/kennlinie/tables.py``."""
+    made = tables.build([str(KL / "results")]).splitlines()
+    stored = (KL / "tables.md").read_text(encoding="utf-8").splitlines()
+    first = next((i for i, (a, b) in enumerate(zip(stored, made)) if a != b), min(len(stored), len(made)))
+    assert stored == made, (f"tables.md differs from what tables.py makes of results/ from line {first + 1} "
+                            f"on; run python checks/kennlinie/tables.py")

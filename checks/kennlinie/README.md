@@ -14,7 +14,7 @@ Tabellenzeile welche Aussage trägt.
 | `tables.py` | Tabellen aus den gespeicherten Zeilen, schreibt `tables.md` |
 | `compare.py` | Paarvergleich: dieselben Experimente mit zwei Codeständen, exakter McNemar-Test je Zelle |
 | `doc_noise.py` | wie stark das armeigene Dokument-Rauschen die Seed-Mittel verschiebt (nur Daten, ohne Auswertung) |
-| `tables.md` | die Tabellen dieses Laufs |
+| `tables.md` | die Tabellen dieses Laufs: was `tables.py` aus `results/` macht (`tests/test_kennlinie.py` prüft das; nach einer Änderung von `tables.py` oder `results/` neu erzeugen) |
 | `results/*.jsonl.gz` | die gespeicherten Zeilen (gzip, eine JSON-Zeile je Experiment) |
 | `reference/welten3_main3.jsonl.gz` | Urteile derselben Experimente mit dem Regelcode vor der letzten Prüfrunde, nur für den Paarvergleich (nicht in den Tabellen) |
 
@@ -67,6 +67,13 @@ im Kopf von `sim.py`.
   „nicht austrainiert“ ist immer Zufall.
 - Dichte Blöcke, Nachbarn, Unterraum-Summen und Links tragen ihr eigenes, festes Rauschen. Die
   Messkette besteht immer, jede Variante läuft, kein Arm ist gekürzt.
+- Budget-Parität: Jeder Budget-Arm hat 0,99 der aktiven Neuronen seines Deckel-Arms (Welt A1:
+  1,02, die Toleranz des Stroms), im Strom und auf den Auswertungsdokumenten, je Head höchstens
+  1,02. Auf den Auswertungsdokumenten liegt das zwischen 95 und 105 %; was E2 dort fordert
+  (Abschnitt 5), gilt also immer. Die geglättete Lücke im Treue-Fehler der Trainings-Batches ist
+  0,10 bei 75 % und 0,09 am Ende, der Treue-Fehler von A1 am Ende 1,0 (`training_gap`, `cap_end`
+  seit Welle 3b): Die Lücke wächst nicht, der Auslöser „A2 holt noch auf“ (Abschnitt 4) ist
+  geprüft und greift nie, und der Vorbehalt „Die Lücke schrumpft noch“ gilt nie.
 
 ## Zellen und Umfang
 
@@ -205,6 +212,18 @@ zeigt dasselbe aus den `_meta`-Zeilen.
   nennt (`input_problems` nicht leer), zu einer Zeile mit `error`: Ein vollständiges simuliertes
   Bündel hat keines, und der Regelcode setzt eine Eingabe, die er nicht lesen kann, als unbekannt
   an und urteilt weiter.
+- Seit Welle 3b schreibt `sim.py` auch `training_gap["cap_end"]` = 1,0, den geglätteten
+  Treue-Fehler von A1 am Ende, eine Konstante ohne Zufallszug: Ohne ihn hält der Regelcode von
+  Welle 3b den Auslöser „A2 holt noch auf“ für ungeprüft und nennt das unter den nicht geprüften
+  Vorbehalten; mit ihm ist der Auslöser geprüft und greift nicht (siehe „Rauschmodell“). Jeder
+  andere Schlüssel und der Zustand des Generators nach dem Bündel bleiben bitgleich (nachgerechnet
+  gegen `sim.py` vor der Änderung für idx 0 bis 4 jeder Zelle aller 14 Welten, mit drei und mit
+  fünf Seeds, 840 Bündel, und für die ersten drei Seeds der 420 Bündel mit fünf Seeds; in keinem
+  nannte `prepare` ein Eingabeproblem, griff der Auslöser oder blieb er ungeprüft, und kein
+  Budget-Arm lag auf den Auswertungsdokumenten außerhalb von 95 bis 105 %). Seit Welle 3b ruft
+  `run.py` `analyse` mit den Schaltern der Regel auf (`rule`, Abschnitt 13); mit dem Regelcode von
+  `2e1c46b`, der sie nicht kennt, rechnen deshalb nur `run.py` und `sim.py` aus `98a8d80` (das
+  `run.py` des Repositorys bricht mit diesem Code beim Start ab, bevor es etwas schreibt).
 - Die `_meta`-Zeilen der Aufrufe mit `--recompute-cf` (und jedes späteren Aufrufs) tragen auch
   die SHA-256 von `run.py` und `sim.py` (Feld `harness`; sie gehen nicht in `cv` ein). Beim
   Nachrechnen waren es `run.py` `4efff6e4f86f40aeaf8cf522aee310c058c1ed58f4a5b6ca16b67052476c3d65`
@@ -249,12 +268,80 @@ ist kein Fehler. `run.py` endet mit Status 5, wenn ein Experiment des Aufrufs ei
 bekam; derselbe Befehl versucht es noch einmal. Seit Welle 2c zeigt eine Fehlerzeile vor allem an,
 dass `sim.py` nicht die Form schreibt, die der Regelcode liest (siehe „Codestand“).
 
-Der Vergleich zeigt, ob der neue Code auf diesen Experimenten dieselben Urteile gibt. Ob die Teile,
-die die Regel nach `2e1c46b` genauer fasst (Nachbarn über gedeckte Heads, Schaden von Blöcken ohne
-Vergleichsmenge, Credit über Links mit positiver Masse, geplante Kürzungen, die Rauschschwelle der
-dichten Seite in E4), dort richtig greifen, wo sie etwas ändern, zeigt er nicht: Die simulierten
-Bündel lösen keinen davon aus. Beide Query-Heads sind gleich und in jeder Ziehung gedeckt,
-`uncovered_share` und `uncovered_damage_share` sind 0, `dc_den` ist für beide Seiten und jeden Seed
+Der Vergleich zeigt, ob der neue Code auf diesen Experimenten dieselben Urteile gibt, und wo
+nicht, welche. Mit dem Regelcode von Welle 3b sind nicht überall dieselben Urteile zu erwarten:
+Abschnitt 4 nimmt einem A2, das nicht austrainiert ist oder von dem das unbekannt ist, seit Welle
+3b auch das Erfüllen von E3 und Kapazität („erfüllt“ wird unklar), und r* ist dann unbekannt, also
+auch der Teil „Pfad“ von Unterraum unklar. Das ändert Urteile mit Absicht, und nur in Experimenten,
+in denen A2 nicht austrainiert ist (`tr` 0). Gegenüber den gespeicherten Zeilen (Regelcode
+`2e1c46b`) sind genau diese Änderungen zu erwarten:
+
+- 3 Seeds: 28 Urteile. 24 richtige Ja in H1 werden „ne“, E3, Kapazität und Unterraum unklar
+  (τ 1 %, ohne: idx 54, 180, 194, 204, 217, 280, 321, 394, 510, 523; τ 1 %, 3 τ: 156, 336, 451;
+  τ 2 %, ohne: 90, 101, 154, 165, 286, 358, 399, 441, 499, 522; τ 5 %, ohne: 291). 4 richtige Nein
+  in N5 werden „ne“ (τ 2 %, ohne: idx 91, 93; τ 2 %, 3 τ: 58; τ 5 %, ohne: 70): Dort war r* 2 oder
+  4 und Unterraum über den Teil „Pfad“ widerlegt. Ohne r* ist dieser Teil unklar, und den Teil
+  „Block“ nahm Abschnitt 4 einem nicht austrainierten A2 schon vorher.
+- 5 Seeds: 11 der 2 592 Auswertungen. 10 richtige Ja in H1 werden „ne“ (τ 5 %, ohne: idx 67 in
+  allen vier Auswertungen, idx 76 in `5` und `5st`; 3 τ: idx 12, 22, 59 und 62 in `3st`), dazu ein
+  falsches Ja in A3 (3 τ, idx 27, `3st`).
+- Ohne neues Urteil ändern sich in weiteren Zeilen mit nicht austrainiertem A2 `c` und `rs` (E3,
+  Kapazität oder Unterraum unklar statt erfüllt), `rk`, `ru` und `cr` (r* unbekannt, kein
+  tragender Rang). `cf` ändert sich in den 28 Experimenten mit neuem Urteil: `lock` und `rstar`
+  sind das neue Urteil, `train` bleibt („ja“ in H1, „nein“ in N5).
+
+Nachgerechnet mit dem Regelcode von Welle 3b (`cv` 3e9597751596): alle 182 3-Seed-Experimente der
+gespeicherten Läufe mit nicht austrainiertem A2, die 27 5-Seed-Experimente, in denen A2 in einer
+der vier Auswertungen nicht austrainiert ist (`endpoints.trained_out` auf allen 648 Experimenten
+mit fünf Seeds, je Auswertung), alle 6 480 Experimente von `n_a1_a2` und die 432 5-Seed-Experimente
+von H1 und A3 (`compare.py`: vollständig, 15 geänderte Urteile, die genannten aus N5 und mit fünf
+Seeds), dazu 240 zufällige 3-Seed-Experimente aus H1, H2, A3 und A4 und 60 zufällige
+5-Seed-Experimente aus H1, A3 und A4 mit austrainiertem A2. Feld für Feld (wie `field_compare.py`)
+kam jedes Feld außer `cv` und `sec` wie gespeichert heraus, außer in Experimenten mit nicht
+austrainiertem A2, und dort änderten sich in `c` nur E3, Kapazität und Unterraum (erfüllt → unklar,
+in den vier N5-Experimenten widerlegt → unklar), nie E1, E2, E4 oder `c5`. Die Tabellen ändern
+sich damit so (erwartet: die gespeicherten Zeilen, die nachgerechneten an ihrer Stelle):
+
+- Tabellen 1 und 2, H1: Ja 77,2 → 75,4 % (τ 1 %, ohne), 74,3 → 73,7 % (τ 1 %, 3 τ), 66,7 →
+  64,8 % (τ 2 %, ohne), 19,6 → 19,4 % (τ 5 %, ohne); 54,8 und 7,4 % bleiben. Tabelle 1, N5: Nein
+  99,1 → 97,2 % (τ 2 %, ohne), 100 → 99,1 % (τ 2 %, 3 τ), 96,3 → 95,4 % (τ 5 %, ohne).
+- Tabelle 5 (A4 ohne die Forderung aus Regel 4): 5,0 bis 19,1 statt 5,2 bis 19,3 %. Tabelle 6
+  (H1, τ 1 / 2 / 5 %): bei su 0,05 96,4 / 81,1 / 15,8 statt 98,3 / 82,5 / 16,1 %, bei su 0,15
+  93,6 / 73,1 / 13,3 statt 95,0 / 74,2 / 13,3 %, bei su 0,30 33,6 / 25,3 / 11,1 statt 33,9 / 25,6 /
+  11,1 %.
+- Tabelle 8: „nicht austrainiert“ verhindert in H1 24 Ja (vorher 0) und in N5 12 statt 8 Nein,
+  bis zu 5 statt 4 von 108 je Zelle (Tabelle 8c: τ 2 %, ohne 3; τ 2 %, 3 τ 1; τ 5 %, ohne 5). Die
+  Sperre (107), ihre Alternative (44) und „r* unbekannt“ (16 in H1) bleiben.
+- Tabelle 9: H1 ohne gemeinsamen Anteil 19 statt 20 % (drei Seeds) und 55 statt 56 % (fünf), mit
+  „nur Vorzeichen und gepaarter t-Test“ 19 statt 20 und 54 statt 56 %, gestuft 61 und 60 statt 63
+  und 62 %; H1 mit gemeinsamem Anteil, „nur Vorzeichen und gepaarter t-Test“ mit drei Seeds 19
+  statt 23 %, gestuft 58 statt 60 % (nach Wortlaut 9 und 13 % wie bisher); A3 mit gemeinsamem
+  Anteil, „nur Vorzeichen und gepaarter t-Test“ mit drei Seeds 1 statt 2 %. Tabelle 9b
+  entsprechend.
+
+Abschnitt 14 und die Stellen unter „Andere Stellen mit Zahlen dieser Simulation“ nennen einige
+dieser Zahlen (siehe dort).
+
+Die übrigen Teile der Regel von Welle 3b ändern hier nichts, weil die Simulation sie nicht
+auslöst. Der Auslöser „A2 holt noch auf“ (Abschnitt 4) ist geprüft und greift nie (Lücke im
+Treue-Fehler 0,10 bei 75 % und 0,09 am Ende, Treue-Fehler von A1 am Ende 1,0; siehe
+„Rauschmodell“). Was E2 seit Welle 3b auf den Auswertungsdokumenten fordert (Abschnitt 5), gilt
+immer (jeder Budget-Arm 0,99 der aktiven Neuronen seines Deckel-Arms, in A1 1,02). Die Variante
+Fenster läuft in jedem Experiment, denn jeder Arm ist geplant und hat die verschobenen Fenster
+(`nr` ist in jeder 3-Seed-Zeile leer, gespeichert und nachgerechnet); kein Arm ist gekürzt. Die
+Klausel „S_m(nichts, σ) < 0,5 · L_m(σ)“ für „klein“ und „verzichtbar“ (E1, E4, Abschnitt 5)
+änderte in keiner nachgerechneten Zeile etwas, und M_D wuchs mit ihr in keinem von 168 Bündeln
+(12 je Welt). Von den Schaltern der Regel (Abschnitt 13) setzt `run.py` nur `seed_criterion`; die
+Alternative der Sperre zählt `tables.py` aus den Werten je Seed (siehe „Was die Regel ändert“).
+Wie diese Teile wirken, wenn sie greifen, zeigen die Szenario-Tests des Regelcodes, nicht diese
+Simulation.
+
+Ebenso wenig zeigt der Vergleich, ob die Teile, die die Regel nach `2e1c46b` genauer fasst
+(Nachbarn über gedeckte Heads, Schaden von Blöcken ohne Vergleichsmenge, Credit über Links mit
+positiver Masse, geplante Kürzungen, die Rauschschwelle der dichten Seite in E4), dort richtig
+greifen, wo sie etwas ändern: Die simulierten Bündel lösen keinen davon aus. Beide Query-Heads
+sind gleich und in jeder Ziehung gedeckt, `uncovered_share` und `uncovered_damage_share` sind 0,
+`dc_den` ist für beide Seiten und jeden Seed
 dieselbe Zahl starker Links je Dokument (mindestens 5; Links ohne Masse gibt es nicht), und jeder
 Arm ist für jeden Seed geplant und gelaufen (nachgerechnet mit `sim.bundle_for` für idx 0 bis 9
 jeder Zelle aller 14 Welten, mit drei und mit fünf Seeds: 1 680 Bündel). Die Rauschschwelle in E4
@@ -282,31 +369,84 @@ und lässt sich in beiden Ständen mit `analyse` nachrechnen (im Stand `2e1c46b`
 - **Nachträglich, obere Schranke**: „gestuft“ (Tabelle 9) nimmt das Urteil mit drei Seeds und, wo
   es „nicht entscheidbar“ ist, das mit fünf. Der Text stockt nur auf, wenn das Seed-Kriterium oder
   die Klauseln „in jedem Seed“ der Grund sind; die Spalte zählt also eher zu viele Ja.
-- **Im Lauf, als Eingriff im Prozess**: das Seed-Kriterium „nur Vorzeichen und gepaarter t-Test“.
-  `run.py` ersetzt für die Dauer eines `analyse`-Aufrufs `stats.seed_criterion` durch eine Hülle,
-  die „erfüllt“ als Klausel 1 und Klausel 3 setzt. Die Dateien des Pakets bleiben unberührt; das
-  Ergebnis steht in den 5-Seed-Zeilen unter `3st` und `5st`.
+- **Im Lauf, mit dem Schalter der Regel**: das Seed-Kriterium „nur Vorzeichen und gepaarter
+  t-Test“. `run.py` ruft `analyse` mit `rule={"seed_criterion": "vorzeichen_t"}` auf (Abschnitt 13;
+  „erfüllt“ ist dann Klausel 1 und Klausel 3, überall, wo das Seed-Kriterium gilt), und prüft, dass
+  das Ergebnis diese Regel nennt. Das Ergebnis steht in den 5-Seed-Zeilen unter `3st` und `5st`.
+  Bis Welle 3b ersetzte `run.py` dafür für die Dauer eines `analyse`-Aufrufs `stats.seed_criterion`
+  durch eine Hülle, die „erfüllt“ als Klausel 1 und Klausel 3 setzt; so entstanden die
+  gespeicherten Zeilen (`run.py` aus `98a8d80`). Mit dem Regelcode von Welle 3b gibt der Schalter
+  dieselbe Auswertung wie die Hülle (an das neue Schlüsselwort `mode` angepasst), jedes Feld des
+  Ergebnisses außer `rule` bitgleich: nachgerechnet auf 66 Bündeln (je zwei 3-Seed-Experimente
+  aller 14 Welten; neun 5-Seed-Experimente von H1, A3 und A4 und zehn, in denen die Alternative in
+  den gespeicherten Zeilen ein Urteil ändert, je mit fünf und mit den ersten drei Seeds). In 29 der
+  66 änderte die Alternative das Ergebnis, in 12 das Urteil. `tests/test_kennlinie.py` prüft das
+  an einem Experiment.
 - **Im Lauf, ohne Eingriff**: drei gegen fünf Seeds. Ein 5-Seed-Experiment wird einmal mit seinen
   Seeds 0 bis 2 (`sim.slice_seeds`) und einmal mit allen fünf ausgewertet, beide Male mit dem
   unveränderten Paket.
 - **Gegenproben** (`cf` in jeder 3-Seed-Zeile): Das Urteil, wenn eine Voraussetzung als gegeben
   gilt. Nur `verdict.decide` läuft noch einmal (für `train` und bei unbekanntem r* auch
-  `subspace_state`); das gespeicherte Urteil bleibt das der Regel.
-  `lock`: E2 gilt als widerlegt, wenn nur die Sperre „für kein Maß ist L_m < 0 belegt“ fehlt.
-  `train`: A2 gilt als austrainiert. Abschnitt 4 nennt vier Folgen eines nicht austrainierten
-  A2: E1, E2, E4 und der Teil „Block“ von Unterraum sind nicht widerlegt. Alle vier entfallen:
-  Widerlegungen von E1, E2 und E4, die nur daran scheitern, gelten, und Unterraum wird mit einem
-  Block ausgewertet, der widerlegen darf (`subspace_state` noch einmal). In den ersten Läufen
-  fehlte der Teil „Block“; das betraf nur N5 (8 Experimente, siehe Befehle). `rstar`: r* ist der
-  kleinste tragende Rang, auch wenn ein kleinerer Rang nicht auswertbar ist.
+  `subspace_state`), auf den Zuständen der Auswertung mit der Vorgabe jedes Schalters; die
+  Varianten bleiben, wie sie ausgewertet sind. Das gespeicherte Urteil bleibt das der Regel.
+  `lock`: E2 gilt als widerlegt, wenn nur die Sperre „für kein Maß ist L_m < 0 belegt“ fehlt
+  (alles andere, was „widerlegt“ fordert, gilt: l_m < 0,10 für jedes Maß gezeigt, A2
+  austrainiert, Budget im Strom genutzt und, seit dem Regelcode von Welle 3b, auf den
+  Auswertungsdokumenten mindestens 95 % der aktiven Neuronen von A1).
+  `train`: A2 gilt als austrainiert. Abschnitt 4 nennt die Folgen eines nicht austrainierten A2:
+  E1, E2, E4 und der Teil „Block“ von Unterraum sind nicht widerlegt, und seit Welle 3b können
+  E3 und Kapazität nicht erfüllt sein, und r* ist unbekannt. Alle entfallen: Widerlegungen von
+  E1, E2 und E4 und Erfüllungen von E3 und Kapazität, die nur daran scheitern, gelten; r* ist der
+  kleinste Rang, der nach den Tests trägt, wenn jeder kleinere Rang auswertbar ist oder gekürzt
+  wurde (Abschnitt 5, Kapazität); Unterraum wird mit diesem r* und einem Block ausgewertet, der
+  widerlegen darf (`subspace_state` noch einmal). In den ersten Läufen fehlte der Teil „Block“;
+  das betraf nur N5 (8 Experimente, siehe Befehle). Mit dem Regelcode von Welle 3b gab `train` in
+  allen 182 3-Seed-Experimenten der gespeicherten Läufe mit nicht austrainiertem A2 dasselbe
+  Urteil wie `analyse`, wenn A2 überall als austrainiert gilt (`endpoints.trained_out` für A2
+  True, auch in den Varianten): 114-mal „ne“ wie das Urteil, 43-mal „nein“ statt „ne“, 24-mal
+  „ja“ statt „ne“, einmal „nein“ wie das Urteil. Die 24 sind die 24 Experimente in H1, in denen
+  A2 nicht austrainiert war und die gespeicherten Zeilen ein Ja haben: Mit dem Regelcode von
+  Welle 3b sind sie „ne“ (E3, Kapazität und Unterraum unklar). Von den 43 haben 39 auch in den
+  gespeicherten Zeilen „ne“ und `train` „nein“ (Tabelle 8). Die übrigen 4 sind die 4 Experimente
+  in N5, die in den gespeicherten Zeilen „nein“ sind (τ 2 %, ohne, idx 91 und 93; τ 2 %, 3 τ,
+  idx 58; τ 5 %, ohne, idx 70): r* war 2 oder 4 und Unterraum über den Teil „Pfad“ widerlegt. Mit
+  dem Regelcode von Welle 3b ist r* dort unbekannt, solange A2 nicht austrainiert ist, und das
+  Urteil „ne“; `train` gibt das Nein zurück. Das sind 4 richtige Nein, die der Regelcode von
+  Welle 3b zurücknimmt (siehe „Gegen einen späteren Codestand prüfen“).
+  `rstar`: r* ist der kleinste tragende Rang, wo r* unbekannt ist, weil ein kleinerer Rang weder
+  auswertbar ist noch gekürzt wurde. Ist r* unbekannt, weil A2 nicht austrainiert ist (seit
+  Welle 3b), ist `rstar` das Urteil. `train` hebt das auf, wenn jeder Rang unter dem kleinsten
+  tragenden auswertbar ist oder gekürzt wurde. Sonst ist r* aus beiden Gründen unbekannt, und
+  keine Gegenprobe hebt beides zugleich auf: `train` wertet Unterraum dann mit unbekanntem r* aus.
+  Das sind unter den 182 Experimenten mit nicht austrainiertem A2 zwei, beide ohne ein Ja, das
+  daran hinge: A4, τ 5 %, ohne, idx 250 (mit beiden Voraussetzungen „ne“, Regel 4) und N6, τ 1 %,
+  ohne, idx 36 (`train` „nein“ über E4, mit beiden Voraussetzungen ebenso „nein“); in beiden ist
+  die Kontrolle von Rang 1 nicht auswertbar.
+- **Nachträglich, aus den gespeicherten Werten je Seed** (`tables.py`, Tabelle 8): die
+  Alternative „Sperre nur bei L_m < 0 in jedem Seed“ (Abschnitt 13, `negative_gap_lock:
+  jeder_seed`). In einem Experiment, in dem die Sperre ein Nein verhindert (`lock` „nein“, das
+  Urteil nicht), hebt sie die Sperre auf, wenn kein Maß aus `neg` in jedem Seed L_m < 0 hat;
+  `l` (l_m je Seed) hat je Seed das Vorzeichen von L_m, weil KL_m(A1) im Mittel jedes Seeds
+  positiv ist (ein auf null gerundeter negativer Wert steht als −0,0 da und zählt als negativ).
+  Dort gilt dann das Nein von `lock`. Nachgerechnet mit dem Schalter selbst (Regelcode von Welle
+  3b, Vorgabe gegen `jeder_seed`) auf den 195 3-Seed-Experimenten, die in den gespeicherten Zeilen
+  „L_m < 0 belegt“ haben, und 150 zufälligen weiteren aus N1 bis A2: Die Sperre verhinderte dort
+  107 Nein, 44 davon so gezählt, und der Schalter gab in diesen 44 Nein und in jedem anderen
+  Experiment das Urteil der Vorgabe. In den Welten, in denen ein Nein falsch wäre (H1, H2, A2, A3,
+  A4), änderte er auf 317 Experimenten (300 zufällige und die übrigen 17 Ja aus A3 und A4) kein
+  Urteil; in 9 davon hat eine Lesart einer Variante „L_m < 0 belegt“, die der Schalter ändern
+  könnte. Die Zählung aus den Werten je Seed nimmt die Varianten, wie sie mit der Vorgabe gerechnet
+  sind.
 
 ## Ergebnisse
 
-Alle Zahlen aus `tables.md` (Ja-Anteile mit 95-%-Intervall dort).
+Alle Zahlen aus `tables.md` (Ja-Anteile mit 95-%-Intervall dort), also aus den gespeicherten
+Läufen mit dem Regelcode von `2e1c46b`. Wo der Regelcode von Welle 3b eine Zahl ändert (erwartet,
+siehe „Gegen einen späteren Codestand prüfen“), steht die neue in eckigen Klammern dahinter.
 
-- **H1** (die Hypothese stimmt): Ja in 77 und 74 % bei τ = 1 %, 67 und 55 % bei τ = 2 %, 20 und
-  7 % bei τ = 5 % (je ohne / mit gemeinsamem Anteil), sonst „nicht entscheidbar“. Kein Nein in
-  3 240 Experimenten (Tabelle 2).
+- **H1** (die Hypothese stimmt): Ja in 77 und 74 % [3b: 75 und 74 %] bei τ = 1 %, 67 und 55 %
+  [3b: 65 und 55 %] bei τ = 2 %, 20 und 7 % [3b: 19 und 7 %] bei τ = 5 % (je ohne / mit
+  gemeinsamem Anteil), sonst „nicht entscheidbar“. Kein Nein in 3 240 Experimenten (Tabelle 2).
 - **H2** (stimmt knapp): fast immer „nicht entscheidbar“, Ja in 0 bis 5 %. Zwei falsche Nein in
   648, beide bei τ = 5 % ohne gemeinsamen Anteil: einmal E2 widerlegt (wahre Lücke 12 %, geschätzt
   in jedem Seed unter 10 %), einmal E3 (Tabelle 1).
@@ -319,8 +459,8 @@ Alle Zahlen aus `tables.md` (Ja-Anteile mit 95-%-Intervall dort).
 - **A4**: Ohne die Forderung aus Regel 4 wären 5 bis 19 % der Experimente ein Ja (nachträglich,
   exakt). Mit ihr bleibt eines: τ = 5 %, idx 242, su 0,30; dort war die Lücke mit Deckel 5 % für
   KA in jedem Seed über 10 % (0,115 / 0,102 / 0,150) und belegt (Tabelle 5).
-- **Armeigenes Dokument-Rauschen** su = 0,30: Ja in 34 und 26 % bei τ = 1 und 2 % (bei su 0,05
-  und 0,15: 74 bis 98 %). Dann gehören fast immer beide Maße zu M* (93 bis 96 %), aber
+- **Armeigenes Dokument-Rauschen** su = 0,30: Ja in 34 und 26 % [3b: 34 und 25 %] bei τ = 1 und
+  2 % (bei su 0,05 und 0,15: 74 bis 98 % [3b: 73 bis 96 %]). Dann gehören fast immer beide Maße zu M* (93 bis 96 %), aber
   R_KN(8) > 0,5 ist nur in 39 bis 42 % belegt (Tabelle 6).
 - **N3** (Pfad = Kontrolle): richtiges Nein in 0 bis 5,6 % (Tabelle 7). Kapazität ist widerlegt,
   wenn für jeden gelaufenen Rang belegt ist, dass er nicht tragen kann (für jedes Maß in M*
@@ -332,12 +472,19 @@ Alle Zahlen aus `tables.md` (Ja-Anteile mit 95-%-Intervall dort).
   belegt, bei su 0,05 in 42 bis 47 % (Tabelle 8b). Sie verhindert ein richtiges Nein in bis zu
   19 von 108 Experimenten einer Zelle (N2g0, τ = 5 %), bei τ = 1 bis 2 % in bis zu 8 von 108.
   „Nicht austrainiert“ tut das in bis zu 5 von 108 (N1, N6); in N5 (Unterraum falsch) über den
-  Teil „Block“ in 8 von 648, bis zu 4 von 108 je Zelle (Tabellen 8, 8c). In H1, A3 und A4 greifen
-  beide nie.
+  Teil „Block“ in 8 von 648, bis zu 4 von 108 je Zelle [3b: auch über den Teil „Pfad“, in 12 von
+  648, bis zu 5 von 108 je Zelle] (Tabellen 8, 8c). In H1, A3 und A4 verhindern beide nie ein
+  Nein. Insgesamt verhindert die Sperre 107 richtige Nein (N2g0 53, A1 31, N2g2 20, N2g5 3);
+  mit der Alternative „Sperre nur bei L_m < 0 in jedem Seed“ (Abschnitt 13) kämen 44 davon zurück
+  (N2g0 18, A1 17, N2g2 8, N2g5 1). Wo ein Nein falsch wäre, verhindert die Sperre keines, die
+  Alternative macht dort also kein Nein (Tabelle 8).
 - **Unbekanntes r\*** nimmt in H1 16 von 3 240 richtigen Ja zurück (0,5 %; Tabelle 8, mit idx).
+  [3b: Dazu nimmt „nicht austrainiert“ in H1 24 von 3 240 richtigen Ja zurück (0,7 %), weil E3
+  und Kapazität dann nicht erfüllt sein können und r* unbekannt ist.]
 - **Drei gegen fünf Seeds** (τ = 5 %, H1, je 108 eigene Experimente mit fünf Seeds): mit
-  gemeinsamem Anteil 9 → 13 % Ja nach Wortlaut (paarweise −6 / +10, p = 0,45), 23 → 56 % mit „nur
-  Vorzeichen und gepaarter t-Test“; ohne gemeinsamen Anteil 20 → 56 % (Tabellen 9, 9b). Die 9 %
+  gemeinsamem Anteil 9 → 13 % Ja nach Wortlaut (paarweise −6 / +10, p = 0,45), 23 → 56 %
+  [3b: 19 → 56 %] mit „nur Vorzeichen und gepaarter t-Test“; ohne gemeinsamen Anteil 20 → 56 %
+  [3b: 19 → 55 %] (Tabellen 9, 9b). Die 9 %
   sind die ersten drei Seeds dieser 108 Experimente; über die 540 Experimente mit drei Seeds
   derselben Zelle sind es 7 % (Tabelle 2). Kein Nein in diesen Experimenten.
 
@@ -396,19 +543,32 @@ das Dokument-Rauschen in der Ausgabe von `doc_noise.py`):
 | ohne gemeinsamen Anteil: 20 / 56 % | Tabelle 9, Zeile H1, ohne |
 | Klausel (2) enthält den gemeinsamen Anteil | `stats.seed_criterion` (Klausel 2: Streuung innerhalb der Reihen) |
 
+Mit dem Regelcode von Welle 3b ändern sich davon (erwartet, siehe „Gegen einen späteren Codestand
+prüfen“): H1 bei τ = 1 bis 2 % Ja in 55 bis 75 % (75,4 / 73,7 / 64,8 / 54,8), bei τ = 5 % in 7
+bis 19 % (19,4 / 7,4); su 0,3: Ja 25 bis 34 %, sonst 73 bis 96 %; „nicht austrainiert“ bis 5 von
+108 auch in N5 (τ 5 %, ohne), und es nimmt in H1 24 von 3 240 richtigen Ja zurück (Tabelle 8,
+Spalte „„nicht austrainiert“ verhindert ein Ja“), was der Absatz dann nennen sollte; Seeds mit
+gemeinsamem Anteil, „nur Vorzeichen und gepaarter t-Test“: 19 / 56 %; ohne gemeinsamen Anteil
+19 / 55 %. „Beide machen kein Urteil falsch“ bleibt: Sie nehmen nur Widerlegungen und
+Erfüllungen zurück.
+
 ## Andere Stellen mit Zahlen dieser Simulation
 
 Auch die Abschnitte 6 und 13 der Präregistrierung und Abschnitt 9 der Entscheidungen nennen
 Zahlen dieser Simulation. Commit `cc2acf7` (05:11 UTC) hat sie auf die neuen Zahlen gebracht.
-Ihre Quellen:
+Die Zahl der Zeile Sperre in Abschnitt 13 zählt `tables.py` seit Welle 3b aus den gespeicherten
+Werten je Seed (Tabelle 8). Zahlen, die der Regelcode von Welle 3b ändert (erwartet, siehe „Gegen
+einen späteren Codestand prüfen“), stehen in eckigen Klammern dahinter. Ihre Quellen:
 
 | Stelle | Zahl | Quelle |
 |---|---|---|
 | Präregistrierung, Abschnitt 6, Varianten (Deckel 5 %) | ohne die Forderung 5 bis 19 % Ja | Tabelle 5 |
-| Präregistrierung, Abschnitt 13, Zeile Seeds | A3, τ = 5 %, fünf Seeds: 6 und 5 %, die ersten drei Seeds 1 %; H1: 20 → 56 und 9 → 13 % | Tabelle 9, Zeilen A3 und H1 |
-| Präregistrierung, Abschnitt 13, Zeile Seed-Kriterium | H1, 3 τ: 56 statt 13 % (fünf Seeds), 23 statt 9 % (drei); A3, 3 τ, fünf Seeds: 5 → 14 % | Tabelle 9, Zeilen H1 und A3, 3 τ |
-| Entscheidungen, Abschnitt 9, Deckel 5 % | 5 bis 19 %; mit der Forderung 1 von 3 240; H1 unverändert | Tabelle 5; Tabelle 3, A4; H1 mit und ohne die Forderung je Zelle gleich (417, 401, 360, 296, 106, 40 von 540) |
-| Entscheidungen, Abschnitt 9, Seed-Kriterium nach Wortlaut | 9 / 13 %, ohne gemeinsamen Anteil 20 / 56 % | Tabelle 9, Zeilen H1 |
+| Präregistrierung, Abschnitt 6 (1 von 3 240) | mit der Forderung Ja in 1 von 3 240 | Tabelle 3, Zeile A4; Tabelle 5, Liste der Ja-Fälle (τ = 5 %, idx 242) |
+| Präregistrierung, Abschnitt 13, Zeile Sperre | „nur bei L_m < 0 in jedem Seed“ gab 44 der 107 richtigen Nein zurück, die die Sperre verhinderte; kein Urteil wurde falsch | 44 der 107: Tabelle 8, Spalten „Sperre … verhindert ein Nein“ und „davon zurück, wenn L_m < 0 in jedem Seed gelten muss“ und der Satz darunter (N2g0 18 von 53, N2g2 8 von 20, N2g5 1 von 3, A1 17 von 31). Kein Urteil wurde falsch: In H1, H2, A2, A3 und A4 verhinderte die Sperre der Hauptanalyse kein Nein (Tabelle 8), und der Schalter selbst (`negative_gap_lock: jeder_seed`, mit den Varianten) änderte dort auf 317 Experimenten kein Urteil und gab sonst nur die 44 Nein („Was die Regel ändert“, letzter Punkt) |
+| Präregistrierung, Abschnitt 13, Zeile Seeds | A3, τ = 5 %, fünf Seeds: 6 und 5 %, die ersten drei Seeds 1 %; H1: 20 → 56 [3b: 19 → 55] und 9 → 13 % | Tabelle 9, Zeilen A3 und H1 |
+| Präregistrierung, Abschnitt 13, Zeile Seed-Kriterium | H1, 3 τ: 56 statt 13 % (fünf Seeds), 23 [3b: 19] statt 9 % (drei); A3, 3 τ, fünf Seeds: 5 → 14 % | Tabelle 9, Zeilen H1 und A3, 3 τ |
+| Entscheidungen, Abschnitt 9, Deckel 5 % | 5 bis 19 %; mit der Forderung 1 von 3 240; H1 unverändert | Tabelle 5; Tabelle 3, A4; H1 mit und ohne die Forderung je Zelle gleich (417, 401, 360, 296, 106, 40 von 540 [3b: 407, 398, 350, 296, 105, 40]) |
+| Entscheidungen, Abschnitt 9, Seed-Kriterium nach Wortlaut | 9 / 13 %, ohne gemeinsamen Anteil 20 / 56 % [3b: 19 / 55 %] | Tabelle 9, Zeilen H1 |
 
 ## Grenzen
 
@@ -418,7 +578,9 @@ Ihre Quellen:
   können im echten Lauf anders ausfallen. Die Rechenzeit ließe sonst keine Hunderte Experimente je
   Zelle zu.
 - Jede Messkette besteht, jede Variante läuft, kein Arm ist gekürzt. Fehlende Werte, Kürzungen
-  nach Abschnitt 12 und ein verfehlter Deckel kommen hier nicht vor.
+  nach Abschnitt 12 und ein verfehlter Deckel kommen hier nicht vor. Der Auslöser „A2 holt noch
+  auf“ greift nie, und E2 scheitert nie an der Budget-Parität auf den Auswertungsdokumenten
+  (siehe „Gegen einen späteren Codestand prüfen“).
 - Die Intervalle sind 95-%-Intervalle nach Wilson je Zelle, ohne Korrektur für die vielen Zellen.
 
 ## Felder einer Zeile
@@ -443,7 +605,10 @@ fünf Bits „R_m(r) > 0,5 belegt“ für die Ränge 0, 1, 2, 4, 8; `l`, `l5` l_
 Deckel 5 %; `L5` „L_m > 0 belegt“ mit Deckel 5 % (KA, KN); `ch` nicht bestandene Messkette, `nr`
 nicht gelaufene Varianten, `x` Widersprüche (Bedingung → Varianten), `tr` A2 austrainiert, `neg`
 Maße mit „L_m < 0 belegt“, `wd` wegen „nicht austrainiert“ zurückgenommene Widerlegungen, `cf` die
-Gegenproben `lock`, `train`, `rstar`.
+Gegenproben `lock`, `train`, `rstar`. Mit dem Regelcode von Welle 3b ist `cr` leer, wenn A2 nicht
+austrainiert ist (dann trägt kein Rang, Abschnitt 4); die zurückgenommenen Erfüllungen von E3 und
+Kapazität stehen in `c` und `rs` (unklar). Aus `neg` und `l` zählt `tables.py` die Alternative
+„Sperre nur bei L_m < 0 in jedem Seed“ (siehe „Was die Regel ändert“).
 
 5-Seed-Zeilen: `a` mit den Auswertungen `3`, `3st`, `5`, `5st` (je `v`, `c`, `c5`, `rs`, `ro`,
 `ms`, `ru`).

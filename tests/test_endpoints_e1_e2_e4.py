@@ -3,8 +3,11 @@
 
 Every expectation is derived from ``docs/praeregistrierung.md`` (sections 3 to 7), not from the
 implementation; ``endpoints.py`` is used only through its interface (bundle layout, ``analyse`` and
-the keys of its result).  A scenario is a synthetic bundle in which the planted numbers make the
-state of a condition known by construction; the test then asks ``endpoints.analyse`` for that state.
+the keys of its result), except in ``test_r3_the_bound_is_half_the_gap_exactly``, which needs a
+removal damage of exactly half the gap and sets it on a prepared bundle (document means of a
+planted scenario are exact only up to rounding).  A scenario is a synthetic bundle in which the
+planted numbers make the state of a condition known by construction; the test then asks
+``endpoints.analyse`` for that state.
 Each test quotes the clause it checks and, where the answer rests on point estimates, first asserts
 that the bundle really has the planted property (``Facts``: the quantities of section 3 computed
 straight from the arrays).
@@ -231,7 +234,7 @@ def build(spec: dict, mutate=None) -> dict:
                    "linear": "LIN", "alt_cap": "A1c5", "alt_budget": "A2c5", "path": dict(PATH),
                    "capacity": dict(CAPACITY)},
         "arms": arms, "blocks": blocks, "neighbors": neighbors, "subspace": subspace, "links": links,
-        "chain": chain, "training_gap": {"gap_75": 0.10, "gap_end": 0.09},
+        "chain": chain, "training_gap": {"gap_75": 0.10, "gap_end": 0.09, "cap_end": 1.0},
     }
     if mutate is not None:
         mutate(bundle)
@@ -591,6 +594,98 @@ def _e2_small_gap_few_active_on_eval_docs(spec):
     def mutate(bundle):
         bundle["chain"]["budget"]["A2"]["active_ratio_eval"][:] = 0.80
     return mutate
+
+
+def _eval_ratio(value: float, seed=slice(None), side=slice(None)):
+    """A ``mutate``: A2's active neurons on the evaluation documents against A1's (``active_ratio_eval``)
+    at ``value`` in the given seed and side, every seed and side by default (wave 3b R.4)."""
+    def mutate(bundle):
+        bundle["chain"]["budget"]["A2"]["active_ratio_eval"][seed, side] = value
+    return mutate
+
+
+@scenario("e2_small_gap_eval_at_95")           # "mindestens 95 %" holds at 95 %
+def _e2_small_gap_eval_at_95(spec):
+    _small_gap(spec)
+    return _eval_ratio(0.95)
+
+
+@scenario("e2_small_gap_eval_below_95_in_one_seed")
+def _e2_small_gap_eval_below_95_in_one_seed(spec):
+    _small_gap(spec)
+    return _eval_ratio(0.949, 1, 1)
+
+
+@scenario("e2_small_gap_eval_unknown")
+def _e2_small_gap_eval_unknown(spec):
+    _small_gap(spec)
+    return _eval_ratio(np.nan, 1, 1)
+
+
+@scenario("baseline_eval_at_105")              # "höchstens 105 %" holds at 105 %
+def _baseline_eval_at_105(spec):
+    return _eval_ratio(1.05)
+
+
+@scenario("baseline_eval_above_105_in_one_seed")
+def _baseline_eval_above_105_in_one_seed(spec):
+    return _eval_ratio(1.051, 1, 1)
+
+
+@scenario("baseline_eval_unknown")
+def _baseline_eval_unknown(spec):
+    return _eval_ratio(np.nan, 1, 1)
+
+
+# ---- the removal damage against the gap (wave 3b R.3, section 5, E1 and E4: "für jedes Maß in M* gilt in
+# jedem Seed S_m(nichts, σ) < 0,5 · L_m(σ)")
+GAP_11 = 0.11
+
+
+def _gap_11(spec):
+    """A gap of 11 % in both measures (A2 at 0.89 of A1 in every seed), path arms that recover 80 % of it and
+    controls that recover 5 %, and dense neurons with 1 % of the credit on each side, so that E1 and E4 rest on
+    the removal damage alone.  With S_m(nichts, σ) / KL_m(A2, σ) = ``ratio`` the damage against the gap is
+    ``ratio`` · 0.89 / 0.11 in every seed: 0.405 at 0.05, 0.566 at 0.07."""
+    plant_gap(spec, SEED_LEVEL[:3], (1 - GAP_11) * SEED_LEVEL[:3])
+    for r in RANKS:
+        for m in MEASURES:
+            spec["kl"][PATH[r]][m] = (1 - 0.80 * GAP_11) * SEED_LEVEL[:3]
+            spec["kl"][CAPACITY[r]][m] = (1 - 0.05 * GAP_11) * SEED_LEVEL[:3]
+    spec["block"]["dc"][:] = 0.01
+
+
+@scenario("r3_damage_below_half_the_gap")
+def _r3_damage_below_half_the_gap(spec):
+    _gap_11(spec)
+    plant_damage(spec, 0.05)
+
+
+@scenario("r3_damage_half_the_gap_in_one_seed")
+def _r3_damage_half_the_gap_in_one_seed(spec):
+    _gap_11(spec)
+    plant_damage(spec, np.array([0.05, 0.05, 0.07]))
+
+
+@scenario("r3_damage_half_the_gap_in_every_seed")
+def _r3_damage_half_the_gap_in_every_seed(spec):
+    _gap_11(spec)
+    plant_damage(spec, 0.07)
+
+
+@scenario("r3_damage_half_the_gap_irreplaceable")
+def _r3_damage_half_the_gap_irreplaceable(spec):
+    _gap_11(spec)
+    plant_damage(spec, 0.07)
+    plant_profile(spec, None, IRREPLACEABLE)
+
+
+@scenario("r3_damage_half_the_gap_irreplaceable_seed_2_without_block")
+def _r3_damage_half_the_gap_irreplaceable_seed_2_without_block(spec):
+    _gap_11(spec)
+    plant_damage(spec, 0.07)
+    plant_profile(spec, None, IRREPLACEABLE)
+    drop_dense(spec, 2)
 
 
 @scenario("e2_small_gap_a2_objective_above_a1")
@@ -1539,13 +1634,164 @@ def test_e2_refuted_when_a2_uses_exactly_95_percent():
     assert state("e2_small_gap_budget_at_95", E2) == FAIL
 
 
-def test_e2_budget_use_is_judged_on_the_held_out_stream():
+def test_e2_budget_use_is_judged_on_the_held_out_stream_and_the_evaluation_documents():
     # E2 "widerlegt": "In jedem Seed hat es auf dem zurückgehaltenen Strom je Seite mindestens 95 %
-    # der aktiven Neuronen pro Token von A1."  On the evaluation documents A2 has only 80 % of A1's
-    # active neurons (section 6 sets only upper limits there), on the held-out stream 100 %.
+    # der aktiven Neuronen pro Token von A1", and since wave 3b (R.4) "... und auf den
+    # Auswertungsdokumenten je Seite mindestens 95 % der aktiven Neuronen von A1."  On the evaluation
+    # documents A2 has only 80 % of A1's active neurons, on the held-out stream 100 %: before wave 3b
+    # E2 was refuted, now it is unclear.
     b = bundle("e2_small_gap_few_active_on_eval_docs")["chain"]["budget"]["A2"]
     assert (b["active_ratio_eval"] == 0.80).all() and (b["active_ratio_stream"] == 1.0).all()
-    assert state("e2_small_gap_few_active_on_eval_docs", E2) == FAIL
+    assert state("e2_small_gap_few_active_on_eval_docs", E2) == UNCLEAR
+    gap = result("e2_small_gap_few_active_on_eval_docs")["main"]["gap"]
+    assert gap["budget_arm_uses_budget"] is True and gap["eval_budget_used"] is False and gap["eval_ratio_ok"] is True
+
+
+@pytest.mark.parametrize("name, want, ratio_ok, used", [
+    ("baseline", PASS, True, True),
+    ("baseline_eval_at_105", PASS, True, True),
+    ("baseline_eval_above_105_in_one_seed", UNCLEAR, False, True),
+    ("baseline_eval_unknown", UNCLEAR, None, None),
+    ("e2_small_gap", FAIL, True, True),
+    ("e2_small_gap_eval_at_95", FAIL, True, True),
+    ("e2_small_gap_eval_below_95_in_one_seed", UNCLEAR, True, False),
+    ("e2_small_gap_eval_unknown", UNCLEAR, None, None),
+])
+def test_e2_needs_the_budget_arm_within_5_percent_of_a1_on_the_evaluation_documents(name, want, ratio_ok, used):
+    # wave 3b R.4 (section 5, E2): "erfüllt" needs "A2 hat auf den Auswertungsdokumenten (primäres Fenster) in
+    # jedem Seed je Seite höchstens 105 % der aktiven Neuronen von A1; liegt es darüber, ist E2 höchstens
+    # unklar"; "widerlegt" needs "auf den Auswertungsdokumenten je Seite mindestens 95 %".  The bounds belong to
+    # their side (105 % and 95 % themselves are inside); one value above 105 % (below 95 %) in one seed and
+    # side is enough; an unknown value lets neither row hold (section 4, "Fehlende Werte").  The baseline has a
+    # clear gap of 40 %, e2_small_gap one of 2 %.
+    res = result(name)
+    assert res["conditions"][E2] == want, res["conditions"]
+    gap = res["main"]["gap"]
+    assert gap["eval_ratio_ok"] is ratio_ok and gap["eval_budget_used"] is used, gap
+    assert (gap["M_star"] == ["KA", "KN"]) is (want == PASS), gap
+
+
+def test_r3_the_removal_damage_is_compared_with_half_the_gap_seed_by_seed():
+    # wave 3b R.3: the details hold per measure in M* and per seed [S_m(nichts, σ), L_m(σ)], by hand from the
+    # bundle: S the mean over documents of KL_m with the block removed minus KL_m intact (A2, primary block), L
+    # the mean KL_m of A1 minus that of A2.  In "r3_damage_half_the_gap_in_one_seed" seed 2 has S = 0.566 L,
+    # the seeds 0 and 1 S = 0.405 L: neither "in jedem Seed S < 0,5 L" nor "in jedem Seed S ≥ 0,5 L".
+    name = "r3_damage_half_the_gap_in_one_seed"
+    f, half = Facts(name), result(name)["main"]["removal_against_gap"]
+    assert half["M_star"] == ["KA", "KN"]
+    for m in MEASURES:
+        np.testing.assert_allclose(np.asarray(half["per_seed"][m]), np.column_stack([f.damage(m), f.gap(m)]),
+                                   rtol=1e-12)
+        ratio = f.damage(m) / f.gap(m)
+        np.testing.assert_allclose(ratio, [0.05 * 0.89 / 0.11, 0.05 * 0.89 / 0.11, 0.07 * 0.89 / 0.11], rtol=0.03)
+    assert half["below_half_gap"] is False and half["below_half_gap_with_block"] is False, half
+    assert half["at_least_half_gap"] == [], half
+    every = result("r3_damage_half_the_gap_in_every_seed")["main"]["removal_against_gap"]
+    assert every["at_least_half_gap"] == ["KA", "KN"] and every["below_half_gap"] is False, every
+    below = result("r3_damage_below_half_the_gap")["main"]["removal_against_gap"]
+    assert below["at_least_half_gap"] == [] and below["below_half_gap"] is True, below
+
+
+@pytest.mark.parametrize("name, e1, e4, m_d", [
+    ("r3_damage_below_half_the_gap", FAIL, FAIL, []),
+    ("r3_damage_half_the_gap_in_one_seed", UNCLEAR, UNCLEAR, []),
+    ("r3_damage_half_the_gap_in_every_seed", UNCLEAR, PASS, ["KA", "KN"]),
+    ("r3_damage_half_the_gap_irreplaceable", UNCLEAR, FAIL, ["KA", "KN"]),
+])
+def test_r3_a_removal_damage_of_half_the_gap_is_neither_small_nor_dispensable(name, e1, e4, m_d):
+    # wave 3b R.3 (section 5): E1 "widerlegt" and E4 "verzichtbar" need in addition "für jedes Maß in M* gilt in
+    # jedem Seed S_m(nichts, σ) < 0,5 · L_m(σ)", and "Zu M_D gehört außerdem jedes Maß in M*, für das in jedem
+    # Seed S_m(nichts, σ) ≥ 0,5 · L_m(σ) gilt".  Every scenario has 1 % of the credit on each side and a removal
+    # damage below 10 % of KL(A2) (5 % or 7 %), so that before wave 3b E1 was refuted (small credit and small
+    # damage) and E4 refuted as dispensable in all four.  Now:
+    # - S = 0.405 L in every seed: both refutations stand;
+    # - S ≥ 0.5 L in one seed only: neither refutation stands, and M_D gets no measure: E1 and E4 unclear;
+    # - S = 0.566 L in every seed: M_D = {KA, KN}, whose residual at rank 8 is 2 % (REPLACEABLE): E4 is met;
+    # - the same with a residual of 50 % at rank 8 (IRREPLACEABLE): E4 refuted as irreplaceable.
+    f, res = Facts(name), result(name)
+    assert all((f.damage_ratio_seed(m) < 0.10).all() and (f.dc_seed(side) < 0.05).all()
+               for m in MEASURES for side in (0, 1))
+    assert res["conditions"][E2] == PASS and res["main"]["gap"]["M_star"] == ["KA", "KN"], res["conditions"]
+    assert res["conditions"][E1] == e1 and res["conditions"][E4] == e4, res["conditions"]
+    det = res["main"]["few_components"]
+    assert det["M_D"] == m_d and det["dispensable"] is (name == "r3_damage_below_half_the_gap"), det
+    if e4 == PASS:
+        assert det["replaceable"] is True and det["c_per_seed"] == [2, 2, 2], det
+    # the dense set by window has no E2 of its own: it reads M* of the main analysis (R.3)
+    win = res["variants"]["dense_by_window"]["details"]["dense_win512"]["removal_against_gap"]
+    assert win["M_star"] == ["KA", "KN"], win
+    assert res["variants"]["dense_by_window"]["readings"]["dense_win512"] == {E1: e1, E4: e4}, res["variants"]["dense_by_window"]
+
+
+def test_r3_m_d_grows_over_the_seeds_with_a_dense_block():
+    # wave 3b R.3 (section 5, E4): "Zu M_D gehört außerdem jedes Maß in M*, für das in jedem Seed S_m(nichts, σ) ≥
+    # 0,5 · L_m(σ) gilt", read with the sentence after the table of E4: "„A2 hat in jedem Seed einen dichten Block“
+    # meint alle Seeds; in den übrigen Klauseln meint „in jedem Seed“ die Seeds mit dichtem Block" (review of wave
+    # 3b, R-T1).  The irreplaceable world of "r3_damage_half_the_gap_irreplaceable" with seed 2 without a dense
+    # neuron: there S = 0 ("In einem Seed ohne dichtes Neuron ist S_m(nichts, σ) null"), in the seeds 0 and 1
+    # S = 0.566 L.  Over the seeds with block both measures join M_D, and their residual of 50 % at rank 8
+    # refutes E4 as irreplaceable; E1 is unclear (not every seed has a dense block, and S < 0.5 L does not hold in
+    # every seed): "Nein", resting on E4.  Read over every seed, M_D would stay empty, E4 unclear and the verdict
+    # "nicht entscheidbar".
+    name = "r3_damage_half_the_gap_irreplaceable_seed_2_without_block"
+    f, res = Facts(name), result(name)
+    assert f.has_dense().tolist() == [True, True, False]
+    half = res["main"]["removal_against_gap"]
+    for m in MEASURES:
+        np.testing.assert_allclose(np.asarray(half["per_seed"][m]), np.column_stack([f.damage(m), f.gap(m)]),
+                                   rtol=1e-12)
+        assert f.damage(m)[2] == 0.0
+        np.testing.assert_allclose(f.damage(m)[:2] / f.gap(m)[:2], 0.07 * 0.89 / 0.11, rtol=0.03)
+    assert half["M_star"] == ["KA", "KN"] and half["at_least_half_gap"] == ["KA", "KN"], half
+    assert half["below_half_gap"] is False and half["below_half_gap_with_block"] is False, half
+    det = res["main"]["few_components"]
+    assert det["M_D"] == ["KA", "KN"] and det["irreplaceable"] is True and det["dispensable"] is False, det
+    assert res["conditions"][E1] == UNCLEAR and res["conditions"][E4] == FAIL, res["conditions"]
+    assert res["verdict"] == NEIN and res["rests_on"] == [E4], (res["verdict"], res["reasons"])
+
+
+@pytest.mark.parametrize("damage, below, below_with_block, at_least", [
+    ((0.25, 0.25, 0.25), False, False, ["KA", "KN"]),
+    ((0.2499999, 0.2499999, 0.2499999), True, True, []),
+    ((0.25, 0.25, None), False, False, ["KA", "KN"]),
+    ((0.2499999, 0.2499999, None), True, True, []),
+], ids=["half_in_every_seed", "just_below_half_in_every_seed", "half_seed_2_without_block",
+        "just_below_half_seed_2_without_block"])
+def test_r3_the_bound_is_half_the_gap_exactly(damage, below, below_with_block, at_least):
+    # wave 3b R.3: E1 "widerlegt" and E4 "verzichtbar" need "S_m(nichts, σ) < 0,5 · L_m(σ)"; M_D grows by
+    # "S_m(nichts, σ) ≥ 0,5 · L_m(σ)" (review of wave 3b, R-T2: the bound itself).  Document means of a planted
+    # scenario are exact only up to rounding, so this one test sets the numbers on a prepared bundle and asks the
+    # function that computes the clauses, ``endpoints._removal_against_gap``, for the main reading: KL_m(A1) = 1 and
+    # KL_m(A2) = 0.5 on every document (L = 0.5 in every seed), the block's KL 0.5 intact and 0.5 + S with the
+    # block removed; 0.25, 0.5 and 0.75 are exact in binary floating point.  ``damage`` None: a seed without a dense
+    # neuron (S = 0 there, its stages hold the intact value).  ``below``: "in jedem Seed S < 0,5 L" (E1);
+    # ``below_with_block``: the same over the seeds with a dense block (E4); ``at_least``: the measures that join M_D.
+    p = endpoints.prepare(T.make_bundle())
+    rd = endpoints._main_reading(p["design"])
+    blk = p["blocks"]["A2"]["primary"]
+    none = STAGES.index("none")
+    for m in MEASURES:
+        n_docs = p["arms"]["A1"]["kl"]["primary"][m].shape[1]
+        p["arms"]["A1"]["kl"]["primary"][m] = np.full((3, n_docs), 1.0)
+        p["arms"]["A2"]["kl"]["primary"][m] = np.full((3, n_docs), 0.5)
+        stage = np.full(blk["kl_stage"][m].shape, 0.5)
+        for seed, s in enumerate(damage):
+            stage[seed, none] = 0.5 + (0.0 if s is None else s)
+        blk["kl_stage"][m] = stage
+    blk["n_dense"] = np.array(blk["n_dense"], dtype=np.float64)
+    blk["n_dense"][[s is None for s in damage]] = 0
+    assert (blk["n_dense"].sum(axis=1)[:2] > 0).all()
+    half = endpoints._removal_against_gap(p, rd, blk, ["KA", "KN"])
+    want = [0.0 if s is None else s for s in damage]
+    for m in MEASURES:
+        got = np.asarray(half["per_seed"][m])                  # [S_m(nichts, σ), L_m(σ)] per seed
+        assert got[:, 1].tolist() == [0.5, 0.5, 0.5], half["per_seed"]
+        if 0.25 in damage:                                     # the bound itself: S = 0.25 = 0.5 · L, no rounding
+            assert got[:, 0].tolist() == want, half["per_seed"]
+        else:
+            np.testing.assert_allclose(got[:, 0], want, rtol=1e-12, atol=0)
+    assert half["below_half_gap"] is below and half["below_half_gap_with_block"] is below_with_block, half
+    assert half["at_least_half_gap"] == at_least, half
 
 
 def test_e2_not_refuted_when_the_objective_of_a2_is_above_a1():
@@ -2087,6 +2333,36 @@ def test_e4_specificity_needs_most_of_the_damage_in_heads_with_a_comparison_set(
         assert nb["testable"] is False and nb["specific"] is None
         assert nb["reason"] == "blocks without comparison set carry more than half of the damage S_KA(nichts)"
         assert state(name, E4) in OPEN
+
+
+@functools.lru_cache(maxsize=None)
+def result_with_rule(name: str, key: str, value: str) -> dict:
+    """``result`` with the switch ``key`` of the decision rule (section 13) at ``value``, the others at their
+    default."""
+    b = copy.deepcopy(bundle(name))
+    if threadpool_limits is None:
+        return endpoints.analyse(b, reps=REPS, reps_median=REPS_MEDIAN, rule={key: value})
+    with threadpool_limits(limits=1, user_api="blas"):
+        return endpoints.analyse(b, reps=REPS, reps_median=REPS_MEDIAN, rule={key: value})
+
+
+@pytest.mark.parametrize("name, credit, damage", [("nb_most_dense_credit_without_comparison", 60, 0),
+                                                  ("nb_sink_head_60", 0, 60)], ids=["credit_60", "damage_60"])
+def test_e4_specificity_without_condition_c_by_the_rule_uncovered_blocks_vorbehalt(name, credit, damage):
+    # Section 13, "Nachbarn ohne Vergleich", alternative (`uncovered_blocks: vorbehalt`): "Bedingung (c) unter
+    # Nachbarn entfällt, fehlende Angaben machen die Spezifität weiter unprüfbar. Der größte Anteil solcher
+    # Blöcke am dichten Credit und am Schaden S_KA(nichts) über die Seeds mit Block steht als Vorbehalt neben
+    # dem Urteil."  The two plants that condition (c) leaves untestable by default (60 % of the dense credit;
+    # a sink head with 60 % of the damage and no credit): by the alternative the draws decide as in the
+    # baseline (each keeps 80 % of its damage, the dense blocks 5 %: specific), E4 is met, and the shares
+    # stand as a caveat next to the "Ja".
+    assert few(name)["neighbors"]["testable"] is False and state(name, E4) in OPEN and result(name)["verdict"] != JA
+    res = result_with_rule(name, "uncovered_blocks", "vorbehalt")
+    nb = res["main"]["few_components"]["neighbors"]
+    assert nb["testable"] is True and nb["specific"] is True and nb["pooled_share"] == 0.0, nb
+    assert res["conditions"][E4] == PASS and res["verdict"] == JA, res["reasons"]
+    assert res["notes"] == [f"Blöcke ohne Vergleichsmenge tragen bis zu {credit} % des dichten Credits und bis zu "
+                            f"{damage} % des Schadens S_KA(nichts) (Abschnitt 13, Nachbarn ohne Vergleich)."]
 
 
 def test_neighbour_draws_are_counted_against_the_noise_threshold():

@@ -243,7 +243,7 @@ from .config import ArmSpec, ExperimentCfg
 from .neurons import FoldedQK, FoldedSide, load_folded
 from .precision import measurement_mode  # the mode of every measurement here
 from .rrr import fit_rrr
-from .session import Session
+from .session import Session, arm_not_run, not_run_text
 from .utils import atomic_save_npz, log, read_json, sha256_file, write_json
 
 SIDES = ("q", "k")
@@ -1685,19 +1685,24 @@ def decompose_arm(sess: Session, seed: int, arm: str, force: bool = False) -> di
 
 
 def run_decomposition(sess: Session, seeds=None, arms=None, force: bool = False) -> dict:
-    """``decompose_arm`` for every requested and planned (seed, arm) whose inputs exist.
+    """``decompose_arm`` for every requested and planned (seed, arm) that ran and whose inputs
+    exist.
 
     ``seeds`` defaults to all seeds of the config, ``arms`` (arm names) to every arm with
     ``budget_from`` set (the arms in which dense neurons may arise).  A pair the config does not
     plan (``cfg.planned(seed, arm)`` is False: the arm's ``seeds`` leave the seed out) is neither
-    decomposed nor missing.  Returns ``{"decomposed": [...], "skipped": [...], "missing_eval":
-    [...], "missing_weights": [...], "not_planned": [...]}`` with ``[seed, arm]`` entries:
+    decomposed nor missing.  A planned pair whose ``meta.json`` records that the arm did not run
+    (``diverged`` or ``not_trained``: ``session.arm_not_run``; docs/praeregistrierung.md,
+    sections 4 and 12) is skipped with a log line and never fails the stage.  Returns
+    ``{"decomposed": [...], "skipped": [...], "missing_eval": [...], "missing_weights": [...],
+    "not_planned": [...], "skipped_not_run": [...]}`` with ``[seed, arm]`` entries:
     ``decomposed`` are the pairs computed now, ``skipped`` the pairs whose stored result was
     reused (``force`` not set), ``missing_weights`` / ``missing_eval`` the planned pairs without
     a weights file / without the evaluation file of existing weights, ``not_planned`` the pairs
     left out because the config does not plan them -- listed when ``seeds`` or ``arms`` is given
     (the pairs of the request: the given seeds or all, times the given arms or the default
-    ones), empty when both take their defaults.  A seed or arm the config does not have raises
+    ones), empty when both take their defaults -- and ``skipped_not_run`` the planned pairs
+    that did not run.  A seed or arm the config does not have raises
     ``ValueError``.  Pairs are taken seed by seed, arm by arm in the given order; a stored result
     computed from other inputs than are there now raises the ``RuntimeError`` of
     :func:`decompose_arm` (rerun with ``force``), which ends the run there: the pairs before it
@@ -1714,12 +1719,18 @@ def run_decomposition(sess: Session, seeds=None, arms=None, force: bool = False)
     if unknown_seeds:
         raise ValueError(f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
     summary: dict[str, list] = {"decomposed": [], "skipped": [], "missing_eval": [], "missing_weights": [],
-                                "not_planned": []}
+                                "not_planned": [], "skipped_not_run": []}
     for seed in seeds:
         for arm in arms:
             if not cfg.planned(seed, arm):
                 if explicit:
                     summary["not_planned"].append([seed, arm])
+                continue
+            state = arm_not_run(paths, seed, arm)
+            if state is not None:
+                log(f"decompose seed {seed} arm {arm}: skipped, {not_run_text(state)}; the arm has not run "
+                    "(docs/praeregistrierung.md, sections 4 and 12)")
+                summary["skipped_not_run"].append([seed, arm])
                 continue
             if not paths.weights(seed, arm).exists():
                 summary["missing_weights"].append([seed, arm])

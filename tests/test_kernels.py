@@ -383,30 +383,34 @@ def _cut(cfg, seeds_of: dict | None = None, leave_out=()):
     return cfg
 
 
+# the former cut 1 of section 12 (wave 2b): A1c5 and A2c5 to one seed.  Since wave 3b R.7 section 12 never cuts
+# them ("Nie gekürzt werden A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8, LIN, A1c5 und A2c5"), so it is refused
 CUT_1 = {"A1c5": [0], "A2c5": [0]}
 RANKS_2_4 = ("A4r2", "A4r4", "K2", "K4")
 
 
-def test_section_12_cuts_of_the_main_grid_in_order_are_recorded(tmp_path):
-    """docs/praeregistrierung.md, section 12: cut 1 (A1c5 and A2c5 to one seed) and then cut 2 (the
-    ranks 2 and 4: A4r2, A4r4, K2, K4) are recorded by the experiment's own session; config.json
-    keeps both edits in its history."""
+def _never_cut(arm: str, role: str, seeds: str) -> str:
+    """The reason of ``endpoints.cuts_not_allowed`` for a never-cut arm planned for fewer seeds, as a regex."""
+    return (rf"{arm} \({role}\) is planned for the seeds \[{seeds}\], not for every seed \[0, 1, 2\]; section 12 "
+            r"never cuts it")
+
+
+def test_the_section_12_cut_of_the_main_grid_is_recorded(tmp_path):
+    """docs/praeregistrierung.md, section 12 (wave 3b R.7): the one cut it allows, the ranks 2 and 4 (A4r2, A4r4,
+    K2, K4, all four together), is recorded by the experiment's own session; config.json keeps the edit in its
+    history.  Section 12 never cuts A1c5 and A2c5, so there is no cut before it."""
     from dauerfeuer.session import open_session
     from dauerfeuer.utils import read_json
 
     full = _main_grid()
     open_session(full, tmp_path, need_model=False, need_pool=False)
-    one = _cut(full, CUT_1)
-    open_session(one, tmp_path, need_model=False, need_pool=False)
-    two = _cut(one, leave_out=RANKS_2_4)
-    sess = open_session(two, tmp_path, need_model=False, need_pool=False)
+    cut = _cut(full, leave_out=RANKS_2_4)
+    sess = open_session(cut, tmp_path, need_model=False, need_pool=False)
     doc = read_json(sess.paths.config_json)
     assert doc["config_sha256"] == sess.sha
-    assert [h["replaced_by"]["changes"] for h in doc["history"]] == [
-        ["arm A1c5: seeds None -> [0]", "arm A2c5: seeds None -> [0]"],
-        ["arms left out: A4r2, A4r4, K2, K4"]]
-    # a main grid cut by both cuts is also recorded as the first config of a directory
-    open_session(two, tmp_path / "fresh", need_model=False, need_pool=False)
+    assert [h["replaced_by"]["changes"] for h in doc["history"]] == [["arms left out: A4r2, A4r4, K2, K4"]]
+    # a main grid with that cut is also recorded as the first config of a directory
+    open_session(cut, tmp_path / "fresh", need_model=False, need_pool=False)
 
 
 @pytest.mark.parametrize("make, reason", [
@@ -414,20 +418,21 @@ def test_section_12_cuts_of_the_main_grid_in_order_are_recorded(tmp_path):
     (lambda full: _cut(full, {"LIN": [0, 1]}), r"LIN \(linear\) is planned for the seeds \[0, 1\], not for every seed "
                                                r"\[0, 1, 2\]; section 12 never cuts it"),
     (lambda full: _cut(full, {"A2dense": [0]}), r"A2dense \(budget_dense_start\) is planned for the seeds \[0\]"),
-    (lambda full: _cut(full, CUT_1, leave_out=("A4r2", "K2")), r"the ranks 2 and 4 are cut in part"),
-    (lambda full: _cut(full, leave_out=RANKS_2_4), r"the ranks 2 and 4 are cut, but A1c5 and A2c5 are not cut to one "
-                                                   r"seed; section 12 cuts in this order"),
-    (lambda full: _cut(full, {"A1c5": [0, 1], "A2c5": [0]}), r"A1c5 and A2c5 are planned for the seeds \[0, 1\] and "
-                                                             r"\[0\]; section 12 plans both for every seed or cuts both"),
-    (lambda full: _cut(full, {"A1c5": [0, 1], "A2c5": [0, 1]}), r"A1c5 and A2c5 are planned for the seeds \[0, 1\] and "
-                                                                r"\[0, 1\]"),
-])
+    (lambda full: _cut(full, leave_out=("A4r2", "K2")), r"the ranks 2 and 4 are cut in part"),
+    (lambda full: _cut(full, CUT_1), _never_cut("A1c5", "alt_cap", "0") + "; " + _never_cut("A2c5", "alt_budget", "0")),
+    (lambda full: _cut(full, {"A1c5": [0, 1], "A2c5": [0]}),
+     _never_cut("A1c5", "alt_cap", "0, 1") + "; " + _never_cut("A2c5", "alt_budget", "0")),
+    (lambda full: _cut(full, {"A1c5": [0, 1], "A2c5": [0, 1]}),
+     _never_cut("A1c5", "alt_cap", "0, 1") + "; " + _never_cut("A2c5", "alt_budget", "0, 1")),
+], ids=["K0_left_out", "LIN_two_seeds", "A2dense_one_seed", "ranks_2_and_4_in_part", "A1c5_and_A2c5_to_one_seed",
+        "A1c5_two_seeds_A2c5_one_seed", "A1c5_and_A2c5_two_seeds"])
 def test_a_cut_that_section_12_does_not_allow_is_refused_before_it_is_recorded(tmp_path, make, reason):
-    """A never-cut arm left out (or planned for fewer seeds), the ranks 2 and 4 cut in part, cut 2
-    without cut 1 and the 5 % pair on different seeds: ``open_session`` of the main grid refuses the
-    cut with the reasons of ``endpoints.cuts_not_allowed`` and section 12 named; config.json stays as
-    it was.  The same plan is also refused as the first config of a directory; a design that is not
-    the main grid's (kind exploratory) records the same cut (section 12 cuts only the main grid)."""
+    """A never-cut arm left out or planned for fewer seeds (A1c5 and A2c5 among them: section 12 never cuts them,
+    wave 3b R.7, so the former cut 1, both to one seed, is refused), and the ranks 2 and 4 cut in part (section 12
+    cuts all four arms together): ``open_session`` of the main grid refuses the cut with the reasons of
+    ``endpoints.cuts_not_allowed`` and section 12 named; config.json stays as it was.  The same plan is also refused
+    as the first config of a directory; a design that is not the main grid's (kind exploratory) records the same cut
+    (section 12 cuts only the main grid)."""
     from dauerfeuer.session import open_session
 
     full = _main_grid()
@@ -449,8 +454,9 @@ def test_a_cut_that_section_12_does_not_allow_is_refused_before_it_is_recorded(t
 
 
 def test_the_5_percent_pair_on_two_different_single_seeds_is_refused_when_the_config_is_built():
-    """Cut 1 puts A1c5 and A2c5 on the same seed; A2c5 on another seed than A1c5 is refused already by
-    the config (a budget arm's seeds are planned for its source), before any session records it."""
+    """A2c5 on another seed than A1c5 is refused already by the config (a budget arm's seeds are planned for its
+    source), before any session sees it; that section 12 never cuts the pair (wave 3b R.7) is checked by the
+    session (test_a_cut_that_section_12_does_not_allow_is_refused_before_it_is_recorded)."""
     from dauerfeuer.config import ConfigError
 
     with pytest.raises(ConfigError, match=r"arms\[A2c5\]\.seeds: seeds \[1\] are not planned for its budget source A1c5"):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import math
 import re
 import shutil
@@ -36,7 +37,16 @@ from dauerfeuer.utils import atomic_torch_save, read_json, write_json
 SIDES = ("q", "k")
 FULL = DesignCfg(cap="A1", budget="A2", budget_dense_start="A2dense", bias="A3", path={2: "A4r2"}, capacity={2: "K2"},
                  linear="LIN")
+ALT = dataclasses.replace(FULL, alt_cap="A1c5", alt_budget="A2c5")   # with the 5 % pair (a tiny head: 10 %)
+ALT_ARMS = [*tiny_arms(), ArmSpec(name="A1c5", rate_cap=0.1, role="cap 5 %"),
+            ArmSpec(name="A2c5", rate_cap=None, budget_from="A1c5", init_rate=0.1, role="budget cap 5 %")]
 NO_CAP = "Bei keiner Einstellung hält der Deckel."
+NO_ALT_CAP = "Bei keiner Einstellung hält der Deckel 5 %."
+NO_ALT_BUDGET = "Bei keiner Einstellung hält das Budget 5 %."
+PATH_DIVERGED = "Der Pfad-Arm ist divergiert."
+CAPACITY_DIVERGED = "Die Kapazitätskontrolle ist divergiert."
+LIN_DIVERGED = "LIN ist bei jedem Lernraten-Faktor divergiert."
+FULL_LIN_DIVERGED = "Der volle LIN-Lauf ist divergiert."
 NO_BUDGET = "Bei keiner Einstellung hält das Budget."
 PATH_ABOVE = "Das Trainingsziel des Pfad-Arms liegt mehr als 5 % über dem des Deckel-Arms."
 LIN_MISSES = "LIN erreicht auch im vollen Lauf nicht 10 % der KL des Deckel-Arms."
@@ -44,6 +54,10 @@ ROOT = Path(__file__).resolve().parents[1]
 LEGEND = ("hält: Deckel = kein dichtes Neuron und höchstens 1 % der Neuronen über dem 1,15-Fachen des Deckels "
           "(Regel 1); Budget = je Seite 95 % bis 102 % der aktiven Neuronen pro Token des gewählten Deckel-Arms und je "
           "Head höchstens 110 % des Budgets (Regel 2); beides auf dem zurückgehaltenen Strom")
+LEGEND_ALT = ("hält: Deckel und Deckel 5 % = kein dichtes Neuron und höchstens 1 % der Neuronen über dem "
+              "1,15-Fachen des eigenen Deckels (Regel 1); Budget und Budget 5 % = je Seite 95 % bis 102 % der aktiven "
+              "Neuronen pro Token des für ihre Familie gewählten Deckel-Arms (Deckel oder Deckel 5 %) und je Head "
+              "höchstens 110 % des Budgets (Regel 2); beides auf dem zurückgehaltenen Strom")
 
 
 def _cfg(name: str = "exp", design: DesignCfg = FULL, arms=None, seeds=(0,), steps: int = 3):
@@ -75,23 +89,40 @@ def _assert_lr(meta: dict, lr: float) -> None:
 # ---------------------------------------------------------------------------- the mocked world
 class World:
     """What the mocked training writes: objective per family and setting, whether a cap or a
-    budget arm holds (or the mean rate of a budget arm, against the cap arms' 0.05), the factors
-    of path arm and capacity control over the cap arm's objective at the same setting, the KL
-    values of rule 6, and which basis each round fits (``basis_of``: round name -> variant of
-    :func:`_basis_tensors`, None for a round that writes no basis.pt)."""
+    budget arm holds (or the mean rate of a budget arm, against the cap arms' 0.05; or, with
+    ``cap_miss``, the dense neurons and the share above 1.15 x cap of a cap arm on each side),
+    the factors of path arm and capacity control over the cap arm's objective at the same
+    setting, the KL values of rule 6, and which basis each round fits (``basis_of``: round name
+    -> variant of :func:`_basis_tensors`, None for a round that writes no basis.pt).  The arms of
+    the 5 % pair (``c5cap_...``, ``c5bud_...``) have their own objectives and criteria (``alt_*``)
+    and their own rates: a 5 % cap arm runs at ``alt_cap_rate`` (by default 0.033 to 0.038, a
+    different rate at every setting, never the 7 % cap arms' 0.05), and a 5 % budget arm at the
+    rate its budget source (``budget_from``, read from the source's meta.json) ran at -- per head
+    its budget target -- when it holds, at 1.2 times that rate when it does not; so its parity is
+    1.0 or 1.2 only against the 5 % cap arm it took its budget from.  ``diverges``: arm -> the
+    step at which its training diverges (``"<round tag>/<arm>"`` for one round only);
+    ``not_trained``: arm -> the reason the training records for not training it."""
 
     def __init__(self, **kw):
         self.cap = kw.get("cap", lambda lr, c: 1.0 + _lg(lr) ** 2 + (_lg(c) - 1.0) ** 2)
         self.cap_holds = kw.get("cap_holds", lambda lr, c: True)
+        self.cap_miss = kw.get("cap_miss")      # (lr, c) -> (n_dense, frac_over) on each side
         self.budget = kw.get("budget", lambda lr, c: 2.0 + _lg(lr) ** 2 + (_lg(c) - 1.0) ** 2)
         self.budget_holds = kw.get("budget_holds", lambda lr, c: True)
+        self.alt_cap = kw.get("alt_cap", lambda lr, c: 1.5 + _lg(lr) ** 2 + (_lg(c) - 1.0) ** 2)
+        self.alt_cap_holds = kw.get("alt_cap_holds", lambda lr, c: True)
+        self.alt_cap_miss = kw.get("alt_cap_miss")
+        self.alt_cap_rate = kw.get("alt_cap_rate", lambda lr, c: 0.035 + 0.002 * _lg(lr) + 0.0003 * _lg(c))
+        self.alt_budget = kw.get("alt_budget", lambda lr, c: 2.5 + _lg(lr) ** 2 + (_lg(c) - 1.0) ** 2)
+        self.alt_budget_holds = kw.get("alt_budget_holds", lambda lr, c: True)
         self.linear = kw.get("linear", lambda lr: 3.0 + _lg(lr) ** 2)
         self.path_factor = kw.get("path_factor", 1.01)
         self.capacity_factor = kw.get("capacity_factor", 1.02)
         self.kl_cap = kw.get("kl_cap", {"KA": 0.2, "KN": 0.01})
         self.kl_lin = kw.get("kl_lin", {"KA": 0.001, "KN": 0.0001})
         self.kl_lin_full = kw.get("kl_lin_full", {"KA": 0.001, "KN": 0.0001})
-        self.diverges = kw.get("diverges", {})  # arm name -> the step at which its training diverges
+        self.diverges = kw.get("diverges", {})
+        self.not_trained = kw.get("not_trained", {})
         self.budget_rate = kw.get("budget_rate", lambda lr, c: 0.05 if self.budget_holds(lr, c) else 0.06)
         self.basis_of = kw.get("basis_of", lambda round_name: 0)
 
@@ -100,29 +131,51 @@ class World:
         return {"rate_mean": rate, "rate_max": rate, "frac_over_cap": frac_over, "n_dense": n_dense,
                 "n_neurons": 64 * heads, "rate_head": [rate] * heads}
 
+    @staticmethod
+    def source_rate(rsess, source: str) -> float:
+        """The mean rate the budget source ``"<round>:<arm>"`` ran at, from its meta.json."""
+        experiment, arm = source.split(":")
+        meta = read_json(RunPaths.make(rsess.paths.out_root, experiment).arm_meta(rsess.cfg.seeds[0], arm))
+        return meta["heldout_rates"]["q"]["rate_mean"]
+
     def meta(self, rsess, spec: ArmSpec) -> dict:
         lr, c = spec.lr_scale, spec.cap_coef
+        alt = spec.name.startswith("c5")
+        target = 0.05                                   # the budget per head: the 7 % cap arms run at 0.05
         if spec.activation != "relu":
             objective = self.linear(lr)
             rates = {side: self._rates(math.nan) for side in SIDES}
         elif spec.budget_from is not None:
-            objective = self.budget(lr, c)
-            rates = {side: self._rates(self.budget_rate(lr, c)) for side in SIDES}  # the cap arms run at 0.05
+            objective = (self.alt_budget if alt else self.budget)(lr, c)
+            if alt:
+                target = self.source_rate(rsess, spec.budget_from)
+                rate = target * (1.0 if self.alt_budget_holds(lr, c) else 1.2)
+            else:
+                rate = self.budget_rate(lr, c)
+            rates = {side: self._rates(rate) for side in SIDES}
         else:
-            holds = self.cap_holds(lr, c)
-            objective = self.cap(lr, c) * {"path": self.path_factor, "kap": self.capacity_factor}.get(
+            holds = (self.alt_cap_holds if alt else self.cap_holds)(lr, c)
+            miss = self.alt_cap_miss if alt else self.cap_miss
+            n_dense, frac_over = (0 if holds else 1, 0.0) if miss is None else miss(lr, c)
+            objective = (self.alt_cap if alt else self.cap)(lr, c) * {"path": self.path_factor,
+                                                                      "kap": self.capacity_factor}.get(
                 spec.name.rstrip("0123456789"), 1.0)
-            rates = {side: self._rates(0.05, n_dense=0 if holds else 1) for side in SIDES}
+            rate = self.alt_cap_rate(lr, c) if alt else 0.05
+            rates = {side: self._rates(rate, n_dense=n_dense, frac_over=frac_over) for side in SIDES}
         meta = {"arm": spec.name, "steps": rsess.cfg.train.max_steps, "cap_coef": c,
                 "settings": {"lr_factor": lr, "coef": c, "source": "config"}, "heldout_loss": objective,
                 "heldout_pattern_kl": objective / 2, "heldout_output_nmse": objective / 2, "heldout_rates": rates}
-        if spec.name in self.diverges:  # as train._finalize_phase writes it for a diverged arm
-            step = self.diverges[spec.name]
+        tag = rsess.cfg.name.split("__pilot_")[1]
+        step = self.diverges.get(f"{tag}/{spec.name}", self.diverges.get(spec.name))
+        if step is not None:  # as train._finalize_phase writes it for a diverged arm
             meta.update(steps=step, heldout_loss=math.nan, heldout_pattern_kl=math.nan, heldout_output_nmse=math.nan,
                         heldout_rates=None, diverged={"step": step, "error": f"arm {spec.name}, step {step}: non-finite "
                                                                             "loss (simulated)"})
+        if spec.name in self.not_trained:  # as train._finalize_phase writes it for an arm it did not train
+            meta.update(steps=0, heldout_loss=math.nan, heldout_pattern_kl=math.nan, heldout_output_nmse=math.nan,
+                        heldout_rates=None, not_trained={"reason": self.not_trained[spec.name]})
         if spec.budget_from is not None:
-            meta["budget"] = {"source": spec.budget_from, **{side: {"target": [0.05, 0.05]} for side in SIDES}}
+            meta["budget"] = {"source": spec.budget_from, **{side: {"target": [target, target]} for side in SIDES}}
         return meta
 
     def kl(self, rsess, arm: str) -> dict:
@@ -149,8 +202,11 @@ def _basis_sha(variant: int) -> str:
 
 def _mock(monkeypatch, world: World) -> list[tuple[str, list[str], int | None]]:
     """Replace training and rule-6 measurement by ``world``; returns the log of rounds:
-    (round tag, arms written, train.max_steps of the round).  Like ``train.load_or_fit_basis``,
-    the first training of a round stores its basis (``world.basis_of``) with the round's identity."""
+    (round tag, arms written, train.max_steps of the round).  Like ``train.run_training``, the
+    first training of a round stores its basis (``world.basis_of``) with the round's identity,
+    every arm gets its ``meta.json`` (one that diverged or was not trained with ``diverged`` /
+    ``not_trained``) and every arm that ran a weight file, an arm that did not run none; nothing
+    raises, and a finished arm is not trained again."""
     rounds = []
 
     def fake_training(rsess, seeds=None, phases=(1, 2), force=False, accept_blockers=False):
@@ -161,22 +217,19 @@ def _mock(monkeypatch, world: World) -> list[tuple[str, list[str], int | None]]:
             atomic_torch_save(basis, {**_basis_tensors(variant), "info": {"seed": seeds[0]},
                                       "experiment": rsess.cfg.name, "config_sha256": rsess.sha})
         written = []
-        for spec in rsess.cfg.arms:
+        for spec in rsess.cfg.arms:  # the budget sources of a round are arms of an earlier round
             path = rsess.paths.arm_meta(seeds[0], spec.name)
             if path.exists() and not force:
                 continue
-            write_json(path, world.meta(rsess, spec))
+            meta = world.meta(rsess, spec)
+            write_json(path, meta)
+            weights = rsess.paths.weights(seeds[0], spec.name)
+            if meta.get("diverged") or meta.get("not_trained"):
+                weights.unlink(missing_ok=True)
+            else:
+                weights.write_bytes(b"weights of the mocked training")
             written.append(spec.name)
         rounds.append((rsess.cfg.name.split("__pilot_")[1], written, rsess.cfg.train.max_steps))
-        for phase in (1, 2):  # as train.run_training: a phase in which arms diverged ends the training
-            diverged = {spec.name: read_json(rsess.paths.arm_meta(seeds[0], spec.name)).get("diverged")
-                        for spec in rsess.cfg.arms if spec.phase == phase}
-            diverged = {name: d for name, d in diverged.items() if d is not None}
-            if diverged:
-                for spec in rsess.cfg.arms:  # the later phase was never trained
-                    if spec.phase > phase:
-                        rsess.paths.arm_meta(seeds[0], spec.name).unlink(missing_ok=True)
-                raise train.TrainingDiverged(seeds[0], phase, diverged)
         return {}
 
     monkeypatch.setattr(train, "run_training", fake_training)
@@ -221,7 +274,11 @@ def test_roles_of_the_pilot_and_configs_without_a_pilot_of_their_own(tmp_path):
     cfg = _cfg()
     roles = pilot._roles(cfg)
     assert {k: (v.name if isinstance(v, ArmSpec) else v) for k, v in roles.items()} == {
-        "cap": "A1", "budget": "A2", "linear": "LIN", "path": "A4r2", "capacity": "K2", "path_rank": 2}
+        "cap": "A1", "budget": "A2", "linear": "LIN", "path": "A4r2", "capacity": "K2", "path_rank": 2,
+        "alt_cap": None, "alt_budget": None}
+    alt = _cfg(arms=ALT_ARMS, design=ALT)
+    assert {k: v.name for k, v in pilot._roles(alt).items() if k.startswith("alt_")} == {"alt_cap": "A1c5",
+                                                                                         "alt_budget": "A2c5"}
     # the largest rank with both a path arm and a capacity control
     arms = tiny_arms() + [ArmSpec(name="A4r1", rate_cap=0.2, static_bias=True, dense_rank=1),
                           ArmSpec(name="K4", rate_cap=0.2, extra_neurons=5)]
@@ -263,7 +320,11 @@ def test_interior_choice_two_rounds_and_the_file(tmp_path, monkeypatch):
     assert doc["basis_sha256"] == {"exp__pilot_s1": _basis_sha(0), "exp__pilot_s2": _basis_sha(0)}
     assert doc["eval"] == {"cap": {"KA": 0.2, "KN": 0.01}, "linear": {"KA": 0.001, "KN": 0.0001}, "linear_full": None}
     assert doc["roles"] == {"cap": "A1", "budget": "A2", "linear": "LIN", "path": "A4r2", "capacity": "K2",
-                            "path_rank": 2, "rule6": True}
+                            "path_rank": 2, "alt_cap": None, "alt_budget": None, "rule6": True}
+    # no 5 % pair in this design, and a setting held in every family: none of the new entries
+    assert {k: doc[k] for k in ("alt_cap", "alt_budget", "cap_nearest", "alt_cap_nearest")} == dict.fromkeys(
+        ("alt_cap", "alt_budget", "cap_nearest", "alt_cap_nearest"))
+    assert doc["choices"]["alt_cap"] is None and doc["choices"]["alt_budget"] is None
     stamp = {k: v for k, v in sess.stamp().items() if k != "provenance"}
     assert {k: doc[k] for k in stamp} == stamp
     # one record per trained arm, with the numbers the gates read
@@ -343,17 +404,156 @@ def test_the_linear_control_and_the_budget_arm_are_extended_on_their_own(tmp_pat
 
 
 def test_no_cap_setting_holds_gives_a_file_with_the_blocker(tmp_path, monkeypatch):
+    """Rule 4: the cap holds at no setting of the base grid, and every setting misses it alike (one
+    dense neuron per side): the grid is extended once towards the setting that misses least, the
+    tie (0.3, 100) (the smaller factor, then the larger coefficient), a corner -- the column 0.1, the
+    row 1000 and the new corner run in s1x.  The cap holds there neither: no choice, the blocker of
+    rule 5, and ``cap_nearest`` is the next-best setting over the extended grid, (0.1, 1000) by the
+    same tie-break, on its edge.  No budget to take: no stage 2, no rule 6."""
     rounds = _mock(monkeypatch, World(cap_holds=lambda lr, c: False))
     sess = _bare_session(tmp_path, _cfg())
     doc = pilot.pilot_on_session(sess)
-    assert [tag for tag, _, _ in rounds] == ["s1"]  # no budget to take: no stage 2, no rule 6
+    corner = _grid("cap", (0.1,), (1, 10, 100)) + _grid("cap", (0.3, 1, 3), (1000,)) + ["cap_l0p1_c1000"]
+    assert [(tag, names) for tag, names, _ in rounds] == [
+        ("s1", _grid("cap", (0.3, 1, 3), (1, 10, 100)) + _grid("lin", (0.3, 1, 3))), ("s1x", corner)]
     assert doc["cap"] is None and doc["budget"] is None and doc["linear"]["arm"] == "lin_l1"
+    assert doc["cap_nearest"] == {"lr_factor": 0.1, "coef": 1000.0, "experiment": "exp__pilot_s1x",
+                                  "arm": "cap_l0p1_c1000", "at_edge": True, "extended": True}
+    assert doc["alt_cap_nearest"] is None and doc["alt_cap"] is None
+    assert doc["choices"]["cap"] == {"final": True, "at_edge": False, "eligible": 0, "outside_grid": [],
+                                     "extended": True}
     assert doc["gate"] == {"blockers": [NO_CAP], "pending": [], "needs_full_lin": False, "clear": False}
     assert doc["complete"] is True and doc["eval"] == {"cap": None, "linear": None, "linear_full": None}
     assert doc["roles"]["rule6"] is False
-    assert sess.paths.pilot_choice_json.exists()
-    assert pilot.format_table(doc).splitlines()[-2:] == [LEGEND, f"Blocker: {NO_CAP}"]
-    assert doc["basis_sha256"] == {"exp__pilot_s1": _basis_sha(0)}  # one round, nothing to compare
+    assert read_json(sess.paths.pilot_choice_json) == doc
+    # the arms of the file give the same next-best setting (collect recomputes it)
+    again = gates.choose_setting([a for a in doc["arms"] if a["family"] == "cap"], holds=gates.cap_holds,
+                                 nearness=gates.cap_nearness)
+    assert again["chosen"] is None and again["final"] is True and again["nearest"]["arm"] == "cap_l0p1_c1000"
+    table = pilot.format_table(doc)
+    assert [line.split()[-3:] for line in table.splitlines() if "  <- " in line] == [
+        ["exp__pilot_s1/lin_l1", "<-", "gewählt"], ["exp__pilot_s1x/cap_l0p1_c1000", "<-", "nächstbeste"]]
+    assert table.splitlines()[-2:] == [LEGEND, f"Blocker: {NO_CAP}"]
+    assert doc["basis_sha256"] == {"exp__pilot_s1": _basis_sha(0), "exp__pilot_s1x": _basis_sha(0)}
+
+
+def test_without_a_held_setting_the_extension_follows_the_setting_that_misses_least(tmp_path, monkeypatch):
+    """Rule 4 ("in Richtung der Einstellung erweitert, bei der der Deckel am wenigsten verfehlt wird: die
+    wenigsten dichten Neuronen, bei Gleichstand der kleinste größere der beiden Anteile über dem
+    1,15-Fachen des Deckels"): every setting has a dense neuron per side except (3, 1), which has none
+    and 2 % above 1.15 x cap -- it misses least although its objective is the worst.  It lies in a
+    corner: the column of the factor 10, the row of the coefficient 0.1 and the corner (10, 0.1) run.
+    There (10, 1) misses less still (1.5 %): it is the next-best setting.  If (10, 10) of the extension
+    holds, it is chosen instead."""
+    def miss(lr, c):
+        return {(3.0, 1.0): (0, 0.02), (10.0, 1.0): (0, 0.015)}.get((lr, c), (1, 0.0))
+
+    world = World(cap_miss=miss, cap=lambda lr, c: 9.0 if (lr, c) == (3.0, 1.0) else 1.0 + _lg(lr) ** 2)
+    rounds = _mock(monkeypatch, world)
+    doc = pilot.pilot_on_session(_bare_session(tmp_path, _cfg()))
+    assert rounds[1][:2] == ("s1x", _grid("cap", (10,), (1, 10, 100)) + _grid("cap", (0.3, 1, 3), (0.1,))
+                             + ["cap_l10_c0p1"])
+    assert doc["cap"] is None and doc["gate"]["blockers"] == [NO_CAP]
+    assert doc["cap_nearest"] == {"lr_factor": 10.0, "coef": 1.0, "experiment": "exp__pilot_s1x", "arm": "cap_l10_c1",
+                                  "at_edge": True, "extended": True}
+    by_arm = {e["arm"]: e for e in doc["arms"]}
+    assert by_arm["cap_l3_c1"]["n_dense"] == [0, 0] and by_arm["cap_l3_c1"]["frac_over"] == [0.02, 0.02]
+    assert by_arm["cap_l3_c1"]["holds"] is False
+    # a setting of the extension holds: it is chosen, the next-best setting is gone, stage 2 runs
+    world = World(cap_miss=lambda lr, c: (0, 0.0) if (lr, c) == (10.0, 10.0) else miss(lr, c))
+    rounds = _mock(monkeypatch, world)
+    doc = pilot.pilot_on_session(_bare_session(tmp_path / "b", _cfg()))
+    assert doc["cap"] == {"lr_factor": 10.0, "coef": 10.0, "experiment": "exp__pilot_s1x", "arm": "cap_l10_c10",
+                          "at_edge": True, "extended": True}
+    assert doc["cap_nearest"] is None and doc["gate"]["clear"] is True
+    assert [tag for tag, _, _ in rounds] == ["s1", "s1x", "s2"]
+
+
+def _assert_recomputed(doc: dict) -> None:
+    """Every family of ``doc`` (``pilot_choice.json`` as read back) recomputed from the arms of the
+    file with the rule of its family (``gates.choose_family``) is the file's: the chosen setting,
+    for a cap family the next-best setting, and final, at the edge, eligible, outside the grid."""
+    pick = lambda a: None if a is None else (a["experiment"], a["arm"], a["lr_factor"], a.get("coef"))  # noqa: E731
+    families = [family for family in gates.PILOT_FAMILIES if doc["choices"][family] is not None]
+    assert families == [family for family in gates.PILOT_FAMILIES
+                        if any(a["family"] == family for a in doc["arms"])]
+    for family in families:
+        choice = gates.choose_family(family, [a for a in doc["arms"] if a["family"] == family])
+        assert pick(choice["chosen"]) == pick(doc[family]), family
+        if family in ("cap", "alt_cap"):
+            nearest = choice["nearest"] if choice["chosen"] is None and choice["final"] else None
+            assert pick(nearest) == pick(doc[f"{family}_nearest"]), family
+        summary = doc["choices"][family]
+        assert (choice["final"], choice["at_edge"], choice["eligible"], choice["outside_grid"]) == (
+            summary["final"], summary["at_edge"], summary["eligible"], summary["outside_grid"]), family
+
+
+def test_a_choice_held_only_in_the_fallback_extension_is_recomputed_from_the_file_by_its_rule(tmp_path, monkeypatch):
+    """Rule 4: nothing holds on the base grid of either cap.  The 7 % cap misses least at (3, 10)
+    (no dense neuron, 2 % above 1.15 x cap), on the edge: the column 10 runs, and the cap holds at
+    (10, 10) there.  The 5 % cap misses least at (0.3, 1), a corner: the column 0.1, the row 0.1
+    and the corner (0.1, 0.1) run, and the 5 % cap holds at (0.3, 0.1).  Both are chosen from s1x,
+    the budget arms take their budgets there.  Recomputed from the arms of the file with the rule
+    of each family, every choice is the pilot's; without the nearness of rule 4 (the rule of the
+    budget families) the arms of the extension lie outside the grid and nothing is chosen."""
+    world = World(cap_miss=lambda lr, c: {(10.0, 10.0): (0, 0.0), (3.0, 10.0): (0, 0.02)}.get((lr, c), (1, 0.0)),
+                  alt_cap_miss=lambda lr, c: {(0.3, 0.1): (0, 0.0), (0.3, 1.0): (0, 0.02)}.get((lr, c), (1, 0.0)))
+    rounds = _mock(monkeypatch, world)
+    sess = _bare_session(tmp_path, _cfg(arms=ALT_ARMS, design=ALT))
+    pilot.pilot_on_session(sess)
+    doc = read_json(sess.paths.pilot_choice_json)
+    assert [(tag, set(names)) for tag, names, _ in rounds[:2]] == [
+        ("s1", set(_grid("cap", (0.3, 1, 3), (1, 10, 100)) + _grid("c5cap", (0.3, 1, 3), (1, 10, 100))
+                   + _grid("lin", (0.3, 1, 3)))),
+        ("s1x", set(_grid("cap", (10,), (1, 10, 100)) + _grid("c5cap", (0.1,), (1, 10, 100))
+                    + _grid("c5cap", (0.3, 1, 3), (0.1,)) + ["c5cap_l0p1_c0p1"]))]
+    assert [tag for tag, _, _ in rounds] == ["s1", "s1x", "s2"]
+    assert doc["cap"] == {"lr_factor": 10.0, "coef": 10.0, "experiment": "exp__pilot_s1x", "arm": "cap_l10_c10",
+                          "at_edge": True, "extended": True}
+    assert doc["alt_cap"] == {"lr_factor": 0.3, "coef": 0.1, "experiment": "exp__pilot_s1x", "arm": "c5cap_l0p3_c0p1",
+                              "at_edge": True, "extended": True}
+    assert doc["cap_nearest"] is None and doc["alt_cap_nearest"] is None
+    for family in ("cap", "alt_cap"):
+        assert doc["choices"][family] == {"final": True, "at_edge": True, "eligible": 1, "outside_grid": [],
+                                          "extended": True}
+    s2 = {a["name"]: a for a in _round_cfg(tmp_path, "exp__pilot_s2")["arms"]}
+    assert {a["budget_from"] for n, a in s2.items() if n.startswith("bud_")} == {"exp__pilot_s1x:cap_l10_c10"}
+    assert {a["budget_from"] for n, a in s2.items() if n.startswith("c5bud_")} == {"exp__pilot_s1x:c5cap_l0p3_c0p1"}
+    assert (s2["path2"]["lr_scale"], s2["path2"]["cap_coef"]) == (10.0, 10.0)
+    assert doc["gate"] == {"blockers": [], "pending": [], "needs_full_lin": False, "clear": True}
+    _assert_recomputed(doc)
+    for family, extension in (("cap", [(10.0, 1.0), (10.0, 10.0), (10.0, 100.0)]),
+                              ("alt_cap", [(0.1, 1.0), (0.1, 10.0), (0.1, 100.0), (0.3, 0.1), (1.0, 0.1), (3.0, 0.1),
+                                           (0.1, 0.1)])):
+        plain = gates.choose_setting([a for a in doc["arms"] if a["family"] == family], holds=gates.cap_holds)
+        assert plain["chosen"] is None and plain["nearest"] is None and plain["eligible"] == 0
+        assert sorted((s["lr_factor"], s["coef"]) for s in plain["outside_grid"]) == sorted(extension)
+
+
+def test_the_next_best_settings_are_recomputed_from_the_file_by_their_rule(tmp_path, monkeypatch):
+    """Rule 4: neither cap holds anywhere.  The 7 % cap misses least at (1, 10), inside: no
+    extension, ``cap_nearest`` (1, 10).  The 5 % cap misses least at (3, 100), a corner: the
+    column 10, the row 1000 and the corner (10, 1000) run, miss more, and ``alt_cap_nearest``
+    stays (3, 100), now inside the extended grid.  Both recompute from the file by the rule of
+    their family; without the nearness there is no next-best setting at all."""
+    world = World(cap_miss=lambda lr, c: (0, 0.02) if (lr, c) == (1.0, 10.0) else (1, 0.0),
+                  alt_cap_miss=lambda lr, c: (0, 0.02) if (lr, c) == (3.0, 100.0) else (1, 0.0))
+    rounds = _mock(monkeypatch, world)
+    sess = _bare_session(tmp_path, _cfg(arms=ALT_ARMS, design=ALT))
+    pilot.pilot_on_session(sess)
+    doc = read_json(sess.paths.pilot_choice_json)
+    assert [(tag, set(names)) for tag, names, _ in rounds][1:] == [
+        ("s1x", set(_grid("c5cap", (10,), (1, 10, 100)) + _grid("c5cap", (0.3, 1, 3), (1000,)) + ["c5cap_l10_c1000"]))]
+    assert doc["cap"] is None and doc["alt_cap"] is None and doc["budget"] is None and doc["alt_budget"] is None
+    assert doc["cap_nearest"] == {"lr_factor": 1.0, "coef": 10.0, "experiment": "exp__pilot_s1", "arm": "cap_l1_c10",
+                                  "at_edge": False, "extended": False}
+    assert doc["alt_cap_nearest"] == {"lr_factor": 3.0, "coef": 100.0, "experiment": "exp__pilot_s1",
+                                      "arm": "c5cap_l3_c100", "at_edge": False, "extended": True}
+    assert doc["gate"]["blockers"] == [NO_CAP, NO_ALT_CAP]
+    _assert_recomputed(doc)
+    for family in ("cap", "alt_cap"):
+        plain = gates.choose_setting([a for a in doc["arms"] if a["family"] == family], holds=gates.cap_holds)
+        assert plain["chosen"] is None and plain["nearest"] is None
 
 
 def test_blockers_of_rule_5(tmp_path, monkeypatch):
@@ -487,7 +687,7 @@ def test_a_design_with_the_cap_role_only_applies_rules_1_and_4(tmp_path, monkeyp
     assert doc["cap"]["arm"] == "cap_l1_c10" and doc["budget"] is None and doc["linear"] is None
     assert doc["gate"] == {"blockers": [], "pending": [], "needs_full_lin": False, "clear": True}
     assert doc["roles"] == {"cap": "A1", "budget": None, "linear": None, "path": None, "capacity": None,
-                            "path_rank": None, "rule6": False}
+                            "path_rank": None, "alt_cap": None, "alt_budget": None, "rule6": False}
     assert doc["choices"]["budget"] is None and doc["choices"]["linear"] is None
 
 
@@ -548,68 +748,373 @@ def test_a_setting_without_objective_or_measurement_writes_no_file(tmp_path, mon
     assert not sess.paths.pilot_choice_json.exists()
 
 
-def test_a_diverged_setting_leaves_every_other_number_for_the_decision(tmp_path, monkeypatch):
-    """A setting whose training diverges (train.TrainingDiverged: the other arms of its round are
-    trained to the end) has no objective.  By rule 4 it has not delivered and no choice is
-    final: the pilot stops after the round, writes no file, and its message holds the table of
-    every arm of the round with its objective, the diverged setting marked -- the numbers the
-    decision is made with.  A rerun ends the same way without training anything again."""
-    world = World(diverges={"cap_l3_c100": 20})
-    rounds = _mock(monkeypatch, world)
+def _without_provenance(doc: dict) -> dict:
+    """The choice without its ``provenance`` (which records the time of the call)."""
+    return {k: v for k, v in doc.items() if k != "provenance"}
+
+
+def test_a_diverged_setting_has_delivered_and_the_pilot_goes_on(tmp_path, monkeypatch):
+    """Rule 4: "Divergiert eine Einstellung ..., hat sie geliefert: Ihr Deckel oder ihre
+    Budget-Parität hält nicht, und ihr Trainingsziel zählt nicht."  The setting with the smallest
+    objective, (1, 10), diverges at step 20 (the training records it in its meta.json and goes on):
+    its record has objective NaN, holds false and the divergence.  The choice is the best setting
+    that ran, (3, 10) (1 + lg(3)^2 = 1.228 against 1 + lg(0.3)^2 = 1.274 at (0.3, 10)), on the
+    edge: the column of the factor 10 runs (its best, (10, 10), is 2), and the choice stays,
+    inside the extended grid.  The pilot runs to the end and writes the choice (the objective of
+    the diverged arm as "NaN", the encoding of ``write_json``); a rerun trains nothing again and
+    writes the same choice."""
+    rounds = _mock(monkeypatch, World(diverges={"cap_l1_c10": 20}))
     sess = _bare_session(tmp_path, _cfg())
-    for attempt in range(2):
-        with pytest.raises(RuntimeError) as info:
-            pilot.pilot_on_session(sess)
-        text = str(info.value)
-        assert re.search(r"the settings \[\{'lr_factor': 3.0, 'coef': 100.0\}\] of family 'cap' have no finite "
-                         r"held-out objective after the rounds \['exp__pilot_s1'\] \(diverged: "
-                         r"exp__pilot_s1/cap_l3_c100 at step 20\); by rule 4.*this needs a decision", text, re.S)
-        rows = {re.search(r"exp__pilot_s1/(\S+)", line).group(1): line.split()
-                for line in text.splitlines() if "exp__pilot_s1/" in line}
-        assert sorted(rows) == sorted(_grid("cap", gates.GRID_LR, gates.GRID_COEF) + _grid("lin", gates.GRID_LR))
-        for name, cols in rows.items():  # family, lr factor, coefficient, objective, holds, arm
-            if name == "cap_l3_c100":
-                assert cols[3:5] == ["NaN", "-"] and cols[-4:] == ["(divergiert", "bei", "Schritt", "20)"]
-            else:
-                lr = float(name.split("_l")[1].split("_")[0].replace("p", "."))
-                want = world.cap(lr, float(name.split("_c")[1])) if name.startswith("cap_") else world.linear(lr)
-                assert cols[3] == f"{want:.4g}" and len(cols) == 6, cols
-        assert "Ausstehend: 1 Einstellung(en) ohne Trainingsziel (Deckel)" in text
-        assert not sess.paths.pilot_choice_json.exists()
-        assert [tag for tag, _, _ in rounds] == ["s1"] * (attempt + 1)  # no later round
-    assert rounds[1][1] == []  # the rerun trained nothing
+    doc = pilot.pilot_on_session(sess)
+    assert [(tag, names) for tag, names, _ in rounds] == [
+        ("s1", _grid("cap", (0.3, 1, 3), (1, 10, 100)) + _grid("lin", (0.3, 1, 3))),
+        ("s1x", _grid("cap", (10,), (1, 10, 100))),
+        ("s2", _grid("bud", (0.3, 1, 3), (1, 10, 100)) + ["path2", "kap2"])]
+    by_arm = {e["arm"]: e for e in doc["arms"]}
+    diverged = by_arm["cap_l1_c10"]
+    assert diverged["objective"] == "NaN" and diverged["holds"] is False and diverged["steps"] == 20
+    assert diverged["diverged"] == {"step": 20, "error": "arm cap_l1_c10, step 20: non-finite loss (simulated)"}
+    assert doc["cap"] == {"lr_factor": 3.0, "coef": 10.0, "experiment": "exp__pilot_s1", "arm": "cap_l3_c10",
+                          "at_edge": False, "extended": True}
+    assert doc["choices"]["cap"] == {"final": True, "at_edge": False, "eligible": 11, "outside_grid": [],
+                                     "extended": True}
+    assert doc["gate"] == {"blockers": [], "pending": [], "needs_full_lin": False, "clear": True}
+    assert _without_provenance(read_json(sess.paths.pilot_choice_json)) == _without_provenance(doc)
+    # the arms as the file holds them (objective "NaN") give the same choice (collect recomputes it)
+    again = gates.choose_setting([a for a in doc["arms"] if a["family"] == "cap"], holds=gates.cap_holds,
+                                 nearness=gates.cap_nearness)
+    assert again["chosen"]["arm"] == "cap_l3_c10" and again["final"] is True and again["eligible"] == 11
+    assert {a["budget_from"] for a in _round_cfg(tmp_path, "exp__pilot_s2")["arms"] if a["name"].startswith("bud_")} \
+        == {"exp__pilot_s1:cap_l3_c10"}
+    row = next(line for line in pilot.format_table(doc).splitlines() if "/cap_l1_c10" in line)
+    assert row.split()[3:5] == ["NaN", "nein"] and row.endswith("exp__pilot_s1/cap_l1_c10  (divergiert bei Schritt 20)")
+    del rounds[:]
+    again = pilot.pilot_on_session(sess)
+    assert [names for _, names, _ in rounds] == [[], [], []]   # nothing trained again
+    assert _without_provenance(again) == _without_provenance(doc)
 
 
-def test_a_diverged_path_arm_leaves_the_budget_arms_of_its_round_untrained(tmp_path, monkeypatch):
-    """In round s2 the path arm and the capacity control are phase 1, the budget arms phase 2: a
-    divergence of the path arm ends the round's training before the budget arms.  The pilot
-    records them as not trained (no objective, rule 4) and stops with the table, instead of
-    failing on their missing meta files."""
-    world = World(diverges={"path2": 2})
-    rounds = _mock(monkeypatch, world)
+def test_a_budget_arm_that_was_not_trained_has_delivered_and_does_not_hold(tmp_path, monkeypatch):
+    """Rule 4, "oder wird sie wegen einer Divergenz nicht trainiert": the training records an arm it
+    did not train (its budget source did not run) with ``not_trained``.  Its setting has delivered
+    and does not hold; the budget choice is the best one that ran, (3, 10) (2.228 against 2.273 at
+    (0.3, 10)), on the edge: the column of the factor 10 runs in s2x and the choice stays."""
+    reason = "budget source exp__pilot_s1:cap_l1_c10 diverged (simulated)"
+    rounds = _mock(monkeypatch, World(not_trained={"bud_l1_c10": reason}))
+    doc = pilot.pilot_on_session(_bare_session(tmp_path, _cfg()))
+    assert [tag for tag, _, _ in rounds] == ["s1", "s2", "s2x"]
+    record = next(e for e in doc["arms"] if e["arm"] == "bud_l1_c10")
+    assert record["objective"] == "NaN" and record["holds"] is False and record["steps"] == 0
+    assert record["not_trained"] == {"reason": reason} and "active_ratio_stream" not in record
+    assert doc["budget"] == {"lr_factor": 3.0, "coef": 10.0, "experiment": "exp__pilot_s2", "arm": "bud_l3_c10",
+                             "at_edge": False, "extended": True}
+    assert doc["gate"]["clear"] is True
+    row = next(line for line in pilot.format_table(doc).splitlines() if "/bud_l1_c10" in line)
+    assert row.split()[3:5] == ["NaN", "nein"] and row.endswith("(nicht trainiert)")
+
+
+@pytest.mark.parametrize("not_trained", [{"reason": 7}, {"reason": None}, {"step": 3}, True, "divergence"],
+                         ids=["number", "null", "no reason", "true", "text"])
+def test_a_not_trained_record_without_the_text_of_its_reason_is_refused(tmp_path, monkeypatch, not_trained):
+    """The training records an arm it did not train as ``not_trained: {"reason": <text>}``
+    (docs W3b, interface 2); any other form is not read as a setting that delivered: the pilot
+    stops with the arm's meta.json, before it writes a choice."""
+    world = World()
+    real = world.meta
+
+    def meta(rsess, spec):
+        out = real(rsess, spec)
+        if spec.name == "bud_l1_c10":
+            out.update(steps=0, heldout_loss=math.nan, heldout_rates=None, not_trained=not_trained)
+        return out
+
+    world.meta = meta
+    _mock(monkeypatch, world)
     sess = _bare_session(tmp_path, _cfg())
-    with pytest.raises(RuntimeError) as info:
-        pilot.pilot_on_session(sess)
-    text = str(info.value)
-    assert re.search(r"of family 'budget' have no finite held-out objective after the rounds \['exp__pilot_s1', "
-                     r"'exp__pilot_s2'\] \(diverged: exp__pilot_s2/path2 at step 2\)", text)
-    rows = {re.search(r"exp__pilot_s2/(\S+)", line).group(1): line for line in text.splitlines()
-            if "exp__pilot_s2/" in line}
-    assert rows["path2"].endswith("(divergiert bei Schritt 2)") and not rows["kap2"].endswith(")")
-    budget = _grid("bud", gates.GRID_LR, gates.GRID_COEF)
-    assert all(rows[name].endswith("(nicht trainiert)") and rows[name].split()[3] == "NaN" for name in budget)
-    assert [tag for tag, _, _ in rounds] == ["s1", "s2"] and not sess.paths.pilot_choice_json.exists()
-
-
-def test_a_diverged_round_is_a_decision_not_a_choice(tmp_path, monkeypatch):
-    def diverging(rsess, **kw):
-        raise FloatingPointError("arm cap_l3_c1: loss is not finite at step 2")
-
-    monkeypatch.setattr(train, "run_training", diverging)
-    sess = _bare_session(tmp_path, _cfg())
-    with pytest.raises(RuntimeError, match=r"pilot round exp__pilot_s1: arm cap_l3_c1: loss is not finite.*decision"):
+    with pytest.raises(RuntimeError, match=r"bud_l1_c10.*meta\.json: not_trained is .*, not \{\"reason\": <text>\}"):
         pilot.pilot_on_session(sess)
     assert not sess.paths.pilot_choice_json.exists()
+
+
+def test_a_diverged_path_arm_is_a_blocker_and_the_budget_arms_of_its_round_are_trained(tmp_path, monkeypatch):
+    """In round s2 the path arm and the capacity control are phase 1, the budget arms phase 2; the
+    path arm diverges.  The training goes on to phase 2 (the budget arms take their budget from the
+    chosen cap arm of s1, which ran), so the budget choice stands.  Rule 5 compares the path arm's
+    objective with the cap arm's; a diverged arm has none and is not trained again (section 12), so
+    the gate gets a blocker instead of an item that would stay pending for ever."""
+    rounds = _mock(monkeypatch, World(diverges={"path2": 2}))
+    sess = _bare_session(tmp_path, _cfg())
+    doc = pilot.pilot_on_session(sess)
+    assert [tag for tag, _, _ in rounds] == ["s1", "s2"]
+    by_arm = {e["arm"]: e for e in doc["arms"]}
+    assert by_arm["path2"]["diverged"]["step"] == 2 and by_arm["path2"]["holds"] is False
+    assert by_arm["path2"]["objective"] == "NaN" and by_arm["kap2"]["objective"] == pytest.approx(1.02)
+    assert doc["budget"]["arm"] == "bud_l1_c10"
+    assert all(e["holds"] is True for e in doc["arms"] if e["family"] == "budget")
+    assert doc["gate"] == {"blockers": [PATH_DIVERGED], "pending": [], "needs_full_lin": False, "clear": False}
+    assert sess.paths.pilot_choice_json.exists()
+    lines = pilot.format_table(doc).splitlines()
+    assert next(line for line in lines if "/path2" in line).endswith("(divergiert bei Schritt 2)")
+    assert lines[-1] == f"Blocker: {PATH_DIVERGED}"
+
+
+@pytest.mark.parametrize("diverges, blockers", [({"kap2": 1}, [CAPACITY_DIVERGED]),
+                                                ({"path2": 2, "kap2": 1}, [PATH_DIVERGED, CAPACITY_DIVERGED])],
+                         ids=["capacity control", "path arm and capacity control"])
+def test_a_diverged_capacity_control_is_a_blocker_of_its_own(tmp_path, monkeypatch, diverges, blockers):
+    """Rule 5 compares the capacity control's objective with the cap arm's as it does the path
+    arm's; a capacity control that diverged has none and is not trained again (section 12): the
+    gate names it, "Die Kapazitätskontrolle ist divergiert.", not the path arm, and the budget
+    choice of the same round stands."""
+    rounds = _mock(monkeypatch, World(diverges=diverges))
+    doc = pilot.pilot_on_session(_bare_session(tmp_path, _cfg()))
+    assert [tag for tag, _, _ in rounds] == ["s1", "s2"]
+    by_arm = {e["arm"]: e for e in doc["arms"]}
+    assert by_arm["kap2"]["diverged"]["step"] == 1 and by_arm["kap2"]["objective"] == "NaN"
+    assert by_arm["kap2"]["holds"] is False
+    if "path2" not in diverges:
+        assert by_arm["path2"]["objective"] == pytest.approx(1.01)
+    assert doc["budget"]["arm"] == "bud_l1_c10"
+    assert doc["gate"] == {"blockers": blockers, "pending": [], "needs_full_lin": False, "clear": False}
+    assert pilot.format_table(doc).splitlines()[-len(blockers):] == [f"Blocker: {b}" for b in blockers]
+
+
+def test_rule_6_a_diverged_full_linear_run_is_a_blocker(tmp_path, monkeypatch):
+    """Rule 6: "Verfehlt auch er die Schwelle ... oder divergiert er, startet das Hauptraster nicht
+    ohne Rückfrage."  The short linear control misses 10 % of the cap arm's KL, the full run
+    (round lin) diverges: a blocker, the choice is written."""
+    world = World(kl_lin={"KA": 0.03, "KN": 0.0001}, diverges={"lin/lin_l1": 7})
+    rounds = _mock(monkeypatch, world)
+    cfg = _cfg()
+    sess = _bare_session(tmp_path, cfg)
+    doc = pilot.pilot_on_session(sess)
+    assert rounds[-1] == ("lin", ["lin_l1"], cfg.train.max_steps)
+    full = doc["arms"][-1]
+    assert (full["family"], full["experiment"], full["diverged"]["step"]) == ("linear_full", "exp__pilot_lin", 7)
+    assert doc["linear"]["arm"] == "lin_l1" and doc["eval"]["linear_full"] is None
+    assert doc["gate"] == {"blockers": [FULL_LIN_DIVERGED], "pending": [], "needs_full_lin": True, "clear": False}
+    assert sess.paths.pilot_choice_json.exists()
+
+
+def test_a_linear_control_diverged_at_every_factor_is_a_blocker(tmp_path, monkeypatch):
+    """Rule 6 needs the chosen linear control; when it diverged at every factor there is none, and
+    the rule is not left out silently (as for a design without linear control): a blocker."""
+    rounds = _mock(monkeypatch, World(diverges={"lin_l0p3": 5, "lin_l1": 5, "lin_l3": 5}))
+    doc = pilot.pilot_on_session(_bare_session(tmp_path, _cfg()))
+    assert [tag for tag, _, _ in rounds] == ["s1", "s2"]          # no extension of the linear control
+    assert doc["linear"] is None and doc["choices"]["linear"]["final"] is True
+    assert doc["choices"]["linear"]["eligible"] == 0 and doc["cap"]["arm"] == "cap_l1_c10"
+    assert doc["roles"]["rule6"] is False and doc["eval"] == {"cap": None, "linear": None, "linear_full": None}
+    assert doc["gate"] == {"blockers": [LIN_DIVERGED], "pending": [], "needs_full_lin": False, "clear": False}
+
+
+def test_an_error_of_the_training_stops_the_pilot_as_it_is(tmp_path, monkeypatch):
+    """The training records a divergence in the arm's meta.json and returns; what it raises is an
+    error, which stops the pilot unchanged before it writes anything."""
+    def failing(rsess, **kw):
+        raise FloatingPointError("arm cap_l3_c1: loss is not finite at step 2")
+
+    monkeypatch.setattr(train, "run_training", failing)
+    sess = _bare_session(tmp_path, _cfg())
+    with pytest.raises(FloatingPointError, match=r"arm cap_l3_c1: loss is not finite at step 2"):
+        pilot.pilot_on_session(sess)
+    assert not sess.paths.pilot_choice_json.exists()
+
+
+def test_an_arm_without_its_record_or_a_budget_source_without_weights_stops_the_pilot(tmp_path, monkeypatch):
+    """Never a silent gap: an arm of a round without ``meta.json`` after its training, and a chosen
+    cap arm without weight file before stage 2 (its budget arms would not be trained, and only an
+    arm not trained because of a divergence has delivered), stop the pilot with ``RuntimeError``
+    before it writes a choice."""
+    rounds = _mock(monkeypatch, World())
+    mocked = train.run_training
+
+    def losing(rsess, **kw):
+        out = mocked(rsess, **kw)
+        rsess.paths.arm_meta(100, "cap_l3_c100").unlink(missing_ok=True)
+        return out
+
+    monkeypatch.setattr(train, "run_training", losing)
+    sess = _bare_session(tmp_path, _cfg())
+    with pytest.raises(RuntimeError, match=r"cap_l3_c100/meta.json is missing after the training of round "
+                                           r"exp__pilot_s1: train.run_training records every arm"):
+        pilot.pilot_on_session(sess)
+    assert not sess.paths.pilot_choice_json.exists()
+
+    def no_weights(rsess, **kw):
+        out = mocked(rsess, **kw)
+        rsess.paths.weights(100, "cap_l1_c10").unlink(missing_ok=True)
+        return out
+
+    monkeypatch.setattr(train, "run_training", no_weights)
+    del rounds[:]
+    sess = _bare_session(tmp_path / "b", _cfg())
+    with pytest.raises(RuntimeError, match=r"the chosen cap arm exp__pilot_s1/cap_l1_c10 has no weight file"):
+        pilot.pilot_on_session(sess)
+    assert [tag for tag, _, _ in rounds] == ["s1"] and not sess.paths.pilot_choice_json.exists()
+
+
+# ---------------------------------------------------------------------------- the 5 % pair
+def test_the_5_percent_pair_has_its_own_rounds_families_and_choices(tmp_path, monkeypatch):
+    """Section 10: "Stufe 1: je Einstellung ein Arm mit Pro-Neuron-Deckel 7 % und einer mit Deckel
+    5 %"; "Stufe 2: je Einstellung ein Budget-Arm, der sein Budget von dem nach Regel 1 gewählten
+    Deckel-Arm nimmt, und einer, der es von dem für 5 % gewählten Deckel-Arm nimmt"; "Jede Familie
+    ... wird für sich erweitert".  The 5 % cap is best at (0.3, 10), on the edge: only its column
+    0.1 runs in s1x (the 7 % cap and the linear control are best inside); the choice stays.  The
+    5 % budget arms take the budget of c5cap_l0p3_c10."""
+    world = World(alt_cap=lambda lr, c: 1.0 + (_lg(lr) - _lg(0.3)) ** 2 + (_lg(c) - 1.0) ** 2)
+    rounds = _mock(monkeypatch, world)
+    sess = _bare_session(tmp_path, _cfg(arms=ALT_ARMS, design=ALT))
+    doc = pilot.pilot_on_session(sess)
+    assert [(tag, names) for tag, names, _ in rounds] == [
+        ("s1", _grid("cap", (0.3, 1, 3), (1, 10, 100)) + _grid("c5cap", (0.3, 1, 3), (1, 10, 100))
+         + _grid("lin", (0.3, 1, 3))),
+        ("s1x", _grid("c5cap", (0.1,), (1, 10, 100))),
+        ("s2", _grid("bud", (0.3, 1, 3), (1, 10, 100)) + ["path2", "kap2"] + _grid("c5bud", (0.3, 1, 3), (1, 10, 100)))]
+    s1 = {a["name"]: a for a in _round_cfg(tmp_path, "exp__pilot_s1")["arms"]}
+    s2 = {a["name"]: a for a in _round_cfg(tmp_path, "exp__pilot_s2")["arms"]}
+    assert {(a["rate_cap"], a["budget_from"]) for n, a in s1.items() if n.startswith("c5cap_")} == {(0.1, None)}
+    assert {a["budget_from"] for n, a in s2.items() if n.startswith("bud_")} == {"exp__pilot_s1:cap_l1_c10"}
+    assert {(a["rate_cap"], a["init_rate"], a["budget_from"]) for n, a in s2.items() if n.startswith("c5bud_")} == {
+        (None, 0.1, "exp__pilot_s1:c5cap_l0p3_c10")}
+    assert doc["alt_cap"] == {"lr_factor": 0.3, "coef": 10.0, "experiment": "exp__pilot_s1", "arm": "c5cap_l0p3_c10",
+                              "at_edge": False, "extended": True}
+    assert doc["alt_budget"] == {"lr_factor": 1.0, "coef": 10.0, "experiment": "exp__pilot_s2",
+                                 "arm": "c5bud_l1_c10", "at_edge": False, "extended": False}
+    assert (doc["cap"]["arm"], doc["cap"]["extended"], doc["budget"]["arm"]) == ("cap_l1_c10", False, "bud_l1_c10")
+    assert doc["cap_nearest"] is None and doc["alt_cap_nearest"] is None
+    assert (doc["roles"]["alt_cap"], doc["roles"]["alt_budget"]) == ("A1c5", "A2c5")
+    assert doc["choices"]["alt_cap"] == {"final": True, "at_edge": False, "eligible": 12, "outside_grid": [],
+                                         "extended": True}
+    assert doc["choices"]["alt_budget"] == {"final": True, "at_edge": False, "eligible": 9, "outside_grid": [],
+                                            "extended": False}
+    assert doc["gate"] == {"blockers": [], "pending": [], "needs_full_lin": False, "clear": True}
+    by_arm = {e["arm"]: e for e in doc["arms"]}
+    assert [by_arm[a]["family"] for a in ("c5cap_l0p1_c10", "c5bud_l3_c100")] == ["alt_cap", "alt_budget"]
+    assert by_arm["c5bud_l1_c10"]["active_ratio_stream"] == [1.0, 1.0]   # against the chosen 5 % cap arm
+    table = pilot.format_table(doc).splitlines()
+    chosen = [line for line in table if line.endswith("<- gewählt")]
+    assert [line.split()[-3] for line in chosen] == ["exp__pilot_s1/cap_l1_c10", "exp__pilot_s1/c5cap_l0p3_c10",
+                                                      "exp__pilot_s1/lin_l1", "exp__pilot_s2/bud_l1_c10",
+                                                      "exp__pilot_s2/c5bud_l1_c10"]
+    assert chosen[1].startswith("Deckel 5 % ") and chosen[4].startswith("Budget 5 % ")
+    assert table[-2:] == [LEGEND_ALT, "Gate: frei"]
+
+
+def test_no_5_percent_setting_holds_gives_its_blockers(tmp_path, monkeypatch):
+    """Rule 5: "wenn bei keiner Einstellung der Deckel (7 % oder 5 %) oder das Budget hält".  The 5 %
+    cap holds nowhere and misses least at (1, 10), inside: no extension, ``alt_cap_nearest`` (1, 10),
+    no 5 % budget arms in s2, the blocker of the 5 % cap.  Then the 5 % budget holds nowhere: its
+    blocker."""
+    world = World(alt_cap_miss=lambda lr, c: (0, 0.02) if (lr, c) == (1.0, 10.0) else (1, 0.0))
+    rounds = _mock(monkeypatch, world)
+    doc = pilot.pilot_on_session(_bare_session(tmp_path, _cfg(arms=ALT_ARMS, design=ALT)))
+    assert [tag for tag, _, _ in rounds] == ["s1", "s2"]
+    assert not any(name.startswith("c5bud_") for name in rounds[1][1])
+    assert doc["alt_cap"] is None and doc["alt_budget"] is None and doc["choices"]["alt_budget"] is None
+    assert doc["alt_cap_nearest"] == {"lr_factor": 1.0, "coef": 10.0, "experiment": "exp__pilot_s1",
+                                      "arm": "c5cap_l1_c10", "at_edge": False, "extended": False}
+    assert doc["cap"]["arm"] == "cap_l1_c10" and doc["cap_nearest"] is None
+    assert doc["gate"] == {"blockers": [NO_ALT_CAP], "pending": [], "needs_full_lin": False, "clear": False}
+    assert "c5cap_l1_c10  <- nächstbeste" in pilot.format_table(doc)
+    rounds = _mock(monkeypatch, World(alt_budget_holds=lambda lr, c: False))
+    doc = pilot.pilot_on_session(_bare_session(tmp_path / "b", _cfg(arms=ALT_ARMS, design=ALT)))
+    assert doc["alt_cap"]["arm"] == "c5cap_l1_c10" and doc["alt_budget"] is None
+    assert doc["choices"]["alt_budget"]["eligible"] == 0 and doc["budget"]["arm"] == "bud_l1_c10"
+    assert doc["gate"]["blockers"] == [NO_ALT_BUDGET]
+
+
+def test_the_5_percent_budget_arms_and_their_extension_take_and_are_measured_against_the_chosen_5_percent_cap_arm(
+        tmp_path, monkeypatch):
+    """Section 10, Stufe 2: the 5 % budget arms take their budget "von dem für 5 % gewählten
+    Deckel-Arm", and rule 2 measures their parity against it -- in s2 and in their extension s2x
+    (rule 4).  The 5 % cap is chosen at (0.3, 10) (s1; its column 0.1 runs in s1x and is worse) and
+    runs at the mean rate 0.035 + 0.002 lg 0.3 + 0.0003 = 0.03425; the 7 % cap at (1, 10) at 0.05.  The
+    5 % budget is best at (3, 100) on the base grid, a corner: the column 10, the row 1000 and the
+    corner (10, 1000) run in s2x, and (10, 1000) is chosen there.  Every 5 % budget arm runs at its
+    source's rate, so against c5cap_l0p3_c10 its active ratio is exactly 1 per side (against the
+    7 % cap arm it would be 0.68 and none would hold)."""
+    world = World(alt_cap=lambda lr, c: 1.0 + (_lg(lr) - _lg(0.3)) ** 2 + (_lg(c) - 1.0) ** 2,
+                  alt_budget=lambda lr, c: 2.5 + (_lg(lr) - 1.0) ** 2 + (_lg(c) - 3.0) ** 2)
+    rounds = _mock(monkeypatch, world)
+    doc = pilot.pilot_on_session(_bare_session(tmp_path, _cfg(arms=ALT_ARMS, design=ALT)))
+    extension = _grid("c5bud", (10,), (1, 10, 100)) + _grid("c5bud", (0.3, 1, 3), (1000,)) + ["c5bud_l10_c1000"]
+    assert [tag for tag, _, _ in rounds] == ["s1", "s1x", "s2", "s2x"]
+    assert set(rounds[3][1]) == set(extension)
+    source = "exp__pilot_s1:c5cap_l0p3_c10"
+    for tag in ("s2", "s2x"):
+        arms = {a["name"]: a for a in _round_cfg(tmp_path, f"exp__pilot_{tag}")["arms"]}
+        assert {(a["rate_cap"], a["init_rate"], a["budget_from"]) for n, a in arms.items() if n.startswith("c5bud_")} \
+            == {(None, 0.1, source)}, tag
+    assert doc["alt_cap"]["arm"] == "c5cap_l0p3_c10" and doc["cap"]["arm"] == "cap_l1_c10"
+    rate = 0.035 + 0.002 * math.log10(0.3) + 0.0003
+    by_arm = {e["arm"]: e for e in doc["arms"]}
+    assert by_arm["c5cap_l0p3_c10"]["rate_mean"] == [pytest.approx(rate, rel=1e-12)] * 2
+    c5bud = [e for e in doc["arms"] if e["family"] == "alt_budget"]
+    assert len(c5bud) == 16 and {e["experiment"] for e in c5bud} == {"exp__pilot_s2", "exp__pilot_s2x"}
+    for e in c5bud:
+        assert e["rate_mean"] == [pytest.approx(rate, rel=1e-12)] * 2, e["arm"]
+        assert (e["active_ratio_stream"], e["head_ratio_max"], e["holds"]) == ([1.0, 1.0], [1.0, 1.0], True), e["arm"]
+    assert all(e["active_ratio_stream"] == [1.0, 1.0] for e in doc["arms"] if e["family"] == "budget")
+    assert doc["alt_budget"] == {"lr_factor": 10.0, "coef": 1000.0, "experiment": "exp__pilot_s2x",
+                                 "arm": "c5bud_l10_c1000", "at_edge": True, "extended": True}
+    assert doc["choices"]["alt_budget"] == {"final": True, "at_edge": True, "eligible": 16, "outside_grid": [],
+                                            "extended": True}
+    assert doc["budget"] == {"lr_factor": 1.0, "coef": 10.0, "experiment": "exp__pilot_s2", "arm": "bud_l1_c10",
+                             "at_edge": False, "extended": False}
+    assert doc["gate"]["clear"] is True
+
+
+def test_the_pilot_inputs_leave_out_what_may_change_after_the_pilot():
+    """``pilot_inputs`` is an explicit list of sections: the switches of the decision rule (section
+    ``rule``, decided up to the first step of the main grid) are not among them, so changing one
+    changes the config hash and leaves the pilot's choice valid.  The arms of the 5 % pair are
+    roles of the pilot: changing one invalidates it."""
+    from dauerfeuer.config import RULE_VALUES
+
+    cfg = _cfg(arms=ALT_ARMS, design=ALT)
+    inputs = pilot.pilot_inputs(cfg)
+    assert set(inputs) == {"name", "model", "data", "train", "eval", "pilot", "roles", "student_format",
+                           "trainer_format"}
+    assert set(inputs["roles"]) == {"cap", "budget", "linear", "path", "capacity", "path_rank", "alt_cap", "alt_budget"}
+    sha = pilot.pilot_inputs_sha256(cfg)
+    for key, values in RULE_VALUES.items():
+        other = dataclasses.replace(cfg, rule=dataclasses.replace(cfg.rule, **{key: values[1]}))
+        other.validate()
+        assert config_sha(other) != config_sha(cfg) and pilot.pilot_inputs_sha256(other) == sha, key
+    changed = dataclasses.replace(cfg, arms=[dataclasses.replace(a, rate_cap=0.15) if a.name == "A1c5" else a
+                                             for a in cfg.arms])
+    changed.validate()
+    assert pilot.pilot_inputs_sha256(changed) != sha
+
+
+@pytest.mark.parametrize("design", ["FULL", "ALT", "cap only"])
+def test_the_pilot_inputs_written_out_by_hand(design):
+    """``pilot_inputs`` from its definition: the sections, and the role arms as ``asdict`` without
+    their seeds -- cap, budget, linear, path and capacity always (None where the design has none),
+    the 5 % pair only in a design that has it; a design without the pair thus has the inputs, and
+    the hash, it had before the pilot trained the pair, and its pilot_choice.json stays valid.
+    The hash is SHA-256 of the JSON with sorted keys."""
+    from dauerfeuer.neurons import STUDENT_FORMAT
+    from dauerfeuer.train import TRAINER_FORMAT
+
+    cfg = {"FULL": lambda: _cfg(), "ALT": lambda: _cfg(arms=ALT_ARMS, design=ALT),
+           "cap only": lambda: _cfg(design=DesignCfg(cap="A1"))}[design]()
+    role = lambda name: {**dataclasses.asdict(cfg.arm(name)), "seeds": None}  # noqa: E731
+    if design == "cap only":
+        roles = {"cap": role("A1"), "budget": None, "linear": None, "path": None, "capacity": None, "path_rank": None}
+    else:
+        roles = {"cap": role("A1"), "budget": role("A2"), "linear": role("LIN"), "path": role("A4r2"),
+                 "capacity": role("K2"), "path_rank": 2}
+    if design == "ALT":
+        roles.update(alt_cap=role("A1c5"), alt_budget=role("A2c5"))
+    expected = {"name": "exp", "model": dataclasses.asdict(cfg.model), "data": dataclasses.asdict(cfg.data),
+                "train": dataclasses.asdict(cfg.train), "eval": dataclasses.asdict(cfg.eval),
+                "pilot": dataclasses.asdict(cfg.pilot), "roles": roles, "student_format": STUDENT_FORMAT,
+                "trainer_format": TRAINER_FORMAT}
+    assert pilot.pilot_inputs(cfg) == expected
+    assert pilot.pilot_inputs_sha256(cfg) == hashlib.sha256(
+        json.dumps(expected, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------- settings in training
@@ -826,16 +1331,26 @@ def test_training_follows_the_gate_and_refuses_a_changed_choice(tmp_path, tiny_n
     assert read_json(sess.paths.arm_meta(0, "LIN"))["settings"]["source"] == "pilot_choice"
 
 
-def _calibration_pilot(held: bool = True, missing=()) -> dict:
+def _calibration_pilot(experiment: str, held: bool = True, missing=()) -> dict:
     """The choice of the calibration's own pilot (cap family on the 3 x 3 base grid, seed 100), the
     keys the report reads, as the pilot writes them: every setting holds and (1, 10) has the
-    smallest objective, inside the grid; ``held`` False: a dense neuron in every arm, so the cap
-    holds at no setting (no choice, the blocker of rule 5); ``missing``: settings without a result
-    (the choice is not final, rule 4)."""
-    arms = [{"family": "cap", "lr_factor": lr, "coef": c, "n_dense": [0, 0] if held else [1, 0], "frac_over": [0.0, 0.0],
+    smallest objective, inside the grid; ``held`` False: the cap holds at no setting -- a dense
+    neuron in every arm but (1, 10), which has none and 2 % of its neurons above 1.15 x cap on one
+    side --, so no choice, the blocker of rule 5, and (1, 10) the next-best setting
+    (``cap_nearest``; inside the grid, so no extension and the choice is final, rule 4);
+    ``missing``: settings without a result (the choice is not final, rule 4)."""
+    def miss(lr: float, c: float) -> tuple[list, list]:
+        if held or (lr, c) == (1.0, 10.0):
+            return [0, 0], [0.0 if held else 0.02, 0.0]
+        return [1, 0], [0.0, 0.0]
+
+    arms = [{"family": "cap", "lr_factor": lr, "coef": c, "n_dense": miss(lr, c)[0], "frac_over": miss(lr, c)[1],
              "objective": 0.5 if (lr, c) == (1.0, 10.0) else 0.6 + 0.01 * lr + 0.001 * c}
             for lr in gates.GRID_LR for c in gates.GRID_COEF if (lr, c) not in missing]
-    return {"seed": 100, "steps": 10, "complete": not missing, "cap": {"lr_factor": 1.0, "coef": 10.0} if held else None,
+    centre = {"lr_factor": 1.0, "coef": 10.0}
+    nearest = None if held else {**centre, "experiment": f"{experiment}__pilot_s1", "arm": "cap_l1_c10",
+                                 "at_edge": False, "extended": False}
+    return {"seed": 100, "steps": 10, "complete": not missing, "cap": centre if held else None, "cap_nearest": nearest,
             "arms": arms, "gate": {"blockers": [] if held else [NO_CAP], "pending": [], "clear": held}}
 
 
@@ -845,10 +1360,11 @@ def _calibration_file(root: Path, state: str, name: str = "calib") -> Path:
     of tests/test_collect.py (Arm 1, seed 0; planted KN 0.0060, KA 0.198 near Table 7's 0.0062 and
     0.200, n80 322, cancellation 1.6, scale KN 0.12 and KA 2.0), in ``state``: "passed";
     "outside" (KN x 5 = 0.030: within a factor 10 of 0.0062, outside a factor 3, the caveat);
-    "failed" (KN x 12 = 0.072, outside a factor 10); "failed_pilot" (the cap held at no setting of
-    the calibration's pilot); "pending" (one setting of that pilot without a result); "other"
-    (the file of the calibration experiment ``other``, copied to the place of ``name``).  Each
-    state is written in a directory of its own and the file copied to ``root``."""
+    "failed" (KN x 12 = 0.072, outside a factor 10); "nearest" (the cap held at no setting of the
+    calibration's pilot, and Arm 1 ran with the next-best setting); "nearest_missing" (the same
+    pilot, and the run of Arm 1 is missing); "pending" (one setting of that pilot without a
+    result); "other" (the file of the calibration experiment ``other``, copied to the place of
+    ``name``).  Each state is written in a directory of its own and the file copied to ``root``."""
     truth = TC.planted_truth()
     factor = {"outside": 5.0, "failed": 12.0}.get(state)
     if factor is not None:
@@ -858,11 +1374,12 @@ def _calibration_file(root: Path, state: str, name: str = "calib") -> Path:
     cal = TC.syn_cfg(experiment, seeds=(0,), only_cap=True, reference=dict(gates.TABLE7),
                      pilot=PilotCfg(seed=100, steps=10))
     syn = TC.Synthetic(where, cal, truth)
-    syn.write_run("A1", 0)
+    if state != "nearest_missing":
+        syn.write_run("A1", 0)
     syn.write_baselines()
     syn.write_selfcheck()
     write_json(RunPaths.make(where, experiment).pilot_choice_json, _calibration_pilot(
-        held=state != "failed_pilot", missing=((3.0, 100.0),) if state == "pending" else ()))
+        experiment, held=not state.startswith("nearest"), missing=((3.0, 100.0),) if state == "pending" else ()))
     written = Path(report.run_report(cal, where)["report_dir"]) / "calibration.json"
     target = RunPaths.make(root, name).report_dir / "calibration.json"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -872,15 +1389,18 @@ def _calibration_file(root: Path, state: str, name: str = "calib") -> Path:
 
 def test_the_main_grid_waits_for_a_passed_calibration(tmp_path, tiny_neox, monkeypatch):
     """docs/praeregistrierung.md, section "Pilot und Kalibrierung": pilot and calibration run before
-    the main grid; while the calibration's pilot is not final the calibration is pending; after a
-    failed calibration the main grid does not start without a decision; a value outside a factor 3
-    is a caveat, not a stop.  A config with ``design.calibration`` (every main grid) trains only
-    when that experiment's ``report/calibration.json`` (written here by the real writer) says
-    passed: a missing file, another experiment's, a pending and a failed result are refused before
-    any work by training, by ``cli.check_calibration`` and by the commands train, run-seeds and
-    run-all, unless the decision is given (``--accept-calibration``), which every ``meta.json``
-    records; a passed calibration, also outside a factor 3, goes.  The calibration experiment
-    itself (``design.reference``) and a config without ``design.calibration`` are not checked."""
+    the main grid; while the calibration's pilot is not final or the run of Arm 1 is missing the
+    calibration is pending; after a failed calibration the main grid does not start without a
+    decision; a value outside a factor 3 is a caveat, not a stop; whether the cap held in the
+    calibration's pilot is reported and does not decide (Arm 1 then runs with the next-best
+    setting).  A config with ``design.calibration`` (every main grid) trains only when that
+    experiment's ``report/calibration.json`` (written here by the real writer) says passed: a
+    missing file, another experiment's, a pending and a failed result are refused before any work
+    by training, by ``cli.check_calibration`` and by the commands train, run-seeds and run-all,
+    unless the decision is given (``--accept-calibration``), which every ``meta.json`` records; a
+    passed calibration, also outside a factor 3 or with the cap held at no setting of its pilot,
+    goes.  The calibration experiment itself (``design.reference``) and a config without
+    ``design.calibration`` are not checked."""
     arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="A2", rate_cap=None, budget_from="A1"),
             ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None)]
     cfg = _cfg(arms=arms, design=DesignCfg(kind="main_grid", cap="A1", budget="A2", linear="LIN", calibration="calib"))
@@ -902,7 +1422,8 @@ def test_the_main_grid_waits_for_a_passed_calibration(tmp_path, tiny_neox, monke
         "other": f"Die Kalibrierung fehlt: {cal_path} gehört zum Experiment 'other', nicht zu calib.",
         "pending": "Die Kalibrierung (calib) steht aus: Pilot der Kalibrierung unvollständig: 1 Einstellung(en) ohne "
                    "Ergebnis.",
-        "failed_pilot": "Die Kalibrierung (calib) ist verfehlt (nicht erfüllt: pilot_cap_held).",
+        "nearest_missing": "Die Kalibrierung (calib) steht aus: Kalibrierungslauf mit der nächstbesten Einstellung "
+                           "fehlt.",
         "failed": "Die Kalibrierung (calib) ist verfehlt (nicht erfüllt: KN).",
     }
     for state, line in refused.items():
@@ -924,11 +1445,13 @@ def test_the_main_grid_waits_for_a_passed_calibration(tmp_path, tiny_neox, monke
     train.run_training(sess, accept_calibration=True)
     for name in ("A1", "A2", "LIN"):
         assert read_json(sess.paths.arm_meta(0, name))["settings"]["blockers_accepted"] == [refused["failed"]]
-    # passed, and passed with a value outside a factor 3: goes without a decision
-    for state in ("passed", "outside"):
+    # passed, passed with a value outside a factor 3, and passed with the cap held at no setting of
+    # the calibration's pilot (reported, not judged): goes without a decision
+    for state in ("passed", "outside", "nearest"):
         cal = read_json(_calibration_file(tmp_path, state))
         assert (cal["passed"], cal["outside_factor3"], cal["outside_factor3_values"]) == (
             True, state == "outside", ["KN"] if state == "outside" else [])
+        assert cal["pilot_cap_held"] is (state != "nearest") and "pilot_cap_held" not in cal["checks"]
         assert train.calibration_blockers(cfg, tmp_path) == []
         cli.check_calibration(cfg, parser.parse_args(["train", *argv]))
         del work[:]
@@ -1181,30 +1704,63 @@ def test_cli_checks_the_choice_before_any_work(tmp_path, monkeypatch):
     assert seen["accept_blockers"] is True
 
 
-def test_a_calibration_whose_pilot_chose_no_cap_setting_is_not_run(tmp_path, tiny_neox, monkeypatch):
-    """docs/praeregistrierung.md, section "Pilot und Kalibrierung": "Hält der Deckel im Pilot bei
-    keiner Einstellung, ist die Kalibrierung verfehlt" -- no calibration run, also not with the
-    blockers accepted; a config without ``design.reference`` trains with them accepted."""
+def test_a_calibration_whose_pilot_held_the_cap_nowhere_runs_arm_1_with_the_next_best_setting(tmp_path, tiny_neox,
+                                                                                              monkeypatch):
+    """docs/praeregistrierung.md, section 10, "Kalibrierung": "Hält der Deckel im Pilot der
+    Kalibrierung bei keiner Einstellung (nach der Erweiterung), läuft Arm 1 trotzdem, mit der
+    nächstbesten Einstellung".  The pilot of a calibration run (mocked training) in which the cap
+    holds nowhere and misses least at (3, 10) (on the edge: the column of the factor 10 runs, and
+    misses more) writes no cap setting, ``cap_nearest`` (3, 10) and the blocker of rule 5; the
+    real training then trains Arm 1 on (3, 10) without a decision.  When no setting has a known
+    nearness (every cap arm diverged) there is no setting to run with: no calibration run, also
+    not with the blockers accepted, and the calibration stays pending.  A config without
+    ``design.reference`` trains with a choice without cap setting only with the blockers
+    accepted, on the config's base values."""
+    real_training = train.run_training
     cfg = _cfg(arms=[ArmSpec(name="A1", rate_cap=0.2)],
                design=DesignCfg(kind="calibration", cap="A1", reference=dict(gates.TABLE7)))
     cfg_path = tmp_path / "c.yaml"
     cfg_path.write_text(yaml.safe_dump(config_to_dict(cfg)), encoding="utf-8")
     sess = make_session(tmp_path / "out", cfg=cfg, model=tiny_neox)
-    _choice(sess, cap=None, budget=None, linear=None, blockers=[NO_CAP])
+    rounds = _mock(monkeypatch, World(cap_miss=lambda lr, c: (0, 0.02) if (lr, c) == (3.0, 10.0) else (1, 0.0)))
+    doc = pilot.pilot_on_session(sess)
+    assert [(tag, names) for tag, names, _ in rounds] == [("s1", _grid("cap", (0.3, 1, 3), (1, 10, 100))),
+                                                          ("s1x", _grid("cap", (10,), (1, 10, 100)))]
+    assert doc["cap"] is None and doc["cap_nearest"] == {"lr_factor": 3.0, "coef": 10.0, "experiment": "exp__pilot_s1",
+                                                         "arm": "cap_l3_c10", "at_edge": False, "extended": True}
+    assert doc["gate"] == {"blockers": [NO_CAP], "pending": [], "needs_full_lin": False, "clear": False}
+    monkeypatch.setattr(train, "run_training", real_training)
+    cli.check_pilot_choice(cfg, cli.build_parser().parse_args(["train", "--config", str(cfg_path), "--out",
+                                                                str(tmp_path / "out")]))
+    assert train.run_training(sess)["trained"] == ["seed0/phase1"]     # no decision needed
+    meta = read_json(sess.paths.arm_meta(0, "A1"))
+    assert meta["settings"] == {"lr_factor": 3.0, "coef": 10.0, "source": "pilot_choice", "entry": "cap_nearest",
+                                "file": str(sess.paths.pilot_choice_json), "blockers_accepted": []}
+    assert meta["cap_coef"] == 10.0
+    _assert_lr(meta, cfg.train.lr * 3.0)
+    # no setting with a known nearness: no setting to run with, the calibration stays pending
+    sess = make_session(tmp_path / "out3", cfg=cfg, model=tiny_neox)
+    _mock(monkeypatch, World(diverges=dict.fromkeys(_grid("cap", (0.3, 1, 3), (1, 10, 100)), 1)))
+    doc = pilot.pilot_on_session(sess)
+    assert doc["cap"] is None and doc["cap_nearest"] is None and doc["gate"]["blockers"] == [NO_CAP]
+    monkeypatch.setattr(train, "run_training", real_training)
     for accept in (False, True):
         with pytest.raises(RuntimeError, match=r"exp is a calibration run \(design.reference\), and its pilot .* chose "
-                                               r"no setting for the arms \['A1'\]: .*the calibration has failed"):
+                                               r"no setting for the arms \['A1'\] and has no nearest setting .*the "
+                                               r"calibration stays pending"):
             train.run_training(sess, accept_blockers=accept)
     assert not any(sess.paths.root.glob("seed*"))
     work = []
     monkeypatch.setattr(cli, "_session", lambda c, a, **kw: work.append("session"))
     monkeypatch.setattr(cli, "stage_prepare_data", lambda c, a: work.append("prepare-data") or {})
     for command in ("run-all", "run-seeds", "train"):
-        with pytest.raises(SystemExit, match=r"has no cap setting .*the calibration has failed.*also not with "
-                                             r"--accept-pilot-blockers; `dauerfeuer report --config "):
-            cli.main([command, "--config", str(cfg_path), "--out", str(tmp_path / "out"), "--accept-pilot-blockers"])
+        with pytest.raises(SystemExit, match=r"has no cap setting, neither a chosen nor a nearest one .*the "
+                                             r"calibration stays pending.*also not with --accept-pilot-blockers; "
+                                             r"`dauerfeuer report --config "):
+            cli.main([command, "--config", str(cfg_path), "--out", str(tmp_path / "out3"), "--accept-pilot-blockers"])
     assert work == []
-    # the same choice for an experiment that is not a calibration run: trained with the blockers accepted
+    # a choice without cap setting for an experiment that is not a calibration run: trained with the
+    # blockers accepted
     other = _cfg(arms=[ArmSpec(name="A1", rate_cap=0.2)], design=DesignCfg(cap="A1"), steps=2)
     osess = make_session(tmp_path / "out2", cfg=other, model=tiny_neox)
     _choice(osess, cap=None, budget=None, linear=None, blockers=[NO_CAP])

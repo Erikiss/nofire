@@ -31,6 +31,16 @@ DESIGN_RANKS = (0, 1, 2, 4, 8)
 DESIGN_KINDS = ("main_grid", "calibration", "exploratory", "smoke")
 # Sizes of DataCfg: integers when the DataCfg is built, >= 1 in a valid config.
 DATA_SIZES = ("seq_len", "train_tokens", "stream_val_seqs", "eval_docs", "eval_min_tokens")
+# The switches of the decision rule (RuleCfg; docs/praeregistrierung.md, section 13): per key the
+# allowed values, the default ("Vorgabe") first.  The rule code takes the same keys and values
+# (endpoints.RULE_DEFAULTS, endpoints.normalise_rule; tests/test_configs.py checks that they agree).
+RULE_VALUES = {
+    "seed_criterion": ("wortlaut_plus", "vorzeichen_t"),
+    "sesoi": ("an", "wortlaut"),
+    "uncovered_blocks": ("nicht_erfuellt", "vorbehalt"),
+    "block_path": ("vorbehalt", "bedingung"),
+    "negative_gap_lock": ("belegt", "jeder_seed"),
+}
 # Top-level keys of a ``budgets.json`` besides the budget sources (train.py writes the stamp of
 # the session, the training identity and these): an arm whose name is one of them cannot be a
 # budget source.
@@ -333,10 +343,11 @@ class DesignCfg:
     Every role is optional: the report applies the decision rule only where the roles it
     needs are present (a calibration config has only the cap arm and is reported
     descriptively), and which roles a main grid may lack is section 12's business, not the
-    config's (a main grid cut by cuts 1 and 2 loads).  ``ExperimentCfg.validate`` checks that an
-    arm fits the role it is given.  The pilot (``dauerfeuer.pilot``) builds its rounds from the
-    roles cap, budget, linear and the path arm and capacity control of the largest rank that
-    has both."""
+    config's (a main grid without the arms of ranks 2 and 4, the cut section 12 allows,
+    loads).  ``ExperimentCfg.validate`` checks that an arm fits the role it is given.  The
+    pilot (``dauerfeuer.pilot``) builds its rounds from the roles cap, budget, linear, the path
+    arm and capacity control of the largest rank that has both, and the 5 % pair alt_cap and
+    alt_budget (docs/praeregistrierung.md, section 10)."""
 
     kind: str | None = None  # one of DESIGN_KINDS; None: not the main grid
     cap: str | None = None  # Arm 1: per-neuron cap, the reference of every comparison
@@ -417,6 +428,50 @@ class PilotCfg:
 
 
 @dataclass
+class RuleCfg:
+    """The switches of the decision rule that docs/praeregistrierung.md, section 13, leaves to a
+    decision before the first step of the main grid ("die Punkte der Entscheidungsregel als
+    Schalter im Abschnitt ``rule`` der Konfiguration"); without a decision the default holds.
+    The report passes them to the rule code (``endpoints.analyse(..., rule=dataclasses.asdict(
+    cfg.rule))``).  Every key takes one of two values (:data:`RULE_VALUES`), the default first:
+
+    seed_criterion     ``wortlaut_plus``: the seed criterion is the wording of the brief plus
+                       sign and paired t-test; ``vorzeichen_t``: sign and paired t-test only,
+                       wherever the seed criterion applies
+    sesoi              ``an``: an established gap below 10 % is a "Nein" (smallest relevant
+                       effect); ``wortlaut``: every gap above the seed noise counts (E2 and
+                       Kapazität drop "≥ 0,10" in the row "erfüllt")
+    uncovered_blocks   ``nicht_erfuellt``: blocks without comparison set can make the
+                       specificity of E4 untestable; ``vorbehalt``: they stay out of it, and
+                       their largest share stands as a caveat next to the verdict
+    block_path         ``vorbehalt``: F between block and path is a caveat; ``bedingung``: it is
+                       part of the condition Unterraum
+    negative_gap_lock  ``belegt``: E2 is neither met nor refuted while L_m < 0 is established
+                       for a measure; ``jeder_seed``: the lock holds only if in addition
+                       L_m < 0 in every seed as a point estimate
+
+    The section is part of the configuration hash (:func:`config_to_dict`): a switch changed
+    after the first training step fails the check "Daten"."""
+
+    seed_criterion: str = "wortlaut_plus"
+    sesoi: str = "an"
+    uncovered_blocks: str = "nicht_erfuellt"
+    block_path: str = "vorbehalt"
+    negative_gap_lock: str = "belegt"
+
+    def __post_init__(self) -> None:
+        self.check()
+
+    def check(self) -> None:
+        """Every switch has one of its values (a ``ConfigError`` naming the key and the allowed
+        values otherwise)."""
+        for key, values in RULE_VALUES.items():
+            value = getattr(self, key)
+            _need(isinstance(value, str) and value in values,
+                  f"rule.{key} must be one of {list(values)} (docs/praeregistrierung.md, section 13), got {value!r}")
+
+
+@dataclass
 class ExperimentCfg:
     name: str
     model: ModelCfg
@@ -426,6 +481,7 @@ class ExperimentCfg:
     train: TrainCfg = field(default_factory=TrainCfg)
     eval: EvalCfg = field(default_factory=EvalCfg)
     design: DesignCfg = field(default_factory=DesignCfg)
+    rule: RuleCfg = field(default_factory=RuleCfg)
     pilot: PilotCfg | None = None
     notes: str = ""
 
@@ -493,6 +549,8 @@ class ExperimentCfg:
         _need(self.train.calib_min_pos < self.data.seq_len,
               f"train.calib_min_pos ({self.train.calib_min_pos}) leaves no position of a {self.data.seq_len}-token "
               "sequence")
+        _need(isinstance(self.rule, RuleCfg), "rule must be a mapping of the switches of the decision rule")
+        self.rule.check()
         self._validate_pilot()
         self._validate_design()
 
@@ -530,7 +588,10 @@ class ExperimentCfg:
 
     def _validate_design(self) -> None:
         """An arm must structurally be what its role says (a mislabelled arm would silently
-        change the meaning of every contrast)."""
+        change the meaning of every contrast).  In the main grid (``kind`` main_grid) the two
+        build choices of docs/praeregistrierung.md, section 13, are the same in all arms: every
+        arm has the same ``center_inputs``, and every arm with ``budget_from`` the same
+        ``budget_mode`` (the error names the arms of each value)."""
         d = self.design
         names = {a.name for a in self.arms}
         missing = [a for a in d.named_arms() if a not in names]
@@ -585,6 +646,19 @@ class ExperimentCfg:
                  f"{a.name} / {b.name} must be a plain cap arm and its budget arm")
             if d.cap:
                 need(a.rate_cap != self.arm(d.cap).rate_cap, "the alternative cap must differ from the primary cap")
+        if d.kind == "main_grid":
+            # docs/praeregistrierung.md, section 13: "die Zentrierung über center_inputs und die
+            # Budget-Hinge über budget_mode, beide in allen Armen gleich"
+            for key, arms in (("center_inputs", self.arms),
+                              ("budget_mode", [a for a in self.arms if a.budget_from is not None])):
+                by_value: dict[Any, list[str]] = {}
+                for a in arms:
+                    by_value.setdefault(getattr(a, key), []).append(a.name)
+                need(len(by_value) <= 1,
+                     f"kind main_grid: {key} must be the same in every arm"
+                     + (" with budget_from" if key == "budget_mode" else "")
+                     + " (Abschnitt 13: in allen Armen), got "
+                     + "; ".join(f"{value!r} in {names}" for value, names in by_value.items()))
 
     def path_parameters(self, rank: int, d_model: int, d_head: int) -> int:
         """Extra parameters per head and side of the dense path (static bias + rank-r map)."""
@@ -625,7 +699,9 @@ def config_from_dict(raw: Any, where: str = "config") -> ExperimentCfg:
     :func:`config_to_dict` writes for a design built in code without a kind (so that the round
     trip through ``config.json`` is exact) and means "not the main grid"; a config file
     (:func:`load_config`) may give null only for a design that gives nothing else.  Without a
-    design section the design is ``DesignCfg()``, kind None."""
+    design section the design is ``DesignCfg()``, kind None.  The section ``rule``
+    (:class:`RuleCfg`) is optional: without it (or with a key left out) every switch keeps its
+    default, as in the ``config.json`` of a run directory written before the section existed."""
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: top level must be a mapping")
     allowed = {f.name for f in dataclasses.fields(ExperimentCfg)}
@@ -649,6 +725,7 @@ def config_from_dict(raw: Any, where: str = "config") -> ExperimentCfg:
         train=_build(TrainCfg, raw.get("train"), "train"),
         eval=_build(EvalCfg, raw.get("eval"), "eval"),
         design=_build(DesignCfg, raw.get("design"), "design"),
+        rule=_build(RuleCfg, raw.get("rule"), "rule"),
         pilot=None if raw.get("pilot") is None else _build(PilotCfg, raw["pilot"], "pilot"),
         notes=raw.get("notes", ""),
     )

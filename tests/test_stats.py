@@ -312,6 +312,52 @@ def test_seed_criterion_is_symmetric_and_reports_what_it_cannot_evaluate():
         stats.seed_criterion([1.0, 2.0], [1.0])
 
 
+def test_seed_criterion_mode_vorzeichen_t_drops_only_the_wording_of_the_brief():
+    # section 13, "Seed-Kriterium": "nur Vorzeichen und gepaarter t-Test".  A gap of 0.02 in every
+    # seed, seeds 0.03 apart: d = 0.02 per seed, so sd(d) = 0 and the paired t-test holds, while
+    # |mean(d)| = 0.02 < sd_within = sqrt((0.03² + 0.03²) / 2) = 0.03 fails the wording of the brief
+    a, b = [0.200, 0.230, 0.260], [0.180, 0.210, 0.240]
+    plus, t = stats.seed_criterion(a, b), stats.seed_criterion(a, b, mode="vorzeichen_t")
+    for res in (plus, t):              # all three parts are reported in both modes, with the same values
+        assert res["consistent_sign"] is True and res["exceeds_within_sd"] is False and res["paired_t"] is True
+        assert np.isclose(res["sd_within"], 0.03) and np.isclose(res["diff"], 0.02)
+    assert plus["mode"] == "wortlaut_plus" and plus["met"] is False
+    assert t["mode"] == "vorzeichen_t" and t["met"] is True
+    assert stats.seed_criterion(a, b, mode="wortlaut_plus") == plus
+    # the other two parts still count: one seed the other way, or a paired test that fails
+    sign = stats.seed_criterion([1.0, 1.0, 1.0], [0.0, 0.0, 1.5], mode="vorzeichen_t")
+    assert sign["consistent_sign"] is False and sign["met"] is False
+    noisy = stats.seed_criterion([1.00, 1.01, 0.99], [0.95, 0.60, 0.90], mode="vorzeichen_t")
+    assert noisy["paired_t"] is False and noisy["met"] is False
+    # a criterion that cannot be evaluated stays None
+    one = stats.seed_criterion([1.0], [0.0], mode="vorzeichen_t")
+    assert one["met"] is None and one["mode"] == "vorzeichen_t"
+    with pytest.raises(ValueError, match="wortlaut_plus.*vorzeichen_t"):
+        stats.seed_criterion(a, b, mode="t")
+
+
+def test_seed_criterion_mode_vorzeichen_t_keeps_the_sign_where_the_paired_test_holds():
+    # section 13, "Seed-Kriterium": "nur Vorzeichen und gepaarter t-Test" drops clause 2 alone; the sign
+    # clause stays (review of wave 3b, R-T1).  With three seeds one difference of the other sign always fails the
+    # paired test as well; with five it need not.  a = [1, 1, 1, 1, 0], b = [0, 0, 0, 0, 0.01]: d = [1, 1, 1, 1,
+    # -0.01], mean(d) = 0.798, sd(d) = sqrt(0.81608 / 4) = 0.45168..., and the paired test holds:
+    # 0.798 > t(0.975, 4) * 0.45168 / sqrt(5) = 2.776 * 0.20200 = 0.5608.  The pooled within-SD is
+    # sqrt((0.2 + 0.00002) / 2) = 0.31624 < 0.798.  Only the sign fails, so the criterion is not met in either mode.
+    a, b = [1.0, 1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.01]
+    for mode in stats.SEED_CRITERION_MODES:
+        res = stats.seed_criterion(a, b, mode=mode)
+        assert res["n_seeds"] == 5 and res["mode"] == mode
+        assert np.isclose(res["diff"], 0.798, rtol=0, atol=1e-12)
+        assert np.isclose(res["sd_paired"], np.sqrt(0.81608 / 4), rtol=1e-12)
+        assert np.isclose(res["sd_within"], np.sqrt((0.2 + 0.00002) / 2), rtol=1e-12)
+        assert res["t_critical"] == 2.776
+        assert res["consistent_sign"] is False and res["exceeds_within_sd"] is True and res["paired_t"] is True
+        assert res["met"] is False, res
+    # the same differences without the one of the other sign: met in both modes
+    for mode in stats.SEED_CRITERION_MODES:
+        assert stats.seed_criterion(a[:4], b[:4], mode=mode)["met"] is True
+
+
 def test_seed_criterion_false_positive_rate_is_bounded():
     rng = np.random.default_rng(0)
     hits = sum(bool(stats.seed_criterion(rng.normal(size=3), rng.normal(size=3))["met"]) for _ in range(4000))

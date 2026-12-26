@@ -127,7 +127,7 @@ from .adapters.base import AttentionAdapter
 from .config import ExperimentCfg
 from .decompose import check_session, check_stored_rates, check_weights, code_sha256, stale_inputs
 from .neurons import FoldedQK, load_folded
-from .session import Session
+from .session import Session, arm_not_run, not_run_text
 from .utils import log, read_json, sha256_file, write_json
 
 NAN = float("nan")
@@ -641,17 +641,22 @@ def paircheck_arm(sess: Session, seed: int, arm: str, force: bool = False) -> di
 
 
 def run_paircheck(sess: Session, seeds=None, arms=None, force: bool = False) -> dict:
-    """``paircheck_arm`` for every requested and planned (seed, arm) whose weights exist.
+    """``paircheck_arm`` for every requested and planned (seed, arm) that ran and whose weights
+    exist.
 
     ``seeds`` defaults to all seeds of the config, ``arms`` (arm names) to
     :func:`default_arms`; a seed or arm the config does not have raises ``ValueError`` before
     anything runs.  A pair that the config does not plan (``cfg.planned(seed, arm)`` is False:
-    the arm's ``seeds`` leave the seed out) is left out.  Returns ``{"checked": [...],
-    "skipped": [...], "missing_weights": [...], "not_planned": [...]}`` with ``[seed, arm]``
-    entries in the order of ``seeds`` and ``arms``: ``skipped`` are the pairs whose result file
-    already existed (and ``force`` was not set), ``missing_weights`` the planned pairs without a
-    weights file, ``not_planned`` the pairs left out because the config does not plan them --
-    listed only when ``seeds`` or ``arms`` is given (empty when both take their defaults)."""
+    the arm's ``seeds`` leave the seed out) is left out.  A planned pair whose ``meta.json``
+    records that the arm did not run (``diverged`` or ``not_trained``: ``session.arm_not_run``;
+    docs/praeregistrierung.md, sections 4 and 12) is skipped with a log line and never fails the
+    stage.  Returns ``{"checked": [...], "skipped": [...], "missing_weights": [...],
+    "not_planned": [...], "skipped_not_run": [...]}`` with ``[seed, arm]`` entries in the order
+    of ``seeds`` and ``arms``: ``skipped`` are the pairs whose result file already existed (and
+    ``force`` was not set), ``missing_weights`` the planned pairs without a weights file that
+    did not record not running, ``not_planned`` the pairs left out because the config does not
+    plan them -- listed only when ``seeds`` or ``arms`` is given (empty when both take their
+    defaults) -- and ``skipped_not_run`` the planned pairs that did not run."""
     cfg, paths = sess.cfg, sess.paths
     explicit_seeds, explicit_arms = seeds is not None, arms is not None
     seeds = list(cfg.seeds) if seeds is None else list(seeds)
@@ -664,12 +669,19 @@ def run_paircheck(sess: Session, seeds=None, arms=None, force: bool = False) -> 
     if unknown_seeds:
         raise ValueError(f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
     explicit = explicit_seeds or explicit_arms
-    summary: dict[str, list] = {"checked": [], "skipped": [], "missing_weights": [], "not_planned": []}
+    summary: dict[str, list] = {"checked": [], "skipped": [], "missing_weights": [], "not_planned": [],
+                                "skipped_not_run": []}
     for seed in seeds:
         for arm in arms:
             if not cfg.planned(seed, arm):
                 if explicit:
                     summary["not_planned"].append([seed, arm])
+                continue
+            state = arm_not_run(paths, seed, arm)
+            if state is not None:
+                log(f"paircheck seed {seed} arm {arm}: skipped, {not_run_text(state)}; the arm has not run "
+                    "(docs/praeregistrierung.md, sections 4 and 12)")
+                summary["skipped_not_run"].append([seed, arm])
                 continue
             if not paths.weights(seed, arm).exists():
                 summary["missing_weights"].append([seed, arm])

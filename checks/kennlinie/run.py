@@ -11,7 +11,10 @@ order idx 0, 1, 2, ... with all cells of one idx together, so a run that stops e
 leaves every cell with about the same number of experiments.
 
 The analysis is the package's own ``analyse`` (``reps=4000``, ``reps_median=500``, ``boot_seed=0``),
-unchanged; which package is imported decides which rule code runs.  An analysis whose
+unchanged; which package is imported decides which rule code runs.  It needs the rule switches of
+section 13 (``analyse(..., rule=...)``, since wave 3b; a package without them is refused at the
+start), and every analysis checks that the rule the result names is the one asked for
+(:func:`analyse`).  An analysis whose
 ``input_problems`` is not empty (``sim.py`` does not write the form that rule code reads) makes
 the experiment an error row instead of a row with a verdict.  ``--expect-package DIR`` makes
 every process check that ``dauerfeuer`` comes from ``DIR``.  The first row of every invocation
@@ -20,16 +23,28 @@ every process check that ``dauerfeuer`` comes from ``DIR``.  The first row of ev
 those four hashes.  Workers are forked (they run the code the parent imported) and use one BLAS
 thread each (``threadpoolctl`` plus ``OMP_NUM_THREADS=1``).
 
-``--seeds 3``: the preregistered analysis of a 3-seed experiment, plus three counterfactual
-verdicts that only re-run ``verdict.decide`` (and ``subspace_state`` where the premise changes
-Unterraum) on the states of that analysis:
+``--seeds 3``: the preregistered analysis of a 3-seed experiment (the defaults of every rule
+switch), plus three counterfactual verdicts that only re-run ``verdict.decide`` (and
+``subspace_state`` where the premise changes Unterraum) on the states of that analysis:
 
-    cf.lock   E2 refuted if only the lock "für kein Maß ist L_m < 0 belegt" kept it from that
-    cf.train  A2 counts as trained out: all four consequences of section 4 ("Ist A2 nicht
-              austrainiert, sind E1, E2, E4 und der Teil „Block“ von Unterraum nicht widerlegt")
-              are lifted -- E1, E2, E4 refuted where only that kept them from it, and Unterraum
-              evaluated with a block that may refute
-    cf.rstar  r* = the smallest carrying rank where r* is unknown
+    cf.lock   E2 refuted if only the lock "für kein Maß ist L_m < 0 belegt" kept it from that:
+              every other demand of "widerlegt" holds (section 5: l_m < 0,10 shown for every
+              measure, A2 trained out, its budget used on the held-out stream and, since wave 3b,
+              on the evaluation documents)
+    cf.train  A2 counts as trained out: every consequence that section 4 gives an A2 that is not
+              trained out (or of which that is unknown) is lifted.  "Ist A2 nicht austrainiert,
+              sind E1, E2, E4 und der Teil „Block“ von Unterraum nicht widerlegt": E1, E2, E4
+              refuted where only that kept them from it, and Unterraum evaluated with a block
+              that may refute.  "... können E3 und Kapazität deshalb nicht erfüllt sein (ein
+              „erfüllt“ wird unklar), und r* ist unbekannt" (wave 3b): E3 and Kapazität met where
+              only that kept them from it, and r* the smallest rank that carries by the tests if
+              every smaller rank is evaluable or cut (section 5, Kapazität; :func:`_r_star_trained`)
+    cf.rstar  r* = the smallest carrying rank where r* is unknown because a smaller rank is
+              neither evaluable nor cut (``r_star_unknown_reason`` "smaller_rank"); where it is
+              unknown because A2 is not trained out, cf.rstar is the verdict, and cf.train lifts
+              that if every rank below the smallest carrying one is evaluable or cut.  Otherwise r*
+              is unknown for both reasons and no counterfactual lifts both: cf.train evaluates
+              Unterraum with r* unknown (README, "Was die Regel ändert")
 
 ``--recompute-cf``: re-run the stored 3-seed experiments of the selection whose A2 was not trained
 out (``tr`` != 1; only there can ``cf.train`` differ from the verdict) and replace their ``cf``.
@@ -39,9 +54,11 @@ the same rows directly.
 
 ``--seeds 5``: a 5-seed experiment (key with S = 5) analysed four times: its first three seeds and
 all five, each with the preregistered seed criterion and with the section-13 alternative "nur
-Vorzeichen und gepaarter t-Test".  The alternative is a monkeypatch of ``stats.seed_criterion``
-inside the worker process for the duration of one ``analyse`` call ("met" = clause 1 and clause 3);
-the package files are not touched.
+Vorzeichen und gepaarter t-Test".  The alternative is the package's rule switch
+``seed_criterion: vorzeichen_t`` (:data:`RULES`; "met" = clause 1 and clause 3 wherever the seed
+criterion applies).  Until wave 3b it was a monkeypatch of ``stats.seed_criterion`` with the same
+"met" for the duration of one ``analyse`` call; the stored rows in ``results/`` come from that
+(``run.py`` of commit 98a8d80 with the rule code of 2e1c46b).
 
 Output: gzip, one JSON object per line, possibly several gzip members (one per invocation, with a
 sync flush every ``FLUSH_ROWS`` rows).  A member cut off by a killed run is repaired on the next
@@ -80,6 +97,9 @@ from threadpoolctl import threadpool_limits  # noqa: E402
 import sim  # noqa: E402
 
 REPS, REPS_MEDIAN, BOOT_SEED = 4000, 500, 0
+# the rule of each analysis (``analyse(..., rule=...)``, section 13): "pre" the preregistered
+# defaults of every switch, "st" the alternative seed criterion "nur Vorzeichen und gepaarter t-Test"
+RULES = {"pre": None, "st": {"seed_criterion": "vorzeichen_t"}}
 RULE_FILES = ("endpoints.py", "verdict.py", "stats.py", "gates.py")
 HARNESS_FILES = ("run.py", "sim.py")      # their SHA-256 go into the _meta rows (not into cv)
 FLUSH_ROWS, FLUSH_SECONDS = 25, 30.0
@@ -119,6 +139,10 @@ def _import_package(expect: str | None) -> dict:
         want = os.path.realpath(expect)
         if not (root == want or root.startswith(want.rstrip("/") + "/")):
             raise RuntimeError(f"dauerfeuer comes from {root}, not from under {want}")
+    if not hasattr(_ep, "normalise_rule"):
+        raise RuntimeError(f"dauerfeuer from {root} has no rule switches (section 13, analyse(..., rule=...)), which "
+                           "this run.py needs; the rule code of 2e1c46b runs with run.py and sim.py of 98a8d80 "
+                           "(README, Befehle)")
     return code_version(root)
 
 
@@ -197,19 +221,47 @@ def _subspace(bundle: dict):
     return lambda r_star, trained: ep.subspace_state(prep, r_star, with_block, BOOT_SEED, trained)
 
 
+def _r_star_trained(main: dict) -> int | None:
+    """r* of the main analysis if A2 counted as trained out (``cf.train``): the smallest of the
+    ranks that carry by the tests but were withdrawn because A2 is not trained out
+    (``carrying_ranks_withdrawn_not_trained_out``), if every smaller rank ran and is evaluable in
+    the main analysis (path arm and control, ``ranks_usable``) or was cut (``ranks_cut``); else
+    None.  Section 5, Kapazität: "r* ist der kleinste tragende Rang. Er steht nur fest, wenn A2
+    austrainiert ist (Abschnitt 4) und jeder kleinere Rang gelaufen und auswertbar ist ... oder
+    nach Abschnitt 12 gekürzt wurde", as ``endpoints.reading_states`` computes it.  Only for an A2
+    that is not trained out (or of which that is unknown)."""
+    if main.get("budget_arm_trained_out") is True:
+        raise ValueError("_r_star_trained is for an A2 that is not trained out")
+    carrying = main["carrying_ranks_withdrawn_not_trained_out"]
+    if not carrying:
+        return None
+    usable, cut = main["ranks_usable"], set(main["ranks_cut"])
+    below = [r for r in ep.RANKS if r < min(carrying)]
+    if all((usable[r]["path"] and usable[r]["control"]) or r in cut for r in below):
+        return int(min(carrying))
+    return None
+
+
 def counterfactuals(bundle: dict, res: dict) -> dict:
-    """Verdicts with one premise lifted (see the module docstring); each only re-decides."""
+    """Verdicts with one premise lifted (see the module docstring); each only re-decides on the
+    states of ``res``, the analysis of ``bundle`` with the defaults of every rule switch."""
+    if res["rule"] != ep.RULE_DEFAULTS:
+        raise ValueError(f"the counterfactuals need the analysis with the default rule, not {res['rule']}")
     main, T = res["main"], res["tests"]["main"]
     gap = main.get("gap") or {}
     trained = main.get("budget_arm_trained_out")
     negative = gap.get("negative_gap_established") or []
-    uses = gap.get("budget_arm_uses_budget")
+    # section 5, E2 "widerlegt": "Budget genutzt" on the held-out stream, and (wave 3b) on the
+    # evaluation documents at least 95 % of the active neurons of A1 per side
+    used = gap.get("budget_arm_uses_budget") is True and gap.get("eval_budget_used") is True
     small = all(f"main:l_{m}" in T and T[f"main:l_{m}"]["reject"] and T[f"main:l_{m}"]["value"] < ep.SESOI
                 and _every_seed_below(bundle, m) for m in ep.MEASURES)
     cond = dict(res["conditions"])
     variants = _counted(res)
     withdrawn = main.get("refutations_withdrawn_not_trained_out") or []
-    subspace = _subspace(bundle) if trained is not True or main.get("r_star_unknown") else None
+    not_met = main.get("fulfilments_withdrawn_not_trained_out") or []
+    smaller_rank = main.get("r_star_unknown_reason") == "smaller_rank"
+    subspace = _subspace(bundle) if trained is not True or smaller_rank else None
 
     def decide(c: dict) -> str:
         return VERDICT[verdict.decide(res["chain"], c, variants)["verdict"]]
@@ -218,26 +270,32 @@ def counterfactuals(bundle: dict, res: dict) -> dict:
     e2_open = cond["gap"] in ("unclear", "na")
     # the lock: everything for "E2 widerlegt" holds except "für kein Maß ist L_m < 0 belegt"
     c = dict(cond)
-    if e2_open and small and trained is True and uses is True and negative:
+    if e2_open and small and trained is True and used and negative:
         c["gap"] = "fail"
     out["lock"] = decide(c)
     # A2 not trained out (or unknown), section 4: "Ist A2 nicht austrainiert, sind E1, E2, E4 und
-    # der Teil „Block“ von Unterraum nicht widerlegt".  All four are lifted: the withdrawn
-    # refutations of E1 and E4, the E2 refutation that needs a trained-out A2, and Unterraum with
-    # a block that may refute.
+    # der Teil „Block“ von Unterraum nicht widerlegt ... Ist A2 nicht austrainiert oder ist das
+    # unbekannt, können E3 und Kapazität deshalb nicht erfüllt sein (ein „erfüllt“ wird unklar), und
+    # r* ist unbekannt."  All are lifted: the withdrawn refutations of E1 and E4, the E2 refutation
+    # that needs a trained-out A2, the withdrawn fulfilments of E3 and Kapazität, and Unterraum
+    # with a block that may refute and the r* of a trained-out A2.
     c = dict(cond)
     if trained is not True:
         for k in withdrawn:
             c[k] = "fail"
-        if e2_open and small and uses is True and not negative:
+        for k in not_met:
+            c[k] = "pass"
+        if e2_open and small and used and not negative:
             c["gap"] = "fail"
         if subspace(main.get("r_star"), trained)["state"] != cond["same_subspace"]:
             raise RuntimeError("subspace_state called as analyse calls it gives another state than analyse")
-        c["same_subspace"] = subspace(main.get("r_star"), True)["state"]
+        c["same_subspace"] = subspace(_r_star_trained(main), True)["state"]
     out["train"] = decide(c)
-    # r* unknown: the path part of Unterraum evaluated at the smallest carrying rank
+    # r* unknown because a smaller rank is neither evaluable nor cut: the path part of Unterraum
+    # evaluated at the smallest carrying rank (A2 is trained out there: the reason would be
+    # "not_trained_out" otherwise)
     out["rstar"] = VERDICT[res["verdict"]]
-    if main.get("r_star_unknown"):
+    if smaller_rank:
         sub = subspace(min(main["carrying_ranks"]), trained)
         out["rstar"] = decide({**cond, "same_subspace": sub["state"]})
     return out
@@ -286,33 +344,26 @@ def compact(bundle: dict, res: dict, full: bool = True) -> dict:
     return rec
 
 
-# --------------------------------------------------------------------------- the seed criterion of section 13
-def _sign_and_t(orig):
-    def crit(a, b):
-        out = orig(a, b)
-        if out["met"] is None:
-            return out
-        return {**out, "met": bool(out["consistent_sign"] and out["paired_t"])}
-    return crit
-
-
+# --------------------------------------------------------------------------- the analysis
 def analyse(bundle: dict, criterion: str = "pre") -> dict:
-    """The package's analysis; ``criterion='st'``: with the seed criterion "nur Vorzeichen und
-    gepaarter t-Test" (monkeypatch of ``stats.seed_criterion`` for this call only).
+    """The package's analysis with the rule ``RULES[criterion]``: "pre" the defaults of every
+    switch of section 13, "st" the seed criterion "nur Vorzeichen und gepaarter t-Test"
+    (``seed_criterion: vorzeichen_t``) with the other switches at their defaults.
 
-    Raises ValueError if the rule code names an input problem (``input_problems`` of its result):
-    every simulated bundle is complete by construction, so a problem means that ``sim.py`` does
-    not write the form this rule code reads.  The rule code sets such an input aside as unknown and
-    goes on, so the verdict would change without an error; here the experiment becomes an error
-    row instead (recorded, counted and retried on the next start)."""
-    orig = stats.seed_criterion
-    if criterion == "st":
-        stats.seed_criterion = _sign_and_t(orig)
-    try:
-        with threadpool_limits(limits=1, user_api="blas"):
-            res = ep.analyse(bundle, reps=REPS, reps_median=REPS_MEDIAN, boot_seed=BOOT_SEED)
-    finally:
-        stats.seed_criterion = orig
+    Raises ValueError for another ``criterion``, if the rule the result names is not that rule
+    (normalised by the package, ``endpoints.normalise_rule``), and if the rule code names an input
+    problem (``input_problems`` of its result): every simulated bundle is complete by construction,
+    so a problem means that ``sim.py`` does not write the form this rule code reads.  The rule code
+    sets such an input aside as unknown and goes on, so the verdict would change without an error;
+    here the experiment becomes an error row instead (recorded, counted and retried on the next
+    start)."""
+    if criterion not in RULES:
+        raise ValueError(f"criterion must be one of {list(RULES)}, not {criterion!r}")
+    with threadpool_limits(limits=1, user_api="blas"):
+        res = ep.analyse(bundle, reps=REPS, reps_median=REPS_MEDIAN, boot_seed=BOOT_SEED, rule=RULES[criterion])
+    want = ep.normalise_rule(RULES[criterion])
+    if res.get("rule") != want:
+        raise ValueError(f"the analysis names the rule {res.get('rule')}, not {want}")
     problems = res["input_problems"]
     if problems:
         raise ValueError(f"the rule code names {len(problems)} input problems in the simulated bundle (sim.py does not "

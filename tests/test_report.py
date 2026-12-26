@@ -10,6 +10,7 @@ independently of the loader.
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 import json
 import math
@@ -28,8 +29,8 @@ import yaml
 import test_collect as TC
 import test_endpoints_robust as R
 import test_endpoints_rule_variants_gates as T
-from dauerfeuer import collect, endpoints, gates, report, verdict
-from dauerfeuer.config import DesignCfg, PilotCfg
+from dauerfeuer import collect, endpoints, gates, pins, report, verdict
+from dauerfeuer.config import RULE_VALUES, DesignCfg, PilotCfg, RuleCfg
 from dauerfeuer.paths import RunPaths
 
 SECTIONS = ("## 1. Kopf", "## 2. Urteil", "## 3. Messkette", "## 4. Bedingungen",
@@ -762,8 +763,10 @@ def test_the_head_says_when_commits_are_mixed(tmp_path):
 # =========================================================================== the kind of experiment
 @pytest.mark.parametrize("kind, heading, sentence, plan", [
     ("main_grid", "## 2. Urteil", None,
-     "Kürzungen aus der Konfiguration gelesen: ja; 5 %-Paar mit einem Seed: ja; gekürzte Ränge: []; nicht erlaubte "
-     "Kürzungen: []; geplant, aber ohne Ergebnis: []."),
+     "Kürzungen aus der Konfiguration gelesen: ja; 5 %-Paar mit einem Seed: nein; gekürzte Ränge: []; nicht erlaubte "
+     "Kürzungen: [„A1c5 (alt_cap) ist für die Seeds [0] geplant, nicht für jeden Seed [0, 1, 2]; Abschnitt 12 kürzt "
+     "diesen Arm nie“; „A2c5 (alt_budget) ist für die Seeds [0] geplant, nicht für jeden Seed [0, 1, 2]; Abschnitt 12 "
+     "kürzt diesen Arm nie“]; geplant, aber ohne Ergebnis: []."),
     ("exploratory", "## 2. Urteil (Explorativ (Abschnitt 9): kein Urteil im Sinn der Präregistrierung)",
      "Dieses Experiment ist explorativ (Abschnitt 9; design.kind exploratory): die Regel wird angewandt, ihr Ergebnis "
      "ist kein Urteil im Sinn der Präregistrierung.",
@@ -781,8 +784,10 @@ def test_the_verdict_is_headed_by_the_kind_of_experiment(tmp_path, kind, heading
     """Only the main grid (design.kind main_grid) has a verdict in the sense of the
     preregistration: an exploratory experiment (section 9) and the smoke test say so under the
     heading of section 2, and section 12 (the cuts of the main grid) does not apply to them; the
-    calibration keeps the heading of a test of the rule.  The plan line names the one-seed pair of
-    cut 1 ("5 %-Paar mit einem Seed")."""
+    calibration keeps the heading of a test of the rule.  The configuration plans the 5 % pair for
+    seed 0 only: in the main grid the plan line names that as cuts section 12 does not allow (it
+    never cuts the pair), and a pair on one seed of a configuration's plan is no "5 %-Paar mit
+    einem Seed"."""
     cfg = TC.syn_cfg(kind=kind, arm_seeds={"A1c5": [0], "A2c5": [0]},
                      reference=dict(gates.TABLE7) if kind == "calibration" else None)
     cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 200, 100
@@ -790,7 +795,7 @@ def test_the_verdict_is_headed_by_the_kind_of_experiment(tmp_path, kind, heading
     out = report.run_report(cfg, tmp_path)
     s = read(Path(out["report_dir"]) / "summary.json")
     assert s["analysis"]["plan"]["main_grid"] is (kind == "main_grid")
-    assert s["analysis"]["plan"]["one_seed_pair"] is True
+    assert s["analysis"]["plan"]["one_seed_pair"] is False
     text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
     sections_in_order(text)
     verdict_section = section(text, 2)
@@ -881,13 +886,13 @@ CUT_MESSAGES = {
     "seeds_never_cut": (lambda d: d["planned"].update(K8=[0, 1]),
                         "K8 (capacity[8]) ist für die Seeds [0, 1] geplant, nicht für jeden Seed [0, 1, 2]; "
                         "Abschnitt 12 kürzt diesen Arm nie"),
-    "role_one_seed": (lambda d: (d.update(alt_cap=None), d["planned"].pop("A1c5")),
-                      "alt_cap hat keinen Arm in der Konfiguration; Abschnitt 12 kürzt diese Rolle nur auf einen Seed"),
-    "arm_one_seed": (lambda d: d["planned"].pop("A1c5"),
-                     "A1c5 (alt_cap) steht nicht im Plan; Abschnitt 12 kürzt diesen Arm nur auf einen Seed"),
-    "pair_two_seeds": (lambda d: d["planned"].update(A1c5=[0], A2c5=[1]),
-                       "A1c5 und A2c5 sind für die Seeds [0] und [1] geplant; Abschnitt 12 plant beide für jeden Seed "
-                       "oder kürzt beide auf denselben einen Seed"),
+    "alt_role_never_cut": (lambda d: (d.update(alt_cap=None), d["planned"].pop("A1c5")),
+                           "alt_cap hat keinen Arm in der Konfiguration; Abschnitt 12 kürzt diese Rolle nie"),
+    "alt_arm_never_cut": (lambda d: d["planned"].pop("A1c5"),
+                          "A1c5 (alt_cap) steht nicht im Plan; Abschnitt 12 kürzt diesen Arm nie"),
+    "alt_seeds_never_cut": (lambda d: d["planned"].update(A2c5=[1]),
+                            "A2c5 (alt_budget) ist für die Seeds [1] geplant, nicht für jeden Seed [0, 1, 2]; "
+                            "Abschnitt 12 kürzt diesen Arm nie"),
     "ranks_in_part": (lambda d: (d["path"].pop(2), d["planned"].pop("A4r2")),
                       "die Ränge 2 und 4 sind zum Teil gekürzt: ['path[2] (kein Arm)'] nicht im Plan, ['A4r4', 'K2', "
                       "'K4'] im Plan; Abschnitt 12 kürzt die vier Arme nur zusammen, die Ränge der Arme außerhalb des "
@@ -895,9 +900,6 @@ CUT_MESSAGES = {
     "rank_arm_some_seeds": (lambda d: d["planned"].update(K2=[0, 1]),
                             "K2 ist für die Seeds [0, 1] geplant, nicht für jeden Seed [0, 1, 2]; Abschnitt 12 kürzt "
                             "keinen Seed dieses Arms"),
-    "cut_2_before_cut_1": (lambda d: [d["planned"].pop(a) for a in ("A4r2", "A4r4", "K2", "K4")],
-                           "die Ränge 2 und 4 sind gekürzt, A1c5 und A2c5 aber nicht auf einen Seed; Abschnitt 12 "
-                           "kürzt in dieser Reihenfolge (zuerst das 5 %-Paar auf einen Seed)"),
 }
 
 
@@ -909,6 +911,15 @@ def test_the_cuts_that_section_12_does_not_allow_are_shown_in_german(name):
     items = endpoints.cuts_not_allowed(design, [0, 1, 2])
     assert [report.rule_text(x) for x in items] == [german], items
     assert report.cut_items(items) == [f"„{german}“"]
+
+
+def test_the_ranks_2_and_4_are_the_one_cut_that_section_12_allows():
+    """Section 12: "Gekürzt wird ...: die Ränge 2 und 4 (A4r2, A4r4, K2, K4)", the four together and
+    without any other cut; nothing to show in German."""
+    design = collect.design_of(TC.syn_cfg())
+    for arm in ("A4r2", "A4r4", "K2", "K4"):
+        design["planned"].pop(arm)
+    assert endpoints.cuts_not_allowed(design, [0, 1, 2]) == []
 
 
 def test_a_cut_that_section_12_does_not_allow_is_named_in_german_in_section_2():
@@ -969,11 +980,13 @@ def test_pair_check_links_without_mass_and_the_problems_of_collect_are_shown(tmp
 
 # =========================================================================== a subset of the seeds
 def test_a_subset_of_the_seeds_is_reported_apart(tmp_path):
-    """Section 13: the seeds that ran first may be evaluated before the others.  Five seeds are
-    planned and the planted "Ja" world has results for 0, 1 and 2: the full report cannot decide
-    (every arm misses two of its planned seeds); the report on the subset 0, 1, 2 is the planted
-    verdict, written apart (report/seeds_0_1_2), recording its seeds and naming the subset in its
-    head; the full report is left as it is."""
+    """An interim report on the seeds that ran first, which is no finding (the staged evaluation
+    of the seeds is no alternative of the preregistration any more).  Five seeds are planned and
+    the planted "Ja" world has results for 0, 1 and 2: the full report cannot decide (every arm
+    misses two of its planned seeds); the report on the subset 0, 1, 2 is the planted verdict,
+    written apart (report/seeds_0_1_2), recording its seeds and saying in its head that it is an
+    interim report and no finding, without referring to section 13; the full report is left as
+    it is."""
     cfg = TC.syn_cfg(n_docs=200, seeds=(0, 1, 2, 3, 4))
     cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 4000, 500
     TC.Synthetic(tmp_path, cfg, TC.planted_truth(n_docs=200)).write()
@@ -998,34 +1011,38 @@ def test_a_subset_of_the_seeds_is_reported_apart(tmp_path):
     text = (rdir / "bericht.md").read_text(encoding="utf-8")
     sections_in_order(text)
     assert text.startswith("# Bericht: syn (Seeds 0, 1, 2)\n")
-    assert ("- Seeds: **nur 0, 1, 2 von 0, 1, 2, 3, 4** (Teilmenge nach Abschnitt 13: die zuerst gelaufenen Seeds "
-            "werden vorab ausgewertet, `dauerfeuer report --seeds 0,1,2`; jeder Arm gilt als für seine geplanten Seeds "
-            "unter diesen geplant; ob eine Kürzung nach Abschnitt 12 erlaubt ist, wird am Plan der ganzen Konfiguration "
-            "geprüft; der vollständige Bericht steht in `report/`)") in section("\n" + text, 1)
+    seeds_line = [line for line in section("\n" + text, 1).splitlines() if line.startswith("- Seeds:")]
+    assert seeds_line == ["- Seeds: **Zwischenstand: nur die Seeds 0, 1, 2; kein Befund.** Der Befund ist der Bericht "
+                          "über alle geplanten Seeds in `report/`. (Geplant sind die Seeds 0, 1, 2, 3, 4.)"]
+    assert "Abschnitt 13" not in seeds_line[0]
     assert "**Urteil: Ja**" in text
     assert {p.name: p.read_bytes() for p in Path(full["report_dir"]).iterdir() if p.is_file()} == before
     assert report.run_report(cfg, tmp_path, seeds=[0, 1, 2]) == {**sub, "skipped": True}
 
 
-def test_the_5_percent_pair_on_a_seed_outside_the_subset_is_a_cut_that_section_12_allows(tmp_path):
-    """Section 12 allows cut 1, "A1c5 und A2c5 auf einen Seed", and a cut stands in the configuration
-    (section 13: "eine Kürzung gilt für alle fünf Seeds").  Five seeds are planned, the 5 % pair on
-    seed 3 only, and the planted "Ja" world has results for the seeds 0, 1 and 2.  The report on that
-    subset judges section 12 by the plan of the whole configuration: no cut outside section 12.  In
-    the subset the pair is not planned, so the variant "Deckel 5 %" did not run, and that is the one
-    reason why the verdict is open."""
+def test_the_5_percent_pair_on_a_seed_outside_the_subset_is_a_cut_that_section_12_does_not_allow(tmp_path):
+    """Section 12 never cuts A1c5 and A2c5 ("Nie gekürzt werden ... A1c5 und A2c5"), and a cut
+    stands in the configuration.  Five seeds are planned, the 5 % pair on seed 3 only, and the
+    planted "Ja" world has results for the seeds 0, 1 and 2.  The report on that subset judges
+    section 12 by the plan of the whole configuration: a cut outside section 12, named in German.
+    In the subset the pair is not planned, so the variant "Deckel 5 %" did not run as well."""
     cfg = TC.syn_cfg(n_docs=200, seeds=(0, 1, 2, 3, 4), arm_seeds={"A1c5": [3], "A2c5": [3]})
     cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 4000, 500
-    assert endpoints.cuts_not_allowed(collect.design_of(cfg), [0, 1, 2, 3, 4]) == []
+    items = TC.pair_cut([3], [0, 1, 2, 3, 4])
+    assert endpoints.cuts_not_allowed(collect.design_of(cfg), [0, 1, 2, 3, 4]) == items
     TC.Synthetic(tmp_path, cfg, TC.planted_truth(n_docs=200)).write()
     sub = report.run_report(cfg, tmp_path, seeds=[0, 1, 2])
     res = read(Path(sub["report_dir"]) / "summary.json")["analysis"]
-    assert (res["plan"]["main_grid"], res["plan"]["not_allowed"], res["plan"]["one_seed_pair"]) == (True, [], False)
+    assert (res["plan"]["main_grid"], res["plan"]["not_allowed"], res["plan"]["one_seed_pair"]) == (True, items, False)
     assert [v for v, e in res["variants"].items() if not e["ran"]] == ["cap5"]
-    assert res["verdict"] == "nicht_entscheidbar" and res["reasons"] == ["Variante nicht gelaufen: Deckel 5 %"]
-    assert not any(p.startswith("plan:") for p in res["input_problems"]), res["input_problems"]
+    assert res["verdict"] == "nicht_entscheidbar"
+    assert res["reasons"][0] == endpoints.CUT_NOT_ALLOWED + "; ".join(items)
+    assert "Variante nicht gelaufen: Deckel 5 %" in res["reasons"]
     text = (Path(sub["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
-    assert endpoints.CUT_NOT_ALLOWED.strip() not in text and "; nicht erlaubte Kürzungen: []; " in text
+    german = "; ".join(f"„{report.rule_text(x)}“" for x in items)
+    verdict_section = section(text, 2)
+    assert f"- {endpoints.CUT_NOT_ALLOWED}{german}" in verdict_section
+    assert f"; nicht erlaubte Kürzungen: [{german}]; " in verdict_section and "section 12" not in verdict_section
 
 
 # =========================================================================== descriptive only
@@ -1081,10 +1098,13 @@ def _put(path: Path, obj) -> None:
 
 
 def test_the_calibration_is_written_and_picked_up(tmp_path):
+    """The calibration's report (section 10) is written by its own report and read by the main
+    grid's, which started after it: every meta.json of the main grid records its fingerprint
+    (``calibration_sha256``).  A calibration redone later (pending, then missing) is no longer
+    the one the main grid started with."""
     truth = TC.planted_truth()
     main = TC.syn_cfg()
     main.eval.bootstrap_reps, main.eval.bootstrap_reps_median = 200, 100
-    TC.Synthetic(tmp_path, main, truth).write()      # also a stand-in calibration.json of `calib`, overwritten below
     cal = TC.syn_cfg("calib", seeds=(0,), only_cap=True, reference=dict(gates.TABLE7),
                      pilot=PilotCfg(seed=100, steps=10))
     syn = TC.Synthetic(tmp_path, cal, truth)
@@ -1095,6 +1115,9 @@ def test_the_calibration_is_written_and_picked_up(tmp_path):
     _put(choice_path, _pilot_choice())
 
     out = report.run_report(cal, tmp_path)
+    # the main grid trains after the calibration: its runs record the fingerprint of this report
+    started = TC.Synthetic(tmp_path, main, truth).write(calibration=False)
+    assert started.cal_fp == pins.calibration_fingerprint(read(Path(out["report_dir"]) / "calibration.json"))
     assert out["files"] == ["summary.json", "bericht.md", "calibration.json"] and out["verdict"] is None
     cj = read(Path(out["report_dir"]) / "calibration.json")
     a1 = truth["arms"]["A1"]["kl"]["primary"]
@@ -1108,13 +1131,22 @@ def test_the_calibration_is_written_and_picked_up(tmp_path):
     np.testing.assert_allclose(cj["values_read"]["frac_over"], truth["chain"]["cap"]["A1"]["frac_over"][0], rtol=1e-12)
     assert (cj["passed"], cj["outside_factor3"], cj["pending"], cj["missing"]) == (True, False, [], [])
     assert cj["checks"] == {"KN": True, "KA": True, "n80": True, "cancellation": True, "cap_holds": True,
-                            "scale": True, "pilot_cap_held": True}
+                            "scale": True}
+    assert cj["pilot_cap_held"] is True
     assert (cj["experiment"], cj["arm"], cj["seed"]) == ("calib", "A1", 0)
     assert cj["reported"] == {"strong_links_per_24_docs": 24.0, "pair_share_ratio": 0.4, "pair_share_median": 0.3}
     text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
     sections_in_order(text)
     assert "## 2. Urteil (Funktionstest der Regel, kein Befund)" in text
     assert "Kalibrierung bestanden: ja; außerhalb eines Faktors 3: nein." in text
+    # section 10: "der Deckel hält" of the calibration is the dense credit alone; the share of neurons over
+    # 1.15 times the cap and whether the calibration's pilot found a holding setting are reported only
+    assert (f"„Der Deckel hält“ heißt für die Kalibrierung: dichte Neuronen tragen je Seite höchstens 0,01 des Credits; "
+            f"gemessen (Query; Key) {report.fmt(cj['values_read']['dense_credit'])}. Berichtet, entscheidet nicht: Anteil "
+            f"der Neuronen über dem 1,15-Fachen des Deckels (Query; Key) {report.fmt(cj['values_read']['frac_over'])}.") \
+        in section(text, 10).splitlines()
+    assert ("Im Piloten der Kalibrierung hielt der Deckel bei einer Einstellung: ja (berichtet, entscheidet nicht)."
+            in section(text, 10).splitlines())
     assert row(table_of(section(text, 10), "Größe", "gemessen"), "`KN`")[1:] == [report.fmt(cj["values"]["KN"]),
                                                                                 "0,0062", "ja"]
     assert row(table_of(section(text, 10), "Familie", "lr-Faktor"), "cap") == [
@@ -1127,6 +1159,10 @@ def test_the_calibration_is_written_and_picked_up(tmp_path):
         {"passed": True, "outside_factor3": False}
     main_text = (Path(res["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
     assert "Aus `runs/calib/report/calibration.json`:" in main_text and "Kalibrierung bestanden: ja" in main_text
+    n_runs = sum(len(main.arm_seeds(a.name)) for a in main.arms)
+    assert (f"Fingerabdruck des Kalibrierungsberichts jetzt `{started.cal_fp[:12]}`; {n_runs} von {n_runs} gelesenen "
+            "Läufen halten ihn in ihrer meta.json fest (die Kalibrierung, mit der das Hauptraster gestartet ist); alle: "
+            "ja: die Kalibrierung zählt für die Messkette.") in section(main_text, 10)
 
     # pending: one setting of the base grid without a result
     _put(choice_path, _pilot_choice(missing=((3.0, 100.0),)))
@@ -1139,8 +1175,17 @@ def test_the_calibration_is_written_and_picked_up(tmp_path):
     s = read(Path(res["report_dir"]) / "summary.json")
     assert s["analysis"]["chain"]["calibration"] == "na" and res["verdict"] == "nicht_entscheidbar"
     assert f"Die Kalibrierung (calib) steht aus: {pending}." in s["problems"]
+    # redone after the main grid started: no longer the calibration of the main grid either
+    assert sum(p.startswith("Die Kalibrierung, mit der das Hauptraster gestartet ist, ist nicht die, die jetzt "
+                            "vorliegt") for p in s["problems"]) == 1
+    assert s["tables"]["calibration_pin"]["agrees"] is False
     main_text = (Path(res["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
     assert f"**Kalibrierung steht aus**: {pending}." in section(main_text, 10)
+    redone = pins.calibration_fingerprint(cj)
+    assert redone != started.cal_fp
+    assert (f"Fingerabdruck des Kalibrierungsberichts jetzt `{redone[:12]}`; 0 von {n_runs} gelesenen Läufen halten ihn "
+            "in ihrer meta.json fest (die Kalibrierung, mit der das Hauptraster gestartet ist); alle: nein: die "
+            "Kalibrierung fehlt in der Messkette.") in section(main_text, 10)
     checks = table_of(section(main_text, 3), "Prüfung", "Zustand")
     assert row(checks, verdict.LABELS["calibration"])[1] == "nicht auswertbar"
     assert [row(checks, verdict.LABELS[k])[1] for k in verdict.CHAIN] == \
@@ -1159,6 +1204,90 @@ def test_the_calibration_is_written_and_picked_up(tmp_path):
     assert "nicht gelaufen: `report/calibration.json` des Experiments `calib` fehlt" in section(main_text, 10)
 
 
+# section 10 of a calibration that failed before any value was checked (W3c G.1, G.2): no table of values,
+# whose empty form would say "nicht gelaufen" although a run of Arm 1 may exist (review G-F2)
+NO_VALUE_CHECKED = "Keine Werte geprüft: die Kalibrierung ist vor jeder Prüfung verfehlt."
+
+
+def calibration_part(ten: str) -> str:
+    """The part "Kalibrierung" of section 10 (from its heading to the end of the section)."""
+    return ten[ten.index("### Kalibrierung"):]
+
+
+@pytest.mark.parametrize("extension, with_run, cap_row, held, nearest_line, pending, failed", [
+    ("holds", True, ["10", "100", "ja", "ja", "2"], "ja", None, None, None),
+    ("nowhere", True, ["–", "–", "ja", "nein", "0"], "nein",
+     "Familie `cap`: der Deckel hält bei keiner Einstellung; nächstbeste Einstellung (Regel 4): lr-Faktor 1, "
+     "Koeffizient 1000, am Rand: ja.", None, None),
+    ("none", True, ["–", "–", "nein", "nein", "0"], "–", None,
+     "Raster des Piloten der Kalibrierung erweitern: 7 Einstellung(en)", None),
+    ("diverged", False, ["–", "–", "ja", "nein", "0"], "nein",
+     "Familie `cap`: der Deckel hält bei keiner Einstellung, und keine hat eine bekannte Nähe zum Halten: keine "
+     "nächstbeste Einstellung (Regel 4).", None, TC.NO_SETTING),
+])
+def test_the_report_of_a_calibration_shows_the_pilot_choice_of_rule_4(tmp_path, extension, with_run, cap_row, held,
+                                                                      nearest_line, pending, failed):
+    """Section 10 of the report and ``calibration.json`` when the calibration's pilot extends
+    its grid by rule 4 towards the setting that misses the cap least (``TC.fallback_cap_arms``):
+    holding at (10, 100) of that extension, the choice is (10, 100) on the edge with 2 settings
+    that hold, the pilot's cap held and the calibration is checked; holding nowhere, the
+    next-best setting (1, 1000) is named and the pilot's cap did not hold; with the extension not
+    trained the calibration is pending, nothing is final and the recomputed choice is not the
+    stored one (named in section 11); with every cap arm diverged no setting has a nearness:
+    no next-best setting, so Arm 1 cannot run and the calibration has failed, with the reason
+    (W3c G.1; it used to be pending, "Kalibrierungslauf mit der nächstbesten Einstellung
+    fehlt"), whether a value lies outside a factor 3 unknown (no value checked; review G-F1), and
+    instead of a table of values the line that no value was checked (review G-F2)."""
+    cal = TC.syn_cfg("calib", seeds=(0,), only_cap=True, reference=dict(gates.TABLE7),
+                     pilot=PilotCfg(seed=100, steps=10))
+    syn = TC.Synthetic(tmp_path, cal, TC.planted_truth())
+    if with_run:
+        syn.write_run("A1", 0)
+    syn.write_baselines()
+    syn.write_selfcheck()
+    if extension == "diverged":
+        arms = [TC.pilot_arm("cap", lr, coef, objective="NaN", holds=False,
+                             diverged={"step": 3, "error": "loss is NaN"}) for lr, coef in TC.BASE_GRID]
+        entries = {}
+    else:
+        arms = TC.fallback_cap_arms(extension)
+        entries = {"holds": {"cap": TC.setting_entry("cap", 10.0, 100.0, at_edge=True, extended=True)},
+                   "nowhere": {"cap_nearest": TC.setting_entry("cap", 1.0, 1000.0, at_edge=True, extended=True)},
+                   "none": {}}[extension]
+    _put(RunPaths.make(tmp_path, "calib").pilot_choice_json, TC.pilot_file(arms, **entries))
+    out = report.run_report(cal, tmp_path)
+    cj = read(Path(out["report_dir"]) / "calibration.json")
+    assert cj["pilot_cap_held"] is {"ja": True, "nein": False, "–": None}[held]
+    if failed is not None:
+        assert (cj["passed"], cj["outside_factor3"], cj["pending"], cj["checks"], cj["problems"]) == (
+            False, None, [], {}, [failed])
+    elif pending is None:
+        assert (cj["passed"], cj["pending"]) == (True, [])
+    else:
+        assert (cj["passed"], cj["pending"]) == (None, [pending])
+    text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    ten = section(text, 10)
+    assert row(table_of(ten, "Familie", "lr-Faktor"), "cap") == ["cap", *cap_row, "[]"]
+    consistent = "nein" if extension == "none" else "ja"
+    assert (f"Pilot des Experiments `calib`, Seed 100, 10 Schritte; abgeschlossen: ja; nachgerechnete Wahl gleich der "
+            f"gespeicherten (Wahl und nächstbeste Einstellung jeder Familie): {consistent}.") in ten.splitlines()
+    assert [line for line in ten.splitlines() if line.startswith("Familie `cap`")] == \
+        ([] if nearest_line is None else [nearest_line])
+    assert (f"Im Piloten der Kalibrierung hielt der Deckel bei einer Einstellung: {held} (berichtet, entscheidet "
+            "nicht).") in ten.splitlines()
+    if pending is not None:
+        assert f"**Kalibrierung steht aus**: {pending}." in ten.splitlines()
+    if failed is not None:
+        assert f"**Kalibrierung verfehlt**: {failed}" in ten.splitlines() and "steht aus" not in ten
+        assert NO_VALUE_CHECKED in ten.splitlines() and "nicht gelaufen" not in calibration_part(ten)
+    else:
+        assert NO_VALUE_CHECKED not in ten
+    if extension == "none":
+        assert ("- Pilot: nach den Armen in runs/calib/pilot_choice.json ist die Wahl der Familie cap nicht endgültig "
+                "(0 Einstellung(en) des Grundrasters ohne Ergebnis, 7 Einstellung(en) der Erweiterung ausstehend).") \
+            in section(text, 11).splitlines()
+
+
 def test_a_calibration_against_another_reference_is_not_checked(tmp_path):
     other = {**gates.TABLE7, "KN": 0.007}
     cal = TC.syn_cfg("calib", seeds=(0,), only_cap=True, reference=other, pilot=PilotCfg(seed=100, steps=10))
@@ -1170,6 +1299,85 @@ def test_a_calibration_against_another_reference_is_not_checked(tmp_path):
     assert cj["passed"] is None and cj["pending"] == [] and "ist nicht Tabelle 7" in cj["problems"][0]
     text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
     assert "**Kalibrierung nicht geprüft** (Gründe unten)." in text and "ist nicht Tabelle 7" in section(text, 10)
+
+
+def test_a_calibration_whose_pilot_delivered_no_setting_fails_and_the_main_grid_needs_a_decision(tmp_path):
+    """W3c G.1, section 10: "Gibt es nach Regel 4 weder eine gewählte noch eine nächstbeste
+    Einstellung (etwa weil jede divergiert ist), kann Arm 1 nicht laufen, und die Kalibrierung ist
+    verfehlt"; "Wird die Kalibrierung verfehlt, startet das Hauptraster nicht ohne Eriks
+    Entscheidung".  Every cap arm of the calibration's pilot diverged, and a run of Arm 1 exists
+    anyway (it does not count): ``calibration.json`` says failed with the reasons, section 10 of
+    both reports says "verfehlt" with them (not "steht aus"), the training of the main grid
+    refuses without a decision (``train.calibration_blockers``), and the main grid that started
+    with this report has a failed calibration in its chain.  No value was checked: whether one
+    lies outside a factor 3 is unknown, so the main grid's analysis names that caveat as not
+    checkable (section 7) and does not state it (review G-F1: ``outside_factor3`` used to be
+    False, which dropped it), and section 10 has no table of values, whose empty form said
+    "nicht gelaufen" although the run exists (review G-F2)."""
+    from dauerfeuer import train
+
+    truth = TC.planted_truth()
+    main = TC.syn_cfg()
+    main.eval.bootstrap_reps, main.eval.bootstrap_reps_median = 200, 100
+    cal = TC.syn_cfg("calib", seeds=(0,), only_cap=True, reference=dict(gates.TABLE7),
+                     pilot=PilotCfg(seed=100, steps=10))
+    syn = TC.Synthetic(tmp_path, cal, truth)
+    syn.write_run("A1", 0)
+    syn.write_baselines()
+    syn.write_selfcheck()
+    _put(RunPaths.make(tmp_path, "calib").pilot_choice_json, TC.pilot_file(TC.no_setting_cap_arms("diverged")))
+    out = report.run_report(cal, tmp_path)
+    cj = read(Path(out["report_dir"]) / "calibration.json")
+    assert (cj["passed"], cj["outside_factor3"], cj["pending"], cj["checks"], cj["values"], cj["values_read"]) == (
+        False, None, [], {}, {}, {})
+    assert (cj["problems"], cj["pilot_cap_held"]) == ([TC.NO_SETTING, TC.STRAY_RUN], False)
+    line = (f"**Kalibrierung verfehlt**: {TC.NO_SETTING.rstrip('.')}; {TC.STRAY_RUN}")
+    ten = section((Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8"), 10)
+    assert line in ten.splitlines() and "steht aus" not in ten
+    assert ten.count(TC.NO_SETTING.rstrip(".")) == 1          # the reasons stand in the line, not again below it
+    assert "Deckel-Arm `A1`, Seed 0." in ten.splitlines()
+    assert NO_VALUE_CHECKED in ten.splitlines() and "nicht gelaufen" not in calibration_part(ten)
+    assert train.calibration_blockers(main, tmp_path) == ["Die Kalibrierung (calib) ist verfehlt."]
+
+    started = TC.Synthetic(tmp_path, main, truth).write(calibration=False)
+    assert started.cal_fp == pins.calibration_fingerprint(cj)
+    res = report.run_report(main, tmp_path)
+    s = read(Path(res["report_dir"]) / "summary.json")
+    assert s["analysis"]["chain"]["calibration"] == "fail"
+    assert {k: s["analysis"]["chain_details"]["calibration"][k] for k in ("passed", "outside_factor3")} == \
+        {"passed": False, "outside_factor3": None}
+    assert not any(p.startswith("Die Kalibrierung (calib) steht aus") for p in s["problems"])
+    factor3 = [c for c in s["analysis"]["caveats_not_checked"] if "außerhalb eines Faktors 3" in c]
+    assert len(factor3) == 1 and factor3[0].startswith("Vorbehalt nicht prüfbar")
+    assert not any("Tabelle 7" in c for c in s["analysis"]["notes"])        # not triggered: unknown
+    main_text = (Path(res["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    assert line in section(main_text, 10).splitlines()
+    assert NO_VALUE_CHECKED in section(main_text, 10).splitlines()
+    assert "nicht gelaufen" not in calibration_part(section(main_text, 10))
+    assert f"- {factor3[0]}" in main_text.splitlines()
+    assert row(table_of(section(main_text, 3), "Prüfung", "Zustand"), verdict.LABELS["calibration"])[1] == "widerlegt"
+
+
+def test_a_calibration_without_one_planned_cap_seed_is_reported_as_failed(tmp_path):
+    """W3c G.2: a calibration whose cap arm plans two seeds is an error of the configuration:
+    ``calibration.json`` says failed (not pending) with the problem, whether a value lies outside
+    a factor 3 unknown (review G-F1), and section 10 says "verfehlt" with it and that no value was
+    checked -- not "nicht gelaufen", although a run of the cap arm exists (review G-F2)."""
+    cal = TC.syn_cfg("calib", seeds=(0, 1), only_cap=True, reference=dict(gates.TABLE7),
+                     pilot=PilotCfg(seed=100, steps=10))
+    syn = TC.Synthetic(tmp_path, cal, TC.planted_truth())
+    syn.write_run("A1", 0)
+    syn.write_baselines()
+    syn.write_selfcheck()
+    _put(RunPaths.make(tmp_path, "calib").pilot_choice_json, _pilot_choice(outside=()))
+    out = report.run_report(cal, tmp_path)
+    cj = read(Path(out["report_dir"]) / "calibration.json")
+    text = "die Kalibrierung braucht einen Deckel-Arm mit genau einem geplanten Seed (Arm A1, Seeds [0, 1])."
+    assert (cj["passed"], cj["outside_factor3"], cj["pending"], cj["checks"], cj["problems"], cj["pilot_cap_held"]) == (
+        False, None, [], {}, [text], True)
+    ten = section((Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8"), 10)
+    assert f"**Kalibrierung verfehlt**: {text}" in ten.splitlines() and "steht aus" not in ten
+    assert NO_VALUE_CHECKED in ten.splitlines() and "nicht gelaufen" not in calibration_part(ten)
 
 
 # =========================================================================== no torch
@@ -1189,6 +1397,374 @@ def test_the_report_path_does_not_import_torch(yes_world, tmp_path):
                           cwd=Path(report.__file__).parents[1])
     assert done.returncode == 0, done.stderr[-3000:]
     assert done.stdout.strip() == "False"
+
+
+# =========================================================================== wave 3b
+def test_every_value_of_a_rule_switch_has_its_text():
+    """The switches of the decision rule (docs/praeregistrierung.md, section 13): the report knows
+    every key and value of the configuration (``config.RULE_VALUES``) and of the rule code
+    (``endpoints.RULE_VALUES``), in their order, the first value being the default ("Vorgabe");
+    each line names the row of section 13 and what the value says."""
+    assert list(report.RULE_SWITCHES) == list(RULE_VALUES) == list(endpoints.RULE_VALUES)
+    for key, (_, texts) in report.RULE_SWITCHES.items():
+        assert tuple(texts) == tuple(RULE_VALUES[key]) == tuple(endpoints.RULE_VALUES[key]), key
+    defaults = dataclasses.asdict(RuleCfg())
+    assert defaults == endpoints.RULE_DEFAULTS
+    assert report.rule_switches(defaults) == [
+        "Seed-Kriterium: Vorgabe (Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test)",
+        "Kleinster relevanter Effekt: Vorgabe (eine belegte Lücke unter 10 % ist ein Nein)",
+        "Nachbarn ohne Vergleich: Vorgabe (ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt)",
+        "Block und Pfad: Vorgabe (F zwischen Block und Pfad ist ein Vorbehalt)",
+        "Sperre „L_m < 0 belegt“: Vorgabe (E2 ist weder erfüllt noch widerlegt, solange für ein Maß L_m < 0 belegt "
+        "ist)"]
+    lines = report.rule_switches({**defaults, "sesoi": "wortlaut", "negative_gap_lock": "jeder_seed"})
+    assert lines[1] == ("Kleinster relevanter Effekt: **Alternative** `sesoi: wortlaut` (jede Lücke über dem "
+                        "Seed-Rauschen zählt)")
+    assert lines[4] == ("Sperre „L_m < 0 belegt“: **Alternative** `negative_gap_lock: jeder_seed` (die Sperre greift "
+                        "nur, wenn L_m < 0 zusätzlich in jedem Seed als Punktschätzung gilt)")
+    assert [lines[i] for i in (0, 2, 3)] == [report.rule_switches(defaults)[i] for i in (0, 2, 3)]
+    with pytest.raises(ValueError, match=r"rule\.sesoi 'aus' is not one of \['an', 'wortlaut'\]"):
+        report.rule_switches({**defaults, "sesoi": "aus"})
+
+
+def test_the_head_names_the_rule_switches_and_the_analysis_applies_them(tmp_path):
+    """The section ``rule`` of the configuration (section 13): the head names all five switches,
+    "Vorgabe" or the alternative; summary.json records them under ``rule``; the stored analysis is
+    the rule applied to the loader's bundle with these switches.  Planted (the world of
+    test_collect, 12 documents): the seed criterion "nur Vorzeichen und gepaarter t-Test", and
+    blocks without comparison set as a caveat, so the planted shares without comparison set
+    (largest over the seeds with block: 2 % of the dense credit, 5 % of the damage) stand as that
+    caveat next to the verdict.  A switch changed after the runs were written fails the check
+    "Daten" through the configuration hash."""
+    cfg = TC.syn_cfg()
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 200, 100
+    cfg.rule = RuleCfg(seed_criterion="vorzeichen_t", uncovered_blocks="vorbehalt")
+    cfg.validate()
+    TC.Synthetic(tmp_path, cfg, TC.planted_truth()).write()
+    out = report.run_report(cfg, tmp_path)
+    rdir = Path(out["report_dir"])
+    s = read(rdir / "summary.json")
+    rule = {**endpoints.RULE_DEFAULTS, "seed_criterion": "vorzeichen_t", "uncovered_blocks": "vorbehalt"}
+    assert s["rule"] == rule and s["analysis"]["rule"] == rule
+    col = collect.collect(cfg, tmp_path)
+    assert col["problems"] == []
+    assert s["analysis"] == collect.jsonable(endpoints.analyse(col["bundle"], reps=200, reps_median=100,
+                                                               boot_seed=cfg.eval.bootstrap_seed, rule=rule))
+    assert s["seed_criteria"] and {c["mode"] for c in s["seed_criteria"]} == {"vorzeichen_t"}
+    text = (rdir / "bericht.md").read_text(encoding="utf-8")
+    head = section(text, 1).splitlines()
+    at = head.index("- Schalter der Entscheidungsregel (Abschnitt 13, Abschnitt `rule` der Konfiguration):")
+    assert head[at + 1:at + 6] == [
+        "  - Seed-Kriterium: **Alternative** `seed_criterion: vorzeichen_t` (nur Vorzeichen und gepaarter t-Test)",
+        "  - Kleinster relevanter Effekt: Vorgabe (eine belegte Lücke unter 10 % ist ein Nein)",
+        "  - Nachbarn ohne Vergleich: **Alternative** `uncovered_blocks: vorbehalt` (Blöcke ohne Vergleichsmenge bleiben "
+        "außen vor, ihr Anteil steht als Vorbehalt neben dem Urteil)",
+        "  - Block und Pfad: Vorgabe (F zwischen Block und Pfad ist ein Vorbehalt)",
+        "  - Sperre „L_m < 0 belegt“: Vorgabe (E2 ist weder erfüllt noch widerlegt, solange für ein Maß L_m < 0 belegt "
+        "ist)"]
+    caveat = ("Blöcke ohne Vergleichsmenge tragen bis zu 2 % des dichten Credits und bis zu 5 % des Schadens "
+              "S_KA(nichts) (Abschnitt 13, Nachbarn ohne Vergleich).")
+    assert caveat in s["analysis"]["notes"] and f"- {caveat}" in section(text, 2).splitlines()
+    assert ("erfüllt, wenn das gleiche Vorzeichen in jedem Seed und der gepaarte t-Test über die Seeds gelten (Schalter "
+            "`seed_criterion: vorzeichen_t`, Abschnitt 13); die SD innerhalb der Seeds wird berichtet):") in section(text, 5)
+    # the same world under the defaults: no such caveat, the seed criterion of the wording
+    default = TC.syn_cfg()
+    default.eval.bootstrap_reps, default.eval.bootstrap_reps_median = 200, 100
+    TC.Synthetic(tmp_path / "default", default, TC.planted_truth()).write()
+    s0 = read(Path(report.run_report(default, tmp_path / "default")["report_dir"]) / "summary.json")
+    assert s0["rule"] == endpoints.RULE_DEFAULTS and s0["analysis"]["rule"] == endpoints.RULE_DEFAULTS
+    assert caveat not in s0["analysis"]["notes"] and {c["mode"] for c in s0["seed_criteria"]} == {"wortlaut_plus"}
+    # a switch changed after the runs were written: every result file holds another configuration hash
+    cfg.rule = RuleCfg(sesoi="wortlaut")
+    col = collect.collect(cfg, tmp_path)
+    assert col["bundle"]["chain"]["data_ok"] is False
+    assert any(p.startswith("Datenprüfung: ") and "gehören zu einer anderen Konfiguration als der gelesenen "
+               "(config_sha256)" in p for p in col["problems"]), col["problems"]
+
+
+def test_the_seed_criterion_follows_its_switch():
+    """Section 13, row "Seed-Kriterium": with ``seed_criterion: vorzeichen_t`` the criterion is met
+    by the same sign in every seed and the paired t-test alone.  Planted: A1 against A2 with the
+    per-seed differences 0.1, 0.1, 0.05 (KN; KA twice that): the same sign, and the paired t-test
+    holds (KN: mean 0.0833 above 4.303 times 0.0289 / sqrt 3 = 0.0717), but the mean difference is
+    far below the SD within the seeds (1.0): the default is not met, the alternative is.  The
+    parts are those computed by hand, the same in both modes."""
+    a1, a2 = [1.0, 2.0, 3.0], [0.9, 1.9, 2.95]
+    bundle = {"design": {"cap": "A1", "budget": "A2", "path": {}, "capacity": {}},
+              "arms": {"A1": _arm(a1), "A2": _arm(a2)}}
+    default = report.seed_criteria(bundle)
+    alt = report.seed_criteria(bundle, {**endpoints.RULE_DEFAULTS, "seed_criterion": "vorzeichen_t"})
+    assert report.seed_criteria(bundle, dict(endpoints.RULE_DEFAULTS)) == default
+    assert [(c["endpoint"], c["measure"]) for c in default] == [(c["endpoint"], c["measure"]) for c in alt] == \
+        [("E2", m) for m in collect.MEASURES]
+    for c0, c1 in zip(default, alt):
+        factor = {"KN": 1.0, "KA": 2.0}[c0["measure"]]
+        hand = _by_hand([factor * x for x in a1], [factor * x for x in a2])
+        assert (hand["consistent_sign"], hand["exceeds_within_sd"], hand["paired_t"]) == (True, False, True)
+        for c in (c0, c1):
+            for key in ("consistent_sign", "exceeds_within_sd", "paired_t"):
+                assert c[key] is bool(hand[key]), key
+            np.testing.assert_allclose([c["diff"], c["sd_within"]], [hand["diff"], hand["sd_within"]], rtol=1e-12)
+        assert (c0["mode"], c0["met"]) == ("wortlaut_plus", False) and (c1["mode"], c1["met"]) == ("vorzeichen_t", True)
+
+
+def test_the_linear_known_answer_stands_next_to_the_verdict(yes_world):
+    """Section 8, "Eigene Schwellen": "LIN/KL_m(A1) steht je Maß neben dem Urteil".  Recomputed by
+    hand from the loader's bundle: per measure the largest per-seed mean KL of LIN over the mean
+    KL of A1 over seeds and documents; planted LIN at 5 % of A1 with the seed factor 1 + 0.01 s,
+    so about 0.05 times 1.02 / 1.01."""
+    w = yes_world
+    b = collect.collect(w.cfg, w.root)["bundle"]
+    worst = {}
+    for m in collect.MEASURES:
+        lin, a1 = (np.asarray(b["arms"][a]["kl"]["primary"][m], dtype=np.float64) for a in ("LIN", "A1"))
+        worst[m] = float(lin.mean(axis=1).max() / a1.mean())
+        assert worst[m] == pytest.approx(0.05 * 1.02 / 1.01, rel=5e-3), m
+    assert w.summary["analysis"]["chain_details"]["known_answer_linear"]["worst_relative"] == \
+        pytest.approx(worst, rel=1e-12)
+    line = (f"Bekannte Antwort LIN gegen KL_m(A1) (größte mittlere KL von LIN über die Seeds geteilt durch die mittlere "
+            f"KL des Deckel-Arms, Grenze 0,1): KA {report.fmt(worst['KA'])}; KN {report.fmt(worst['KN'])}; Zustand "
+            f"{verdict.STATE_LABELS['pass']} (Zeile „bekannte Antwort: lineare Neuanpassung erreicht KL nahe null“ "
+            "unter „Messkette“).")
+    assert line in section(w.text, 2).splitlines()
+    assert report._linear_line({"chain": {"known_answer_linear": None}, "chain_details": {}})[0].endswith(
+        "Grenze 0,1): unbekannt; Zustand fehlt (Zeile „bekannte Antwort: lineare Neuanpassung erreicht KL nahe null“ "
+        "unter „Messkette“).")
+
+
+SCALE_ROWS = ("L_m: Lücke KL(Deckel) − KL(Budget)", "S_m(nichts): Schaden ohne den dichten Block",
+              "D_m(r*): KL(Kontrolle) − KL(Pfad), Rang r*")
+
+
+def test_the_effects_are_shown_on_the_scale_of_the_measuring_chain(yes_world):
+    """Section 5, "Effekte auf der Skala der Messkette" (descriptive): L_m, S_m(nichts) and D_m(r*),
+    the estimates of the main family, each also over the scale that the chain row "Skala" reads:
+    KN over the KL of the mean ablation, KA over the KL of uniform attention.  Known answers: a
+    hand-made analysis (L 0.5 and 1 over the scales 2 and 4: 0.25 each; S 0.1 over 2; an unknown
+    estimate; r* unknown: no D; no scale: no share), and the planted scale of the "Ja" world (20
+    and 10 times SCALE of the measure)."""
+    res = {"tests": {"main": {"main:L_KN": {"value": 0.5}, "main:L_KA": {"value": 1.0}, "main:S_KN": {"value": 0.1},
+                              "main:S_KA": {"value": "NaN"}}},
+           "main": {"r_star": None}}
+    lines = report._scale(res, {"bundle": {"chain": {"scale": {"KN_mean_ablation": 2.0, "KA_uniform": 4.0}}}})
+    assert lines[0] == ("Effekte auf der Skala der Messkette (beschreibend; Schätzwerte der Hauptfamilie, r* = –; Skala "
+                        "KN: KL bei Mittelwert-Ablation der Attention-Schicht 2, KA: KL gegen gleichverteilte Attention "
+                        "4):")
+    assert collect.MEASURES == ("KA", "KN")
+    assert table_of("\n".join(lines), "Größe", "Maß", "Wert", "Anteil an der Skala") == [
+        [SCALE_ROWS[0], "KA", "1", "0,25"], [SCALE_ROWS[0], "KN", "0,5", "0,25"],
+        [SCALE_ROWS[1], "KA", "unbekannt", "unbekannt"], [SCALE_ROWS[1], "KN", "0,1", "0,05"],
+        [SCALE_ROWS[2], "KA", "r* unbekannt", "–"], [SCALE_ROWS[2], "KN", "r* unbekannt", "–"]]
+    res["main"]["r_star"] = 2
+    rows = table_of("\n".join(report._scale(res, {"bundle": {"chain": {}}})), "Größe", "Maß", "Wert")
+    assert rows[1] == [SCALE_ROWS[0], "KN", "0,5", "–"] and rows[5] == [SCALE_ROWS[2], "KN", "–", "–"]
+    # the planted "Ja"
+    w = yes_world
+    res = w.summary["analysis"]
+    scale = w.truth["chain"]["scale"]
+    assert (scale["KN_mean_ablation"], scale["KA_uniform"]) == (20 * T.SCALE["KN"], 10 * T.SCALE["KA"])
+    r_star = res["main"]["r_star"]
+    assert r_star is not None
+    rows = table_of(section(w.text, 5), "Größe", "Maß", "Wert", "Anteil an der Skala")
+    assert len(rows) == 6
+    for key, label in zip("LSD", SCALE_ROWS):
+        for m, ref in (("KN", scale["KN_mean_ablation"]), ("KA", scale["KA_uniform"])):
+            value = res["tests"]["main"][f"main:{key}_{m}" + (f"_r{r_star}" if key == "D" else "")]["value"]
+            assert row(rows, label, m)[2:] == [report.fmt(value), report.fmt(value / ref)], (key, m)
+
+
+def _sized_neighbors(bundle: dict) -> None:
+    """The ten draws of the pair 0-1 with sums constant over the documents: F 0.2 of the neighbours
+    against F 0.95 of the block, Σ⟨x,x⟩(Nachbarn) / Σ⟨x,x⟩(Block) = 0.1 (j + 1) and the same for y
+    0.15 (j + 1) for the draw j (medians 0.55 and 0.825); the pair 1-2 without a value."""
+    def side(f, xx, yy):
+        return {"xy": np.full(T.N_SUB, f * math.sqrt(xx * yy)), "xx": np.full(T.N_SUB, xx), "yy": np.full(T.N_SUB, yy)}
+    bundle["subspace"]["neighbors"]["0-1"] = [{"nb": side(0.2, 0.3 * (j + 1), 0.3 * (j + 1)),
+                                               "block": side(0.95, 3.0, 2.0)} for j in range(10)]
+    bundle["subspace"]["neighbors"]["1-2"] = [None] * 10
+
+
+def test_the_size_of_the_neighbours_stands_next_to_f():
+    """Section 6, Nachbarn: next to F of the neighbour draws of each seed pair, how large the
+    neighbours are against the block over the same heads -- the medians over the draws of
+    Σ⟨x,x⟩(Nachbarn) / Σ⟨x,x⟩(Block) and of the same for y -- as the rule computes them
+    (``subspace["neighbors"][pair]["size_ratio"]``).  Planted (:func:`_sized_neighbors`): 0.55 and
+    0.825 for the pair 0-1; "–" for a pair without a value."""
+    b = T.make_bundle(mutate=_sized_neighbors)
+    res = endpoints.analyse(copy.deepcopy(b), reps=200, reps_median=100)
+    assert res["subspace"]["neighbors"]["0-1"]["size_ratio"] == pytest.approx({"xx": 0.55, "yy": 0.825}, rel=1e-12)
+    rows = table_of("\n".join(report._endpoints(res, [], {"bundle": b})), "Vergleich", "Paar", "F", "Intervall",
+                    "Größe Nachbarn ÷ Block (x; y)")
+    assert row(rows, "`neighbors` (Nachbarn)", "0-1") == ["`neighbors` (Nachbarn)", "0-1", report.fmt([0.2] * 10), "–",
+                                                         "0,55; 0,825"]
+    assert row(rows, "`neighbors` (Block, dieselben Heads)", "0-1")[2:] == [report.fmt([0.95] * 10), "–", "–"]
+    assert row(rows, "`neighbors` (Nachbarn)", "1-2")[4] == "–; –"
+    want = res["subspace"]["neighbors"]["0-2"]["size_ratio"]
+    assert row(rows, "`neighbors` (Nachbarn)", "0-2")[4] == f"{report.fmt(want['xx'])}; {report.fmt(want['yy'])}"
+
+
+def test_the_training_gap_is_shown_with_its_trigger(yes_world):
+    """Section 4, "Gelaufen, austrainiert": the smoothed gap in the fidelity error on the training
+    batches at 75 % and at the end, A1's error at the end, and the trigger "A2 holt noch auf" in
+    words with its numbers.  Planted (test_collect's logs): the gap 0.10 at 75 % and 0.09 at the
+    end, A1 at 1.09; the increase -0.01 is below 0.25 x 0.10 = 0.025 and 0.025 x 1.09 = 0.02725:
+    not fired.  By hand: 0.1 -> 0.2 with A1 at 1 fires (0.1 above 0.025 and 0.025); a negative
+    gap at 75 % counts as 0; without the trigger's numbers it is not checkable, and R's text
+    saying so stands under the caveats that cannot be checked."""
+    w = yes_world
+    gap = w.summary["tables"]["training_gap"]
+    assert gap == pytest.approx({"gap_75": 0.10, "gap_end": 0.09, "cap_end": 1.09}, rel=1e-9)
+    main = w.summary["analysis"]["main"]
+    assert (main["training_gap_grows"], main["budget_arm_trained_out"]) == (False, True)
+    assert ("- Budget-Arm austrainiert: ja; „A2 holt noch auf“ ausgelöst: nein (siehe „Lücke im Treue-Fehler der "
+            "Trainings-Batches“ unter „Kontrollen“); weil nicht austrainiert zurückgenommen: Widerlegungen [], "
+            "Erfüllungen []") in section(w.text, 5).splitlines()
+    lines = section(w.text, 6).splitlines()
+    at = lines.index("### Lücke im Treue-Fehler der Trainings-Batches")
+    assert lines[at + 2] == ("Geglättete Lücke im Treue-Fehler der Trainings-Batches zwischen Deckel- und Budget-Arm "
+                             "(A1 minus A2, Mittel über die Seeds): bei 75 % der Schritte 0,1, am Ende 0,09; Treue-Fehler "
+                             "des Deckel-Arms am Ende 1,09.")
+    words = ("Auslöser „A2 holt noch auf“ (Abschnitt 4; dann ist A2 nicht austrainiert): Die Lücke am Ende ist positiv "
+             "und liegt um mehr als 0,25 ihres Werts bei 75 % (ein Wert unter 0 zählt als 0) und um mehr als 0,025 des "
+             "Treue-Fehlers des Deckel-Arms am Ende über diesem Wert.")
+    assert lines[at + 4] == (f"{words} Hier: Zuwachs -0,01 gegen 0,025 (Anteil des Werts bei 75 %) und 0,02725 (Anteil "
+                             "des Treue-Fehlers des Deckel-Arms). Ausgelöst: nein.")
+    for g, fired, numbers in (({"gap_75": 0.1, "gap_end": 0.2, "cap_end": 1.0}, True, "Zuwachs 0,1 gegen 0,025"),
+                              ({"gap_75": -0.05, "gap_end": 0.03, "cap_end": 1.0}, True, "Zuwachs 0,03 gegen 0")):
+        assert endpoints.training_gap_grows({"training_gap": g}) is fired
+        text = report._training_gap({"main": {"training_gap_grows": fired}}, g)[4]
+        assert f" Hier: {numbers} (Anteil des Werts bei 75 %) und 0,025 (Anteil " in text and text.endswith(
+            " Ausgelöst: ja.")
+    old = report._training_gap({"main": {"training_gap_grows": None}}, {"gap_75": 0.1, "gap_end": 0.2})[4]
+    assert old == f"{words} Ausgelöst: nicht prüfbar."
+    assert report._training_gap(None, {"gap_75": 0.1, "gap_end": 0.2})[4] == \
+        f"{words} Ausgelöst: nicht prüfbar (ohne Auswertung nach der Regel)."
+    assert report._training_gap(None, None)[2].startswith("nicht gelaufen: die Trainingsprotokolle")
+    res = endpoints.analyse(T.make_bundle(mutate=lambda b: b.pop("training_gap")), reps=200, reps_median=100)
+    untested = ("Auslöser nicht prüfbar: Ob die Lücke im Treue-Fehler der Trainings-Batches im letzten Viertel weiter "
+                "gewachsen ist (A2 holt noch auf), ist unbekannt.")
+    assert untested in res["caveats_not_checked"]
+    lines = report._verdict(TC.syn_cfg(), res)
+    assert f"- {untested}" in lines[lines.index("Nicht prüfbare Vorbehalte:"):]
+
+
+def test_the_budget_parity_on_the_evaluation_documents_is_named(yes_world):
+    """Section 5, E2: "erfüllt" needs A2 at most at 105 % of A1's active neurons on the evaluation
+    documents in every seed and side, "widerlegt" at least at 95 % (the gap details
+    ``eval_ratio_ok``, ``eval_budget_used``).  Planted: ratios between 0.99 and 1.01, so both
+    hold."""
+    w = yes_world
+    planted = np.asarray(w.truth["chain"]["budget"]["A2"]["active_ratio_eval"])
+    assert planted.shape == (3, 2) and planted.min() >= 0.99 and planted.max() <= 1.01
+    gap = w.summary["analysis"]["main"]["gap"]
+    assert (gap["eval_ratio_ok"], gap["eval_budget_used"]) == (True, True)
+    line = [x for x in section(w.text, 5).splitlines() if x.startswith("- M* (Maße mit belegter Lücke): ")]
+    assert len(line) == 1 and line[0].endswith(
+        "; auf den Auswertungsdokumenten höchstens 105 % der aktiven Neuronen des Deckel-Arms (für „erfüllt“): ja, "
+        "mindestens 95 % (für „widerlegt“): ja"), line
+
+
+def test_runs_that_did_not_run_are_listed_per_seed(tmp_path, yes_world):
+    """Section 8: every run whose meta.json records that it diverged or that it was not trained,
+    per arm and seed, with the step and the error or with the reason; the planted "Ja" world has
+    none.  Planted: A1 seed 1 diverged at step 12 ("loss is NaN"), so A2 seed 1 was not trained;
+    both are named once under the problems."""
+    assert "Keiner: kein gelesener Lauf ist divergiert oder wurde nicht trainiert." in section(yes_world.text, 8)
+    cfg = TC.syn_cfg()
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 200, 100
+    syn = TC.write_world(tmp_path, cfg)
+    reason = "die Budgetquelle A1, Seed 1 ist nicht gelaufen"
+    TC.record(syn, syn.paths.arm_meta(1, "A1"), diverged={"step": 12, "error": "loss is NaN"})
+    TC.record(syn, syn.paths.arm_meta(1, "A2"), not_trained={"reason": reason})
+    for arm in ("A1", "A2"):
+        for path in (syn.paths.weights(1, arm), syn.paths.eval_json(1, arm), syn.paths.eval_npz(1, arm),
+                     syn.paths.paircheck_json(1, arm)):
+            path.unlink()
+    syn.paths.decompose_json(1, "A2").unlink()
+    syn.paths.decompose_npz(1, "A2").unlink()
+    out = report.run_report(cfg, tmp_path)
+    s = read(Path(out["report_dir"]) / "summary.json")
+    assert s["tables"]["runs"]["A1"]["not_run"] == {"1": {"status": "diverged", "step": 12, "error": "loss is NaN"}}
+    assert s["tables"]["runs"]["A2"]["not_run"] == {"1": {"status": "not_trained", "reason": reason}}
+    assert all(not s["tables"]["runs"][a.name]["not_run"] for a in cfg.arms if a.name not in ("A1", "A2"))
+    text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    assert table_of(section(text, 8), "Arm", "Seed", "Zustand") == [
+        ["`A1`", "1", "divergiert bei Schritt 12: loss is NaN"], ["`A2`", "1", f"nicht trainiert: {reason}"]]
+    for p in ("A1, Seed 1: Lauf divergiert bei Schritt 12: loss is NaN; der Lauf gilt als nicht gelaufen.",
+              f"A2, Seed 1: der Lauf wurde nicht trainiert ({reason})."):
+        assert s["problems"].count(p) == 1 and f"- {p}" in section(text, 11).splitlines()
+    assert out["verdict"] == "nicht_entscheidbar"
+
+
+def test_block_and_neighbours_are_reported_per_seed(tmp_path):
+    """Section 6, Nachbarn: "Berichtet für Block und Nachbarn: Entfernungsschaden, Restschaden je
+    Stufe und der Anteil der Varianz des Logit-Beitrags, den der relative Abstand erklärt"
+    (descriptive; collect's ``block_neighbors``).  Planted (test_collect's world): the neighbour
+    draws keep 0.8 of their removal damage in the attention KL at every stage (40 draws) and
+    ``KN_NB_RESIDUAL`` in the next-token KL (8 fully matched draws); the distance R² of
+    ``R2_BLOCK`` per block, dense blocks and neighbours over the same heads; A2 seed 1 evaluated
+    on other strong links, so its row says "unbekannt" with the reason and shows no number."""
+    cfg = TC.syn_cfg()
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 200, 100
+    syn = TC.write_world(tmp_path, cfg)
+    TC.record(syn, syn.paths.eval_json(1, "A2"), links_sha256="d" * 64)
+    out = report.run_report(cfg, tmp_path)
+    s = read(Path(out["report_dir"]) / "summary.json")
+    tab = s["tables"]["block_neighbors"]
+    assert tab["seeds"]["1"] == {"status": "unknown", "reason": collect.NB_LINKS_REASON}
+    part = section((Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8"), 6)
+    ka = np.asarray(syn.truth["blocks"]["A2"]["primary"]["kl_stage"]["KA"])
+    assert tab["reference"]["KA"] == pytest.approx(float(np.mean([ka[i, 0].mean() for i in range(3)])), rel=1e-6)
+    assert f"Anteile an KA(A2) = {report.fmt(tab['reference']['KA'])} und KN(A2) = " in part
+    rows = table_of(part, "Seed", "Maß", "Teil", "Größe")
+    unknown = f"unbekannt: {collect.NB_LINKS_REASON}"
+    assert row(rows, "1") == ["1", unknown, "–", "–", *["–"] * 6]
+    stages = endpoints.STAGES[1:]
+    for seed in ("0", "2"):
+        assert row(rows, seed, "KA", "Nachbarn", "Rest ÷ Entfernung")[4:] == ["–", *["0,8 [0,8; 0,8] (n = 40)"] * 5]
+        assert row(rows, seed, "KN", "Nachbarn", "Rest ÷ Entfernung")[4:] == [
+            "–", *[f"{report.fmt(r)} [{report.fmt(r)}; {report.fmt(r)}] (n = 8)" for r in TC.KN_NB_RESIDUAL[1:]]]
+        v = tab["seeds"][seed]
+        for m in collect.MEASURES:
+            for who, label in (("block", "dichte Blöcke"), ("neighbors", "Nachbarn")):
+                cell = report.fmt if (m == "KN" and who == "block") else report.spread
+                assert row(rows, seed, m, label, f"Anteil an {m}(A2)")[4:] == [cell(v[m][who][st]) for st in stages]
+                assert row(rows, seed, m, label, "Rest ÷ Entfernung")[5:] == [cell(v[m][f"{who}_ratio"][st])
+                                                                               for st in stages[1:]]
+    # every draw covers a head (W3c G.3): none left out, counted per seed with neighbour draws
+    assert ("Nachbarziehungen ohne gedeckten Query-Head (gehen in keine Spanne ein): Seed 0: 0 von 40; Seed 2: 0 von "
+            "40.") in part.splitlines()
+    # the distance R² per block, block and neighbours over the same heads of each draw (W3c G.4; the medians
+    # of test_collect's planted world): ss has no block value at head 1, so the draws 1, 5, 9 (head 0
+    # uncovered) are left out and its neighbours count head 0 alone (0,254; over every head it was 0,261)
+    r2 = table_of(part, "Seed", "Block", "dichte Blöcke", "Nachbarn", "Ziehungen (n)", "ohne gemeinsamen Head")
+    assert row(r2, "1") == ["1", unknown, "–", "–", "–", "–"]
+    for seed in ("0", "2"):
+        assert [r for r in r2 if r[0] == seed] == [
+            [seed, "`dd`", "0,21", "0,111", "10", "0"], [seed, "`ds`", "0,31", "0,161", "10", "0"],
+            [seed, "`sd`", "0,41", "0,211", "10", "0"], [seed, "`ss`", "0,5", "0,254", "7", "3"]]
+    assert report._block_and_neighbors({"reference": None, "seeds": {}})[2] == "nicht gelaufen: kein Budget-Arm im Design"
+
+
+def test_block_and_neighbours_name_the_draws_without_a_covered_head(tmp_path):
+    """W3c G.3 and G.4 in the report (test_collect's :func:`uncovered_table`): per seed the draws
+    that cover no query head next to the stored draws (unknown where the covered heads are
+    missing); a seed none of whose draws covers a head says "unbekannt" with that reason; the
+    spreads of seed 0 come from its one covered draw; its distance R² over the same heads, with
+    the draw left out counted."""
+    lines = report._block_and_neighbors(TC.uncovered_table(tmp_path))
+    text = "\n".join(lines)
+    assert ("Nachbarziehungen ohne gedeckten Query-Head (gehen in keine Spanne ein): Seed 0: 2 von 3; Seed 1: 2 von 2; "
+            "Seed 2: unbekannt (welche Heads gedeckt sind, fehlt).") in lines
+    rows = table_of(text, "Seed", "Maß", "Teil", "Größe")
+    assert row(rows, "1") == ["1", f"unbekannt: {collect.NB_UNCOVERED_REASON}", "–", "–", *["–"] * 6]
+    assert row(rows, "0", "KA", "Nachbarn", "Anteil an KA(A2)")[4:6] == ["0,15 [0,15; 0,15] (n = 1)",
+                                                                       "0,075 [0,075; 0,075] (n = 1)"]
+    assert row(rows, "2", f"KA: unbekannt: {collect.NB_COVERED_MISSING}")[2:] == ["–", "–", *["–"] * 6]
+    r2 = table_of(text, "Seed", "Block", "dichte Blöcke", "Nachbarn", "Ziehungen (n)", "ohne gemeinsamen Head")
+    assert r2 == [["0", "`dd`", "0,5", "0,1", "1", "1"],
+                  ["1", f"unbekannt: {collect.NB_UNCOVERED_REASON}", "–", "–", "–", "–"],
+                  ["2", f"unbekannt: {collect.NB_COVERED_MISSING}", "–", "–", "–", "–"]]
 
 
 # =========================================================================== end to end
@@ -1235,7 +1811,8 @@ def test_the_files_of_the_real_stages_load(tmp_path, arch, tiny_neox, tiny_qwen,
         if dj["neighbors"]["uncovered_damage_share"] is None:
             null_damage[seed] = (f"A2, Seed {seed}: die Zerlegung hält keinen Anteil des Schadens ohne Vergleichsmenge "
                                  f"fest (uncovered_damage_share ist null): {dj['skipped']['neighbors/damage']}.")
-    assert all(p.startswith(("Datenprüfung:", "Lücke im Trainingsziel: Seed 0 hat im Fenster 70% bis 75%"))
+    assert all(p.startswith(("Datenprüfung:", "Lücke im Treue-Fehler der Trainings-Batches: Seed 0 hat im Fenster 70% "
+                             "bis 75%"))
                or p in null_damage.values() for p in s["problems"]), s["problems"]
     assert all(p in s["problems"] for p in null_damage.values())
     assert res["chain"]["data"] == "fail" and res["chain"]["calibration"] == "na"

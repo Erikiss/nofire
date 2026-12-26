@@ -199,24 +199,26 @@ Richtig ist ein Nein über Kapazität. Die letzten zwei Spalten zählen die Expe
 
 ## Tabelle 8: Was ein richtiges Urteil zurücknimmt
 
-Gegenprobe im selben Experiment: das Urteil, wenn eine Voraussetzung als gegeben gilt (`run.py`, cf). Gezählt sind die Experimente, in denen das Urteil kein Nein ist, mit der Voraussetzung aber Nein wäre (Sperre: E2 widerlegt bis auf „für kein Maß ist L_m < 0 belegt“; nicht austrainiert: A2 gilt als austrainiert, also gelten die Widerlegungen von E1, E2, E4 und des Teils „Block“ von Unterraum, die nur daran scheitern, Abschnitt 4), und die, in denen es kein Ja ist, mit bekanntem r* (dem kleinsten tragenden Rang) aber Ja wäre. In den Welten H, A2, A3 und A4 wäre das Nein falsch; die Spalte „höchstens je Zelle“ gilt nur für die Welten, in denen ein Nein richtig ist.
+Gegenprobe im selben Experiment: das Urteil, wenn eine Voraussetzung als gegeben gilt (`run.py`, cf). Gezählt sind die Experimente, in denen das Urteil kein Nein ist, mit der Voraussetzung aber Nein wäre (Sperre: E2 widerlegt bis auf „für kein Maß ist L_m < 0 belegt“; nicht austrainiert: A2 gilt als austrainiert, also gelten die Widerlegungen von E1, E2, E4 und des Teils „Block“ von Unterraum, die nur daran scheitern, Abschnitt 4), und die, in denen es kein Ja ist, mit der Voraussetzung aber Ja wäre (nicht austrainiert: seit dem Regelcode von Welle 3b ist mit einem nicht austrainierten A2 auch E3 und Kapazität nicht erfüllt und r* unbekannt, Abschnitt 4, und die Gegenprobe hebt auch das auf; r*: mit bekanntem r*, dem kleinsten tragenden Rang, wo ein kleinerer Rang weder auswertbar noch gekürzt ist). „Davon zurück“: die Experimente der Spalte davor, in denen kein Maß mit „L_m < 0 belegt“ in jedem Seed L_m < 0 hat (aus den gespeicherten l_m je Seed, die das Vorzeichen von L_m tragen). Dort hebt die Alternative aus Abschnitt 13 die Sperre der Hauptanalyse auf, und es gilt das Nein der Gegenprobe; die Varianten stehen dabei, wie sie mit der Vorgabe gerechnet sind. In den Welten H, A2, A3 und A4 wäre das Nein falsch; die Spalte „höchstens je Zelle“ gilt nur für die Welten, in denen ein Nein richtig ist.
 
-| Welt | n | Sperre „L_m < 0 belegt“ verhindert ein Nein | „nicht austrainiert“ verhindert ein Nein | höchstens je Zelle (beide) | unbekanntes r* verhindert ein Ja | dasselbe in % |
-|:---|---:|---:|---:|---:|---:|---:|
-| H1 | 3240 | 0 | 0 | – | 16 | 0,49 |
-| H2 | 648 | 0 | 0 | – | 0 | 0,00 |
-| N1 | 648 | 0 | 10 | 5 | 0 | 0,00 |
-| N2g0 | 648 | 53 | 3 | 19 | 0 | 0,00 |
-| N2g2 | 648 | 20 | 3 | 11 | 0 | 0,00 |
-| N2g5 | 648 | 3 | 2 | 2 | 0 | 0,00 |
-| N3 | 648 | 0 | 0 | 0 | 0 | 0,00 |
-| N4 | 648 | 0 | 0 | 0 | 0 | 0,00 |
-| N5 | 648 | 0 | 8 | 4 | 0 | 0,00 |
-| N6 | 648 | 0 | 11 | 5 | 0 | 0,00 |
-| A1 | 648 | 31 | 2 | 16 | 0 | 0,00 |
-| A2 | 648 | 0 | 0 | – | 0 | 0,00 |
-| A3 | 3240 | 0 | 0 | – | 0 | 0,00 |
-| A4 | 3240 | 0 | 0 | – | 0 | 0,00 |
+| Welt | n | Sperre „L_m < 0 belegt“ verhindert ein Nein | davon zurück, wenn L_m < 0 in jedem Seed gelten muss | „nicht austrainiert“ verhindert ein Nein | höchstens je Zelle (Sperre und nicht austrainiert) | „nicht austrainiert“ verhindert ein Ja | unbekanntes r* verhindert ein Ja | dasselbe in % |
+|:---|---:|---:|---:|---:|---:|---:|---:|---:|
+| H1 | 3240 | 0 | 0 | 0 | – | 0 | 16 | 0,49 |
+| H2 | 648 | 0 | 0 | 0 | – | 0 | 0 | 0,00 |
+| N1 | 648 | 0 | 0 | 10 | 5 | 0 | 0 | 0,00 |
+| N2g0 | 648 | 53 | 18 | 3 | 19 | 0 | 0 | 0,00 |
+| N2g2 | 648 | 20 | 8 | 3 | 11 | 0 | 0 | 0,00 |
+| N2g5 | 648 | 3 | 1 | 2 | 2 | 0 | 0 | 0,00 |
+| N3 | 648 | 0 | 0 | 0 | 0 | 0 | 0 | 0,00 |
+| N4 | 648 | 0 | 0 | 0 | 0 | 0 | 0 | 0,00 |
+| N5 | 648 | 0 | 0 | 8 | 4 | 0 | 0 | 0,00 |
+| N6 | 648 | 0 | 0 | 11 | 5 | 0 | 0 | 0,00 |
+| A1 | 648 | 31 | 17 | 2 | 16 | 0 | 0 | 0,00 |
+| A2 | 648 | 0 | 0 | 0 | – | 0 | 0 | 0,00 |
+| A3 | 3240 | 0 | 0 | 0 | – | 0 | 0 | 0,00 |
+| A4 | 3240 | 0 | 0 | 0 | – | 0 | 0 | 0,00 |
+
+Sperre nur bei L_m < 0 in jedem Seed (Abschnitt 13, `negative_gap_lock: jeder_seed`): in den Welten, in denen ein Nein richtig ist (N1, N2g0, N2g2, N2g5, N3, N4, N5, N6, A1), 44 der 107 verhinderten richtigen Nein zurück (N2g0 18 von 53, N2g2 8 von 20, N2g5 1 von 3, A1 17 von 31); in den übrigen Welten (H1, H2, A2, A3, A4) verhinderte die Sperre kein Nein.
 
 Tabelle 8c: Je Zelle, in den Welten, in denen ein Nein richtig ist: Sperre / nicht austrainiert (Zahl der Experimente, in denen sie ein richtiges Nein verhindern).
 
@@ -247,17 +249,24 @@ Die Experimente einzeln:
 - N2g0, τ = 2 %, gem. Anteil ohne, Sperre: idx 0, 21, 27, 30, 81, 84, 93, 99 (von 108)
 - N2g0, τ = 2 %, gem. Anteil ohne, nicht austrainiert: idx 22, 48 (von 108)
 - N2g0, τ = 2 %, gem. Anteil 3 τ, Sperre: idx 0, 18, 28, 36, 37, 60 (von 108)
+- N2g0, τ = 2 %, gem. Anteil 3 τ, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 0 (von 108)
 - N2g0, τ = 5 %, gem. Anteil ohne, Sperre: idx 1, 9, 13, 15, 18, 21, 30, 33, 39, 42, 46, 48, 51, 54, 72, 84, 90, 96, 102 (von 108)
+- N2g0, τ = 5 %, gem. Anteil ohne, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 1, 21, 30, 33, 39, 46, 54, 84, 90, 96 (von 108)
 - N2g0, τ = 5 %, gem. Anteil 3 τ, Sperre: idx 1, 15, 18, 19, 21, 28, 34, 45, 48, 57, 60, 67, 72, 77, 78, 90, 94, 96, 105 (von 108)
+- N2g0, τ = 5 %, gem. Anteil 3 τ, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 15, 28, 60, 67, 78, 96, 105 (von 108)
 - N2g2, τ = 2 %, gem. Anteil ohne, Sperre: idx 61 (von 108)
 - N2g2, τ = 2 %, gem. Anteil ohne, nicht austrainiert: idx 57, 72 (von 108)
 - N2g2, τ = 2 %, gem. Anteil 3 τ, Sperre: idx 6, 75 (von 108)
+- N2g2, τ = 2 %, gem. Anteil 3 τ, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 6 (von 108)
 - N2g2, τ = 5 %, gem. Anteil ohne, Sperre: idx 0, 6, 33, 39, 63, 66, 75, 81, 90, 102 (von 108)
+- N2g2, τ = 5 %, gem. Anteil ohne, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 0, 33, 39, 90 (von 108)
 - N2g2, τ = 5 %, gem. Anteil ohne, nicht austrainiert: idx 60 (von 108)
 - N2g2, τ = 5 %, gem. Anteil 3 τ, Sperre: idx 1, 4, 21, 48, 75, 78, 105 (von 108)
+- N2g2, τ = 5 %, gem. Anteil 3 τ, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 48, 78, 105 (von 108)
 - N2g5, τ = 1 %, gem. Anteil ohne, nicht austrainiert: idx 12 (von 108)
 - N2g5, τ = 2 %, gem. Anteil ohne, nicht austrainiert: idx 6 (von 108)
 - N2g5, τ = 5 %, gem. Anteil ohne, Sperre: idx 9, 18 (von 108)
+- N2g5, τ = 5 %, gem. Anteil ohne, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 9 (von 108)
 - N2g5, τ = 5 %, gem. Anteil 3 τ, Sperre: idx 93 (von 108)
 - N5, τ = 1 %, gem. Anteil ohne, nicht austrainiert: idx 50 (von 108)
 - N5, τ = 1 %, gem. Anteil 3 τ, nicht austrainiert: idx 98 (von 108)
@@ -274,8 +283,11 @@ Die Experimente einzeln:
 - A1, τ = 2 %, gem. Anteil ohne, Sperre: idx 36, 60 (von 108)
 - A1, τ = 2 %, gem. Anteil ohne, nicht austrainiert: idx 57 (von 108)
 - A1, τ = 2 %, gem. Anteil 3 τ, Sperre: idx 36, 82, 99 (von 108)
+- A1, τ = 2 %, gem. Anteil 3 τ, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 99 (von 108)
 - A1, τ = 5 %, gem. Anteil ohne, Sperre: idx 0, 3, 18, 24, 28, 29, 30, 33, 34, 39, 58, 75, 87, 90, 93, 106 (von 108)
+- A1, τ = 5 %, gem. Anteil ohne, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 0, 3, 18, 30, 33, 34, 39, 58, 75, 87, 90, 93 (von 108)
 - A1, τ = 5 %, gem. Anteil 3 τ, Sperre: idx 3, 15, 18, 33, 72, 75, 90, 91 (von 108)
+- A1, τ = 5 %, gem. Anteil 3 τ, Sperre, zurück mit „L_m < 0 in jedem Seed“: idx 18, 33, 72, 75 (von 108)
 
 Tabelle 8b: Wie oft „L_m < 0 belegt“ für mindestens ein Maß gilt, wo die wahre Lücke 0 ist (N1, N2g0), 0,01 (A1), 0,02 oder 0,05 (N2g2, N2g5). Beide Werte des gemeinsamen Anteils zusammen. Der Bootstrap zieht Dokumente; die Seed-Streuung steckt fest im Schätzer und nicht in seinem Fehler, und dieser Test hat keine Klausel „in jedem Seed“.
 

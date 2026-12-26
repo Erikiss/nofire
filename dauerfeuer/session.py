@@ -73,10 +73,43 @@ class Session:
 
 
 # Files of a run directory that may exist before the first training step and stay valid when
-# the config is cut (:func:`record_config`): the config itself, the adapter self-check (model and
-# layer), the throughput measurement (rerun before the main grid) and the pilot's choice (checked
-# against the pilot's own inputs by ``train.resolve_settings``).
+# the config is cut or its rule switches are set (:func:`record_config`): the config itself, the
+# adapter self-check (model and layer), the throughput measurement (rerun before the main grid) and
+# the pilot's choice (checked against the pilot's own inputs by ``train.resolve_settings``).
 PRE_TRAINING_FILES = ("config.json", "selfcheck.json", "bench.json", "pilot_choice.json")
+
+# What the training writes into the ``meta.json`` of an arm that did not run
+# (docs/praeregistrierung.md, section 4 "Gelaufen, austrainiert", and section 12): ``diverged``
+# (``{"step", "error"}``) for an arm whose loss or gradient was not finite, ``not_trained``
+# (``{"reason"}``) for a budget arm whose budget source did not run.  Such an arm has no weight
+# file, is never trained again, and every later stage skips it (:func:`arm_not_run`).
+NOT_RUN_KEYS = ("diverged", "not_trained")
+
+
+def arm_not_run(paths: RunPaths, seed: int, arm: str) -> tuple[str, dict] | None:
+    """``(key, record)`` if the ``meta.json`` of (``seed``, ``arm``) under ``paths`` records that
+    the arm did not run: ``("diverged", {"step", "error"})`` or ``("not_trained", {"reason"})``
+    (:data:`NOT_RUN_KEYS`; a record that is not a mapping is returned as ``{"error": text}`` /
+    ``{"reason": text}``).  None if the meta file records neither, and if there is no meta file."""
+    path = paths.arm_meta(seed, arm)
+    if not path.exists():
+        return None
+    meta = read_json(path)
+    for key in NOT_RUN_KEYS:
+        record = meta.get(key) if isinstance(meta, dict) else None
+        if record is not None:
+            return key, (dict(record) if isinstance(record, dict) else
+                         {("error" if key == "diverged" else "reason"): str(record)})
+    return None
+
+
+def not_run_text(state: tuple[str, dict]) -> str:
+    """What :func:`arm_not_run` found, as a phrase for a log line: "its training diverged at step
+    <s> (<error>)" or "it was not trained (<reason>)"."""
+    key, record = state
+    if key == "diverged":
+        return f"its training diverged at step {record.get('step')} ({record.get('error')})"
+    return f"it was not trained ({record.get('reason')})"
 
 
 def _normal(obj: Any) -> Any:
@@ -88,9 +121,13 @@ def cut_changes(old: dict, new: dict) -> list[str] | None:
     """The edits that turn the config ``old`` into ``new`` (both as :func:`config_to_dict` writes
     them) if they are only those docs/praeregistrierung.md lets change between the pilot and
     the first step of the main grid (sections 2, 12, 13): the seeds of the experiment, the
-    planned seeds of single arms (``seeds``), and arms left out together with their entries in
-    ``design.path`` / ``design.capacity``; one line per edit.  None for any other difference
-    (another order of the remaining arms included); [] for none."""
+    planned seeds of single arms (``seeds``), arms left out together with their entries in
+    ``design.path`` / ``design.capacity``, and the switches of the decision rule (the ``rule``
+    section, section 13); one line per edit, ``rule.<key>: <old> -> <new>`` per changed switch (a
+    switch missing on one side, e.g. in a config recorded before the section existed, is
+    ``None`` there).  None for any other difference (another order of the remaining arms
+    included; also the centring of the encoder input and the budget mode, which are decided
+    before the pilot); [] for none."""
     a, b = _normal(old), _normal(new)
     changes = []
     if a.get("seeds") != b.get("seeds"):
@@ -115,7 +152,13 @@ def cut_changes(old: dict, new: dict) -> list[str] | None:
         design_a[role] = design_b[role] = None
     if design_a != design_b:
         return None
-    rest = lambda d: {k: v for k, v in d.items() if k not in ("seeds", "arms", "design")}  # noqa: E731
+    rule_a, rule_b = a.get("rule"), b.get("rule")
+    if not isinstance(rule_a or {}, dict) or not isinstance(rule_b or {}, dict):
+        return None
+    rule_a, rule_b = rule_a or {}, rule_b or {}
+    changes += [f"rule.{key}: {rule_a.get(key)} -> {rule_b.get(key)}" for key in sorted(set(rule_a) | set(rule_b))
+                if rule_a.get(key) != rule_b.get(key)]
+    rest = lambda d: {k: v for k, v in d.items() if k not in ("seeds", "arms", "design", "rule")}  # noqa: E731
     return changes if rest(a) == rest(b) else None
 
 
@@ -123,8 +166,11 @@ def cuts_not_allowed(cfg: ExperimentCfg) -> list[str]:
     """Why section 12 of docs/praeregistrierung.md does not allow the plan of the main grid
     ``cfg`` (one English line each; empty if it does): ``endpoints.cuts_not_allowed`` of the
     design of the analysis (``collect.design_of(cfg)``, with the planned seeds of every arm)
-    and the seeds of the experiment.  A design without cap or budget arm has no such design:
-    then the line says that section 12 never cuts these two roles."""
+    and the seeds of the experiment.  Section 12 cuts only when the projection is above 48 A100
+    hours, and then the ranks 2 and 4 (A4r2, A4r4, K2, K4); it never cuts A1, A2, A2dense, A3,
+    K0, A4r1, K1, A4r8, K8, LIN, A1c5 and A2c5 (the rule itself is ``endpoints.cuts_not_allowed``).
+    A design without cap or budget arm has no such design: then the line says that section 12
+    never cuts these two roles."""
     from . import collect, endpoints  # the analysis modules are not needed to open a session otherwise
 
     design = collect.design_of(cfg)
@@ -141,12 +187,13 @@ def record_config(cfg: ExperimentCfg, paths: RunPaths, allow_cuts: bool = False)
     A run directory holds the results of one config (every result file carries its hash).  The
     one exception, with ``allow_cuts`` (the experiment's own session, :func:`open_session`), is
     the step docs/praeregistrierung.md puts between the pilot (and ``dauerfeuer bench``) and the
-    first step of the main grid (sections 12 and 13): when the recorded config differs from
-    ``cfg`` only by :func:`cut_changes` and the directory holds nothing but
-    ``PRE_TRAINING_FILES``, ``cfg`` replaces it; ``config.json`` keeps the replaced configs
-    under ``history`` (hash, config, the edits, the provenance of the replacement).  Anything
-    else is a ``RuntimeError`` that names the differing sections.  (A derived config, such as a
-    round of the pilot, is never cut: :func:`derive_session` records it without ``allow_cuts``.)
+    first step of the main grid (sections 2, 12 and 13: seeds, cuts and the switches of the
+    decision rule): when the recorded config differs from ``cfg`` only by :func:`cut_changes`
+    and the directory holds nothing but ``PRE_TRAINING_FILES``, ``cfg`` replaces it;
+    ``config.json`` keeps the replaced configs under ``history`` (hash, config, the edits, the
+    provenance of the replacement).  Anything else is a ``RuntimeError`` that names the
+    differing sections.  (A derived config, such as a round of the pilot, is never cut:
+    :func:`derive_session` records it without ``allow_cuts``.)
 
     With ``allow_cuts``, the plan of a main grid (``design.kind`` "main_grid") is recorded only
     if section 12 allows it, both when it replaces the recorded config and when it is the first
@@ -167,11 +214,13 @@ def record_config(cfg: ExperimentCfg, paths: RunPaths, allow_cuts: bool = False)
             why = f"the config differs in {', '.join(sections) or 'its hash'}"
             if changes is not None and results:
                 why += (f" (only {'; '.join(changes)}), but the directory already holds results "
-                        f"({', '.join(results[:5])}{', ...' if len(results) > 5 else ''}): a cut or another seed "
-                        "after the first step of the main grid is a deviation (docs/praeregistrierung.md, section 12)")
+                        f"({', '.join(results[:5])}{', ...' if len(results) > 5 else ''}): a cut, another seed or "
+                        "another switch of the decision rule after the first step of the main grid is a deviation "
+                        "(docs/praeregistrierung.md, sections 12 and 13)")
             elif changes is not None:
                 why += (f" (only {'; '.join(changes)}; such a cut before the first training step is recorded only "
-                        "where the experiment's own session is opened, session.open_session)")
+                        "where the experiment's own session is opened, session.open_session, and so is a switch of "
+                        "the decision rule)")
             raise RuntimeError(
                 f"{paths.root} already holds results of a different config "
                 f"(stored {old.get('config_sha256', '?')[:12]}, now {sha[:12]}; {why}). "
@@ -200,8 +249,9 @@ def _refuse_plan(cfg: ExperimentCfg, paths: RunPaths, changes: list[str] | None)
         what = f"the cut of the main grid ({'; '.join(changes)})" if changes else "the plan of the main grid"
         raise RuntimeError(
             f"{paths.root}: {what} is not one that docs/praeregistrierung.md, section 12 allows, so it is not "
-            f"recorded: {'; '.join(refused)}. Section 12 cuts, in this order, 1. A1c5 and A2c5 to one seed, 2. the "
-            "ranks 2 and 4 (A4r2, A4r4, K2, K4), and never A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8 or LIN")
+            f"recorded: {'; '.join(refused)}. Section 12 cuts only when the projection is above 48 A100 hours, and "
+            "then the ranks 2 and 4 (A4r2, A4r4, K2, K4); it never cuts A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8, "
+            "LIN, A1c5 or A2c5")
 
 
 def derive_session(sess: Session, cfg: ExperimentCfg) -> Session:

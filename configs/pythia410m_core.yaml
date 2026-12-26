@@ -128,7 +128,7 @@ train:
   betas: [0.9, 0.99]  # ASSUMPTION: AdamW settings are ours, the source trains with another optimiser
   weight_decay: 0.0  # ASSUMPTION: see betas
   warmup_frac: 0.02  # SOURCE: 2 % warm-up
-  decay_start_frac: 0.75  # SOURCE: flat until 75 % of the steps, then 1/sqrt(step) decay with a (1 - sqrt(u)) cooldown
+  decay_start_frac: 0.75  # ASSUMPTION: our reading of the source's schedule: flat until 75 % of the steps, then 1/sqrt(step) decay with a (1 - sqrt(u)) cooldown
   w_pattern: 1.0  # ASSUMPTION: weight of KL(native pattern || replacement pattern) in the local objective
   w_output: 1.0  # ASSUMPTION: weight of the normalised squared error of the attention output
   cap_coef: 10.0  # ASSUMPTION: coefficient of the firing-rate hinge; replaced by the pilot's choice per arm family
@@ -191,6 +191,19 @@ design:
   alt_budget: A2c5
   calibration: qwen3_calibration  # experiment whose report holds the calibration (configs/qwen3_calibration.yaml)
   characterization: pythia410m_characterize  # experiment whose characterize/heads.json holds the head classes
+
+# The switches of the decision rule (docs/praeregistrierung.md, section "Was Erik vor dem Start anders
+# entscheiden kann"; dauerfeuer/config.py, RuleCfg), written out with their defaults (the "Vorgabe"); each
+# comment names the alternative and the row of that section. A switch is decided before the first training
+# step of the main grid; it is part of the configuration hash, so a change after that step fails the check
+# "Daten".
+rule:
+  seed_criterion: wortlaut_plus  # alternative vorzeichen_t: sign and paired t-test only (row "Seed-Kriterium")
+  sesoi: an  # alternative wortlaut: every gap above the seed noise counts (row "Kleinster relevanter Effekt")
+  uncovered_blocks: nicht_erfuellt  # alternative vorbehalt: blocks without a comparison set stay out, as a caveat (row
+  # "Nachbarn ohne Vergleich")
+  block_path: vorbehalt  # alternative bedingung: F between block and path is part of Unterraum (row "Block und Pfad")
+  negative_gap_lock: belegt  # alternative jeder_seed: the lock needs L_m < 0 in every seed as well (row "Sperre")
 
 # docs/praeregistrierung.md, section "Pilot und Kalibrierung": seed 100 (not a seed of the main
 # grid), 1220 steps = 20 % of one pass (0.2 x 6103 = 1220.6). The grid of learning-rate factor x

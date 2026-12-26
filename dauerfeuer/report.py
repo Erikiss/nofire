@@ -4,13 +4,15 @@
 (:func:`dauerfeuer.collect.collect`), applies the decision rule (``endpoints.analyse`` with
 ``eval.bootstrap_reps``, ``eval.bootstrap_reps_median`` and ``eval.bootstrap_seed``) when the
 design names a cap and a budget arm (otherwise the experiment is only described), and writes
-into ``RunPaths.report_dir`` (a report on a subset of the seeds, prereg section 13, into its
-subdirectory ``seeds_<s1>_<s2>_...``):
+into ``RunPaths.report_dir`` (a report on a subset of the seeds, an interim report that is no
+finding, into its subdirectory ``seeds_<s1>_<s2>_...``):
 
     summary.json      everything machine-readable: ``analysis`` (the result of
-                      ``endpoints.analyse``; None without a bundle), ``seed_criteria``
-                      (:func:`seed_criteria`), ``tables``, ``pilot``, ``calibration``,
-                      ``problems``, ``n_problems``, ``inputs`` (SHA-256 of every file read),
+                      ``endpoints.analyse`` with the switches of the decision rule,
+                      ``rule=dataclasses.asdict(cfg.rule)``; None without a bundle), ``rule``
+                      (those switches), ``seed_criteria`` (:func:`seed_criteria`), ``tables``,
+                      ``pilot``, ``calibration``, ``problems``, ``n_problems``, ``inputs``
+                      (SHA-256 of every file read),
                       ``config_sha256``, ``code_sha256`` (:func:`code_sha256`), ``seeds`` (the
                       seeds the report covers, config order) and ``bootstrap``; no time
                       stamp, so the same inputs give the same file
@@ -46,9 +48,31 @@ from .paths import RunPaths
 # of the package the report path imports, and data.py, whose POOL_FORMAT_VERSION collect reads
 # from the source (importing data.py imports torch)
 CODE_MODULES = ("__init__.py", "collect.py", "report.py", "endpoints.py", "stats.py", "verdict.py", "gates.py",
-                "config.py", "paths.py", "data.py")
+                "config.py", "paths.py", "pins.py", "data.py")
 OUTPUTS = ("summary.json", "bericht.md")
 SIDE_NAME = {"q": "Query", "k": "Key"}
+# the switches of the decision rule (config.RULE_VALUES; docs/praeregistrierung.md, section 13): per
+# key the name of the row of section 13 and, per value, what it says (the first value is the default,
+# the "Vorgabe"); tests/test_report.py checks that every value of config.RULE_VALUES has its text
+RULE_SWITCHES = {
+    "seed_criterion": ("Seed-Kriterium", {
+        "wortlaut_plus": "Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test",
+        "vorzeichen_t": "nur Vorzeichen und gepaarter t-Test"}),
+    "sesoi": ("Kleinster relevanter Effekt", {
+        "an": "eine belegte Lücke unter 10 % ist ein Nein",
+        "wortlaut": "jede Lücke über dem Seed-Rauschen zählt"}),
+    "uncovered_blocks": ("Nachbarn ohne Vergleich", {
+        "nicht_erfuellt": "ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt",
+        "vorbehalt": "Blöcke ohne Vergleichsmenge bleiben außen vor, ihr Anteil steht als Vorbehalt neben dem Urteil"}),
+    "block_path": ("Block und Pfad", {
+        "vorbehalt": "F zwischen Block und Pfad ist ein Vorbehalt",
+        "bedingung": "F zwischen Block und Pfad ist Teil der Bedingung Unterraum"}),
+    "negative_gap_lock": ("Sperre „L_m < 0 belegt“", {
+        "belegt": "E2 ist weder erfüllt noch widerlegt, solange für ein Maß L_m < 0 belegt ist",
+        "jeder_seed": "die Sperre greift nur, wenn L_m < 0 zusätzlich in jedem Seed als Punktschätzung gilt"}),
+}
+# the stages of a block replacement (endpoints.STAGES[1:]) as column heads
+STAGE_HEAD = {"none": "entfernt (`none`)", "mean": "`mean`", "r1": "`r1`", "r2": "`r2`", "r4": "`r4`", "r8": "`r8`"}
 MEASURE_NAME = {"KN": "KN (nächstes Token)", "KA": "KA (Attention)"}
 RANK_NAME = {"0": "0 (statischer Bias)"}
 # what a test key of a family means (the key without the prefix of its reading)
@@ -122,14 +146,6 @@ RULE_TEXT = (
     (re.compile(rf"^(\S+) \((\S+)\) is planned for the seeds {_SEEDS}, not for every seed {_SEEDS}; section 12 never "
                 r"cuts it$"),
      "{0} ({1}) ist für die Seeds {2} geplant, nicht für jeden Seed {3}; Abschnitt 12 kürzt diesen Arm nie"),
-    (re.compile(r"^(\S+) has no arm in the configuration; section 12 cuts it only to one seed$"),
-     "{0} hat keinen Arm in der Konfiguration; Abschnitt 12 kürzt diese Rolle nur auf einen Seed"),
-    (re.compile(r"^(\S+) \((\S+)\) is not in the plan; section 12 cuts it only to one seed$"),
-     "{0} ({1}) steht nicht im Plan; Abschnitt 12 kürzt diesen Arm nur auf einen Seed"),
-    (re.compile(rf"^(\S+) and (\S+) are planned for the seeds {_SEEDS} and {_SEEDS}; section 12 plans both for every "
-                r"seed or cuts both to the same single seed$"),
-     "{0} und {1} sind für die Seeds {2} und {3} geplant; Abschnitt 12 plant beide für jeden Seed oder kürzt beide "
-     "auf denselben einen Seed"),
     (re.compile(r"^the ranks 2 and 4 are cut in part: (\[.*\]) not in the plan, (\[.*\]) in it; section 12 cuts the "
                 r"four arms only together, so the ranks of the arms not in the plan did not run$"),
      "die Ränge 2 und 4 sind zum Teil gekürzt: {0} nicht im Plan, {1} im Plan; Abschnitt 12 kürzt die vier Arme nur "
@@ -137,10 +153,6 @@ RULE_TEXT = (
     (re.compile(rf"^(\S+) is planned for the seeds {_SEEDS}, not for every seed {_SEEDS}; section 12 cuts no seed of "
                 r"it$"),
      "{0} ist für die Seeds {1} geplant, nicht für jeden Seed {2}; Abschnitt 12 kürzt keinen Seed dieses Arms"),
-    (re.compile(r"^the ranks 2 and 4 are cut, but (.+) and (.+) are not cut to one seed; section 12 cuts in this "
-                r"order$"),
-     "die Ränge 2 und 4 sind gekürzt, {0} und {1} aber nicht auf einen Seed; Abschnitt 12 kürzt in dieser "
-     "Reihenfolge (zuerst das 5 %-Paar auf einen Seed)"),
 )
 
 
@@ -272,15 +284,21 @@ def tests_table(tests: dict, empty: str) -> list[str]:
 
 
 # ============================================================================ seed criterion
-def seed_criteria(bundle: dict | None) -> list[dict]:
+def seed_criteria(bundle: dict | None, rule: dict | None = None) -> list[dict]:
     """The parts of the seed criterion (``stats.seed_criterion``) for the comparisons the rule
     makes in the main reading, per measure, on the per-seed means over the documents of the
     primary reading (``arms[arm]["kl"]["primary"][m].mean(axis=1)``): cap against budget arm
     (E2), the mean of cap and budget arm against each path arm (E3), each capacity control
     against its path arm (capacity).  Only pairs whose arms are both in the bundle with the
-    same seeds; whether the rule uses a pair (the arm counts for its rank) is in the analysis."""
+    same seeds; whether the rule uses a pair (the arm counts for its rank) is in the analysis.
+    ``met`` follows the switch ``seed_criterion`` of ``rule`` (the decision rule's switches,
+    docs/praeregistrierung.md, section 13; None: the defaults), passed to
+    ``stats.seed_criterion`` as its ``mode``: with ``wortlaut_plus`` all three parts hold, with
+    ``vorzeichen_t`` the same sign in every seed and the paired t-test; every entry names the
+    switch under ``mode``."""
     if bundle is None:
         return []
+    mode = (rule or {}).get("seed_criterion", "wortlaut_plus")
     d, arms = bundle["design"], bundle["arms"]
 
     def per_seed(name: str | None, m: str) -> tuple[list, np.ndarray] | None:
@@ -313,26 +331,38 @@ def seed_criteria(bundle: dict | None) -> list[dict]:
                               path[1]))
         for endpoint, what, a, b, xa, xb in pairs:
             out.append({"endpoint": endpoint, "what": what, "measure": m, "a": a, "b": b,
-                        **stats.seed_criterion(xa, xb)})
+                        **stats.seed_criterion(xa, xb, mode=mode)})
     return out
 
 
 # ============================================================================ sections
+def rule_switches(rule: dict) -> list[str]:
+    """One line per switch of the decision rule (:data:`RULE_SWITCHES`, the order of section 13):
+    the row of section 13, "Vorgabe" or "Alternative" with the value, and what it says."""
+    out = []
+    for key, (name, values) in RULE_SWITCHES.items():
+        value = rule[key]
+        if value not in values:
+            raise ValueError(f"rule.{key} {value!r} is not one of {list(values)}")
+        kind = "Vorgabe" if value == next(iter(values)) else f"**Alternative** `{key}: {value}`"
+        out.append(f"{name}: {kind} ({values[value]})")
+    return out
+
+
 def _head(cfg: ExperimentCfg, col: dict, subset: list[int] | None = None) -> list[str]:
     prov = col["tables"]["provenance"]
     model = f"`{cfg.model.name}`" + (f", Revision `{cfg.model.revision}`" if cfg.model.revision else "")
     every = ", ".join(str(s) for s in cfg.seeds)
     seeds = (f"- Seeds: {every}" if subset is None else
-             f"- Seeds: **nur {', '.join(map(str, subset))} von {every}** (Teilmenge nach Abschnitt 13: die zuerst "
-             f"gelaufenen Seeds werden vorab ausgewertet, `dauerfeuer report --seeds {','.join(map(str, subset))}`; "
-             "jeder Arm gilt als für seine geplanten Seeds unter diesen geplant; ob eine Kürzung nach Abschnitt 12 "
-             "erlaubt ist, wird am Plan der ganzen Konfiguration geprüft; der vollständige Bericht steht in "
-             "`report/`)")
+             f"- Seeds: **Zwischenstand: nur die Seeds {', '.join(map(str, subset))}; kein Befund.** Der Befund ist der "
+             f"Bericht über alle geplanten Seeds in `report/`. (Geplant sind die Seeds {every}.)")
     lines = ["## 1. Kopf", "",
              f"- Experiment: `{cfg.name}`",
              f"- Konfiguration (SHA-256): `{collect.config_sha256(cfg)}`",
              f"- Modell: {model}, ersetzte Schicht {cfg.model.layer}",
-             seeds]
+             seeds,
+             "- Schalter der Entscheidungsregel (Abschnitt 13, Abschnitt `rule` der Konfiguration):",
+             *[f"  - {line}" for line in rule_switches(dataclasses.asdict(cfg.rule))]]
     if prov["n_files"] == 0:
         lines.append("- Code und Datum: keine Ergebnisdatei mit Herkunftsangabe gelesen")
     else:
@@ -400,6 +430,7 @@ def _verdict(cfg: ExperimentCfg, res: dict | None) -> list[str]:
         lines += ["Kein vorab festgelegter Vorbehalt ist ausgelöst.", ""]
     if res["caveats_not_checked"]:
         lines += ["Nicht prüfbare Vorbehalte:", "", *[f"- {n}" for n in res["caveats_not_checked"]], ""]
+    lines += _linear_line(res)
     b = res["bootstrap"]
     lines += [f"Bootstrap über {fmt(b['n_docs'])} Dokumente: {fmt(b['reps'])} Wiederholungen, für Mediane "
               f"{fmt(b['reps_median'])}; Startwert {fmt(b['seed'])}.", ""]
@@ -415,6 +446,21 @@ def _verdict(cfg: ExperimentCfg, res: dict | None) -> list[str]:
                       f"nicht erlaubte Kürzungen: "
                       f"{fmt(not_allowed if not_allowed is None else cut_items(not_allowed))}; {without}", ""]
     return lines
+
+
+def _linear_line(res: dict) -> list[str]:
+    """LIN against KL_m(A1) per measure next to the verdict (docs/praeregistrierung.md, section 8,
+    "Eigene Schwellen": "LIN/KL_m(A1) steht je Maß neben dem Urteil"): the numbers of the chain
+    row "bekannte Antwort, linear" (``chain_details["known_answer_linear"]["worst_relative"]``,
+    the largest per-seed mean KL of LIN over the mean KL of the cap arm), its limit and state;
+    the row itself is in the report's section "Messkette"."""
+    row = (res.get("chain_details") or {}).get("known_answer_linear") or {}
+    worst = row.get("worst_relative") or {}
+    numbers = "; ".join(f"{m} {fmt(worst.get(m))}" for m in collect.MEASURES) if worst else "unbekannt"
+    return [f"Bekannte Antwort LIN gegen KL_m(A1) (größte mittlere KL von LIN über die Seeds geteilt durch die mittlere "
+            f"KL des Deckel-Arms, Grenze {fmt(endpoints.CHAIN_LIMITS['linear_rel'])}): {numbers}; Zustand "
+            f"{state(res['chain'].get('known_answer_linear'))} (Zeile „{verdict.LABELS['known_answer_linear']}“ unter "
+            f"„Messkette“).", ""]
 
 
 def _refuted_without_weight(res: dict) -> list[str]:
@@ -526,7 +572,35 @@ def _conditions(res: dict | None) -> list[str]:
     return lines + table(["Variante", "Lesart", "gelaufen", *[verdict.LABELS[c] for c in conds]], rows, "keine")
 
 
-def _endpoints(res: dict | None, crit: list[dict]) -> list[str]:
+def _scale(res: dict, col: dict) -> list[str]:
+    """The table "Effekte auf der Skala der Messkette" (descriptive): per measure the gap L_m,
+    the damage S_m(nichts) of the budget arm's primary block and, where r* is known, D_m(r*) =
+    KL(capacity control) - KL(path arm) at the rank r* -- the estimates of the main family
+    (``main:L_m``, ``main:S_m``, ``main:D_m_r<r*>``) -- each also as a share of the scale of the
+    measuring chain: KN against the KL of the mean ablation of the attention layer, KA against the
+    KL of uniform attention (``chain["scale"]`` of the bundle, from baselines.json, as the chain
+    row "Skala" reads them)."""
+    tests = res["tests"].get("main") or {}
+    scale = (col["bundle"]["chain"].get("scale") or {}) if col.get("bundle") else {}
+    ref = {"KN": scale.get("KN_mean_ablation"), "KA": scale.get("KA_uniform")}
+    r_star = res["main"].get("r_star")
+    rows = []
+    for key, what in (("L", "L_m: Lücke KL(Deckel) − KL(Budget)"), ("S", "S_m(nichts): Schaden ohne den dichten Block"),
+                      ("D", "D_m(r*): KL(Kontrolle) − KL(Pfad), Rang r*")):
+        for m in collect.MEASURES:
+            name = f"main:{key}_{m}" + (f"_r{r_star}" if key == "D" else "")
+            if key == "D" and r_star is None:
+                rows.append([what, m, "r* unbekannt", "–"])
+                continue
+            v, r = collect.number((tests.get(name) or {}).get("value")), ref[m]
+            rows.append([what, m, v, None if v is None or r is None or not r > 0 else v / r])
+    lines = [f"Effekte auf der Skala der Messkette (beschreibend; Schätzwerte der Hauptfamilie, r* = {fmt(r_star)}; Skala "
+             f"KN: KL bei Mittelwert-Ablation der Attention-Schicht {fmt(ref['KN'])}, KA: KL gegen gleichverteilte "
+             f"Attention {fmt(ref['KA'])}):", ""]
+    return lines + table(["Größe", "Maß", "Wert", "Anteil an der Skala"], rows, "keine Zahlen")
+
+
+def _endpoints(res: dict | None, crit: list[dict], col: dict) -> list[str]:
     lines = ["## 5. Endpunkte E1 bis E5 und Kapazität", ""]
     if res is None:
         return lines + not_run("ohne Auswertung nach der Regel gibt es keine Endpunkte")
@@ -542,7 +616,15 @@ def _endpoints(res: dict | None, crit: list[dict]) -> list[str]:
               f"Kreditanteil auf den Seiten {fmt(dau.get('by_credit'))}, über den Schaden in {fmt(dau.get('by_damage'))}",
               f"- M* (Maße mit belegter Lücke): {fmt(gap.get('M_star'))}; belegt negative Lücke: "
               f"{fmt(gap.get('negative_gap_established'))}; Budget genutzt: {fmt(gap.get('budget_arm_uses_budget'))}; "
-              f"Budget-Arm austrainiert: {fmt(main.get('budget_arm_trained_out'))}",
+              f"auf den Auswertungsdokumenten höchstens 105 % der aktiven Neuronen des Deckel-Arms (für „erfüllt“): "
+              f"{fmt(gap.get('eval_ratio_ok'))}, mindestens 95 % (für „widerlegt“): {fmt(gap.get('eval_budget_used'))}",
+              f"- Budget-Arm austrainiert: {fmt(main.get('budget_arm_trained_out'))}; „A2 holt noch auf“ ausgelöst: "
+              f"{fmt(main.get('training_gap_grows'))} (siehe „Lücke im Treue-Fehler der Trainings-Batches“ unter "
+              f"„Kontrollen“); "
+              f"weil nicht austrainiert zurückgenommen: Widerlegungen "
+              f"{fmt([verdict.LABELS.get(c, c) for c in main.get('refutations_withdrawn_not_trained_out') or []])}, "
+              f"Erfüllungen "
+              f"{fmt([verdict.LABELS.get(c, c) for c in main.get('fulfilments_withdrawn_not_trained_out') or []])}",
               f"- r* (kleinster tragender Rang): {fmt(main.get('r_star'))}, unbekannt: {fmt(main.get('r_star_unknown'))}; "
               f"tragende Ränge: {fmt(main.get('carrying_ranks'))}; gekürzte Ränge: {fmt(main.get('ranks_cut'))}",
               f"- c je Seed (kleinster Rang, der den dichten Block ersetzt): {fmt(few.get('c_per_seed'))}; M_D: "
@@ -551,6 +633,7 @@ def _endpoints(res: dict | None, crit: list[dict]) -> list[str]:
               "- Zählt für seinen Rang (Pfad / Kontrolle): "
               + ("; ".join(f"{r}: {fmt(v.get('path'))} / {fmt(v.get('control'))}" for r, v in usable.items()) or "–"),
               ""]
+    lines += _scale(res, col)
     ranks = main.get("ranks") or {}
     keys = sorted({k for v in ranks.values() for k in v})
     lines += ["Befunde je Rang:", ""]
@@ -558,9 +641,14 @@ def _endpoints(res: dict | None, crit: list[dict]) -> list[str]:
                    "kein Rang ausgewertet")
     read = res.get("readability") or {}
     lines += ["Lesbarkeit (E5) je Rang: " + ("; ".join(f"Rang {r}: {v}" for r, v in read.items()) or "–"), ""]
-    lines += ["Seed-Kriterium (Werte je Seed: mittlere KL über die Dokumente der Hauptlesart; erfüllt, wenn alle drei "
-              "Teile gelten: gleiches Vorzeichen in jedem Seed, mittlere Differenz größer als die SD innerhalb der "
-              "Seeds, gepaarter t-Test über die Seeds):", ""]
+    # the switch the analysis applied (``res["rule"]``), which run_report also passes to seed_criteria
+    mode = (res.get("rule") or endpoints.RULE_DEFAULTS)["seed_criterion"]
+    when = ("alle drei Teile gelten: gleiches Vorzeichen in jedem Seed, mittlere Differenz größer als die SD innerhalb "
+            "der Seeds, gepaarter t-Test über die Seeds" if mode == "wortlaut_plus" else
+            "das gleiche Vorzeichen in jedem Seed und der gepaarte t-Test über die Seeds gelten (Schalter "
+            "`seed_criterion: vorzeichen_t`, Abschnitt 13); die SD innerhalb der Seeds wird berichtet")
+    lines += [f"Seed-Kriterium (Werte je Seed: mittlere KL über die Dokumente der Hauptlesart; erfüllt, wenn {when}):",
+              ""]
     lines += table(["Endpunkt", "Vergleich", "Maß", "a", "b", "mittlere Differenz a − b", "je Seed", "SD innerhalb",
                     "gleiches Vorzeichen", "> SD innerhalb", "gepaarter t-Test", "erfüllt"],
                    [[c["endpoint"], c["what"], c["measure"], c["a"], c["b"], c["diff"], c["diff_per_seed"],
@@ -573,19 +661,26 @@ def _endpoints(res: dict | None, crit: list[dict]) -> list[str]:
     for part in ("block", "block_full", "path", "path_full"):
         for key, v in (sub.get(part) or {}).items():
             if isinstance(v, dict) and "value" in v:
-                rows.append([f"`{part}`", key, v.get("value"), interval(v)])
+                rows.append([f"`{part}`", key, v.get("value"), interval(v), "–"])
             elif isinstance(v, dict):
-                rows += [[f"`{part}`", f"Rang {key}, {pair}", w.get("value"), interval(w)]
+                rows += [[f"`{part}`", f"Rang {key}, {pair}", w.get("value"), interval(w), "–"]
                          for pair, w in v.items() if isinstance(w, dict)]
     # per neighbour draw (in draw order) F of the neighbours and F of the block over the heads
-    # covered in that draw in both seeds; "–": the draw has no value
+    # covered in that draw in both seeds ("–": the draw has no value), and next to it how large the
+    # neighbours' contribution is against the block's (the medians over the draws, section 6)
     for pair, v in (sub.get("neighbors") or {}).items():
-        if v is None:
-            rows.append(["`neighbors`", pair, None, "–"])
+        size = v.get("size_ratio") or {}
+        size_text = f"{fmt(size.get('xx'))}; {fmt(size.get('yy'))}"
+        if v.get("draws") is None:
+            rows.append(["`neighbors`", pair, None, "–", size_text])
             continue
         for part, label in (("nb", "Nachbarn"), ("block", "Block, dieselben Heads")):
-            rows.append([f"`neighbors` ({label})", pair, [None if d is None else d[part] for d in v], "–"])
-    lines += table(["Vergleich", "Paar", "F", "Intervall"], rows, "kein F berechnet")
+            rows.append([f"`neighbors` ({label})", pair, [None if d is None else d[part] for d in v["draws"]], "–",
+                         size_text if part == "nb" else "–"])
+    lines += ["F je Seed-Paar; bei den Nachbarn je Ziehung F der Nachbarn und F des Blocks über dieselben Heads und "
+              "daneben die Größe der Nachbarn neben dem Block: Median über die Ziehungen von Σ⟨x, x⟩(Nachbarn) / "
+              "Σ⟨x, x⟩(Block) und desselben Quotienten für y (Abschnitt 6, Nachbarn; „–“ ohne Wert).", ""]
+    lines += table(["Vergleich", "Paar", "F", "Intervall", "Größe Nachbarn ÷ Block (x; y)"], rows, "kein F berechnet")
     flags = {k: sub.get(k) for k in ("block_same", "path_same", "block_above_neighbors", "block_other", "path_other")}
     return lines + ["Teilbefunde: " + "; ".join(f"`{k}` {fmt(v)}" for k, v in flags.items()), ""]
 
@@ -651,6 +746,105 @@ def _variants(res: dict | None) -> list[str]:
     return lines
 
 
+def _training_gap(res: dict | None, gap: dict | None) -> list[str]:
+    """The smoothed gap in the fidelity error on the training batches (docs/praeregistrierung.md,
+    sections 4 and 7; ``collect``'s ``training_gap``) and whether the trigger "A2 holt noch auf"
+    fired (``endpoints.training_gap_grows``, the main reading's detail ``training_gap_grows``),
+    with the trigger in words and its numbers."""
+    lines = ["### Lücke im Treue-Fehler der Trainings-Batches", ""]
+    if gap is None:
+        return lines + not_run("die Trainingsprotokolle von Deckel- und Budget-Arm fehlen oder passen nicht (siehe "
+                               "„Was fehlt“)")
+    g75, gend, cap = (collect.number(gap.get(k)) for k in ("gap_75", "gap_end", "cap_end"))
+    lines += ["Geglättete Lücke im Treue-Fehler der Trainings-Batches zwischen Deckel- und Budget-Arm (A1 minus A2, "
+              f"Mittel über die Seeds): bei 75 % der Schritte {fmt(g75)}, am Ende {fmt(gend)}; Treue-Fehler des "
+              f"Deckel-Arms am Ende {fmt(cap)}.", ""]
+    fired = ((res or {}).get("main") or {}).get("training_gap_grows")
+    rel, absolute = endpoints.GAP_GROW_REL, endpoints.GAP_GROW_ABS
+    lines += [f"Auslöser „A2 holt noch auf“ (Abschnitt 4; dann ist A2 nicht austrainiert): Die Lücke am Ende ist positiv "
+              f"und liegt um mehr als {fmt(rel)} ihres Werts bei 75 % (ein Wert unter 0 zählt als 0) und um mehr als "
+              f"{fmt(absolute)} des Treue-Fehlers des Deckel-Arms am Ende über diesem Wert."]
+    if g75 is not None and gend is not None and cap is not None:
+        base = max(g75, 0.0)
+        lines[-1] += (f" Hier: Zuwachs {fmt(gend - base)} gegen {fmt(rel * base)} (Anteil des Werts bei 75 %) und "
+                      f"{fmt(absolute * cap)} (Anteil des Treue-Fehlers des Deckel-Arms).")
+    lines[-1] += (" Ausgelöst: " + ("nicht prüfbar" if fired is None else fmt(fired))
+                  + ("" if res is not None else " (ohne Auswertung nach der Regel)") + ".")
+    return lines + [""]
+
+
+def spread(v: dict | None) -> str:
+    """"median [min; max] (n)" of a spread of ``collect`` (median, min, max over the draws with a
+    value and their number), "–" without a value."""
+    if not v or v.get("median") is None:
+        return "–" if not v else f"– (n = {fmt(v.get('n'))})"
+    return f"{fmt(v['median'])} [{fmt(v['min'])}; {fmt(v['max'])}] (n = {fmt(v['n'])})"
+
+
+def _block_and_neighbors(tab: dict) -> list[str]:
+    """"Block und Nachbarn" (docs/praeregistrierung.md, section 6, Nachbarn: "Berichtet für Block
+    und Nachbarn"), descriptive: the table ``block_neighbors`` of ``collect``; a seed whose
+    numbers are unknown says why.  Below the damages, per seed the neighbour draws without a
+    covered query head, which enter no spread (``n_uncovered_draws`` of ``n_draws``); then the
+    distance R² per logit block, dense blocks and neighbours over the same heads (medians over
+    the draws with such a head, ``n``, and the draws left out)."""
+    lines = ["### Block und Nachbarn (beschreibend)", ""]
+    ref = tab.get("reference")
+    seeds = tab.get("seeds") or {}
+    if ref is None or not seeds:
+        return lines + not_run("kein Budget-Arm im Design")
+    lines += ["Entfernungsschaden (Stufe `none`) und Restschaden je Stufe der dichten Blöcke und der Nachbarziehungen des "
+              "Budget-Arms. Attention-KL je Ziehung über die gedeckten Heads der Ziehung wie in E4 (Summe der Änderungen "
+              "je Head mit Vorzeichen geteilt durch die Zahl aller Query-Heads), Median [Minimum; Maximum] über die "
+              "Ziehungen mit Wert (n); eine Ziehung, in der kein Query-Head gedeckt ist, geht in keine Spanne ein "
+              "(E4 zählt sie nie; ihre Zahl je Seed steht unter der Tabelle). Next-Token-KL der Schicht: dichte "
+              "Blöcke alle ersetzt (ein Wert), Nachbarn über die voll gedeckten Ziehungen unter den ersten, für die "
+              f"sie gespeichert ist. Anteile an KA(A2) = {fmt(ref.get('KA'))} und KN(A2) = {fmt(ref.get('KN'))} "
+              f"(unveränderter Budget-Arm, Mittel über die Seeds {fmt(ref.get('seeds'))} und die Dokumente); Rest ÷ "
+              "Entfernung nur, wo der Entfernungsschaden über 0,1 % davon liegt (KA "
+              f"{fmt((ref.get('floor') or {}).get('KA'))}, der Rauschboden von E4; KN "
+              f"{fmt((ref.get('floor') or {}).get('KN'))}). Keine Regel liest diese Zahlen.", ""]
+    stages = list(STAGE_HEAD)
+    rows, r2_rows, uncovered = [], [], []
+    for seed, v in seeds.items():
+        if v.get("n_draws") is not None and "n_uncovered_draws" in v:
+            count = v["n_uncovered_draws"]
+            uncovered.append(f"Seed {seed}: " + ("unbekannt (welche Heads gedeckt sind, fehlt)" if count is None
+                                                 else f"{fmt(count)} von {fmt(v['n_draws'])}"))
+        if v["status"] != "known":
+            text = "kein dichter Block" if v["status"] == "no_block" else f"unbekannt: {v['reason']}"
+            rows.append([seed, text, "–", "–", *["–"] * len(stages)])
+            r2_rows.append([seed, text, "–", "–", "–", "–"])
+            continue
+        for m, part_key in (("KA", "KA"), ("KN", "KN")):
+            part = v.get(part_key)
+            if part is None:
+                rows.append([seed, f"{m}: unbekannt: {v.get(f'{part_key}_reason')}", "–", "–", *["–"] * len(stages)])
+                continue
+            for who, label in (("block", "dichte Blöcke"), ("neighbors", "Nachbarn")):
+                values, ratio = part[who], part[f"{who}_ratio"]
+                cell = (lambda x: fmt(x)) if (m == "KN" and who == "block") else spread
+                rows.append([seed, m, label, f"Anteil an {m}(A2)", *[cell(values.get(st)) for st in stages]])
+                rows.append([seed, m, label, "Rest ÷ Entfernung", "–", *[cell(ratio.get(st)) for st in stages[1:]]])
+        if v.get("r2_dist") is None:
+            r2_rows.append([seed, f"unbekannt: {v.get('r2_reason')}", "–", "–", "–", "–"])
+        else:
+            r2 = v["r2_dist"]
+            r2_rows += [[seed, f"`{b}`", r2["blocks"][b], r2["neighbors"][b], r2["n"][b], r2["n_left_out"][b]]
+                        for b in r2["blocks"]]
+    lines += table(["Seed", "Maß", "Teil", "Größe", *[STAGE_HEAD[st] for st in stages]], rows, "kein Seed")
+    if uncovered:
+        lines += ["Nachbarziehungen ohne gedeckten Query-Head (gehen in keine Spanne ein): " + "; ".join(uncovered)
+                  + ".", ""]
+    lines += ["Anteil der Varianz des Logit-Beitrags je Block (`d`: dichte Neuronen bzw. die Nachbarmenge, `s`: die "
+              "übrigen, Query-Teil zuerst), den der relative Abstand erklärt (Abstands-R²), dichte Blöcke und Nachbarn "
+              "über dieselben Heads: je Ziehung das Mittel über ihre gedeckten Heads, an denen beide einen Wert haben, "
+              "Median über die Ziehungen mit einem solchen Head (n); Ziehungen ohne einen solchen Head bleiben draußen "
+              "und sind gezählt.", ""]
+    return lines + table(["Seed", "Block", "dichte Blöcke", "Nachbarn", "Ziehungen (n)", "ohne gemeinsamen Head"],
+                         r2_rows, "kein Seed")
+
+
 def _controls(res: dict | None, col: dict) -> list[str]:
     tab = col["tables"]
     lines = ["## 6. Kontrollen", ""]
@@ -665,13 +859,8 @@ def _controls(res: dict | None, col: dict) -> list[str]:
             for arm, per_seed in tab["parity"].items() for seed, sides in per_seed.items() for side in collect.SIDES]
     lines += table(["Arm", "Seed", "Seite", "aktiv (Strom)", "aktiv (Auswertung)", "max. Head / Budget",
                     "Beschränkung im Training gehalten"], rows, "kein Budget-Arm mit allen Seeds und seiner Quelle gelesen")
-    lines += ["### Lücke im Trainingsziel", ""]
-    gap = tab["training_gap"]
-    if gap is None:
-        lines += not_run("die Trainingsprotokolle von Deckel- und Budget-Arm fehlen oder passen nicht (siehe „Was fehlt“)")
-    else:
-        lines += ["Geglättete Lücke des Trainingsziels zwischen Deckel- und Budget-Arm (Mittel über die Seeds): "
-                  f"bei 75 % der Schritte {fmt(gap.get('gap_75'))}, am Ende {fmt(gap.get('gap_end'))}.", ""]
+    lines += _training_gap(res, tab["training_gap"])
+    lines += _block_and_neighbors(tab["block_neighbors"])
     lines += ["### Paar oder Gleichlauf", "",
               "Zufallswert gegeben die Query-Seite: Wahrscheinlichkeit des Urteils „gemeinsamer Kontext“, wenn das "
               "Key-Neuron in den Kopien, in denen das Query-Neuron feuert, unabhängig mit seiner Rate feuerte; daneben "
@@ -741,6 +930,16 @@ def _arms(cfg: ExperimentCfg, col: dict) -> list[str]:
                      mean_sd(summ.get("objective")), mean_sd(summ.get("pattern_kl")), mean_sd(summ.get("output_nmse"))])
     lines += table(["Arm", "Rolle", "Beschreibung", "Seeds geplant", "brauchbar", "im Bündel", "KN", "KA", "ΔCE", "Ziel",
                     "Muster-KL", "Ausgabe-NMSE"], rows, "die Konfiguration hat keine Arme")
+    rows = []
+    for spec in cfg.arms:
+        for seed, v in (tab["runs"][spec.name].get("not_run") or {}).items():
+            what = (f"divergiert bei Schritt {fmt(v.get('step'))}: {v.get('error')}" if v["status"] == "diverged"
+                    else f"nicht trainiert: {v.get('reason')}")
+            rows.append([f"`{spec.name}`", seed, what])
+    lines += ["Läufe, die nach ihrer meta.json nicht gelaufen sind (divergiert, oder nicht trainiert, weil ihre "
+              "Budgetquelle nicht gelaufen ist):", ""]
+    lines += (table(["Arm", "Seed", "Zustand"], rows, "") if rows
+              else ["Keiner: kein gelesener Lauf ist divergiert oder wurde nicht trainiert.", ""])
     offsets = [int(o) for o in cfg.data.eval_offsets]
     rows = [[f"`{name}`", *[(entry["summary"]["by_window"][m].get(o) or {}).get("mean")
                             for m in collect.MEASURES for o in offsets]] for name, entry in tab["arms"].items()]
@@ -845,11 +1044,29 @@ def _exploratory(col: dict) -> list[str]:
 
 
 def _calibration_lines(cal: dict) -> list[str]:
+    """The calibration check (``gates.calibration_check`` as ``collect`` read or computed it):
+    the state, the arm, the values against Table 7 of the source with the checks, and reported
+    beside them, deciding nothing: the dense credit and the share of neurons above 1.15 times the
+    cap per side (docs/praeregistrierung.md, section 10: "der Deckel hält" of the calibration is
+    the dense credit alone) and whether the calibration's pilot found a holding setting
+    (``pilot_cap_held``).  The state: pending ("steht aus" with its ``pending`` items), not
+    checked, failed before any check (``passed`` False without a check, e.g. its pilot delivered
+    no setting for Arm 1 or the configuration has no cap arm with one seed: "verfehlt" with the
+    reasons of ``problems``, section 10: "Gibt es nach Regel 4 weder eine gewählte noch eine
+    nächstbeste Einstellung ..., kann Arm 1 nicht laufen, und die Kalibrierung ist verfehlt"), or
+    checked (passed or not, and whether a value lies outside a factor 3).  A calibration that
+    failed before any check has no table of values, only the line that no value was checked: a
+    run of Arm 1 may exist (it does not count, or the configuration is wrong), so the empty
+    table's "nicht gelaufen" would say something false."""
     pending = [str(p) for p in cal.get("pending") or []]
+    problems = [str(p) for p in cal.get("problems") or []]
+    failed_unchecked = cal.get("passed") is False and not cal.get("checks") and bool(problems)
     if cal.get("passed") is None and pending:
         lines = ["**Kalibrierung steht aus**: " + "; ".join(pending) + ".", ""]
     elif cal.get("passed") is None:
         lines = ["**Kalibrierung nicht geprüft** (Gründe unten).", ""]
+    elif failed_unchecked:
+        lines = ["**Kalibrierung verfehlt**: " + "; ".join(p.rstrip(".") for p in problems) + ".", ""]
     else:
         outside = cal.get("outside_factor3_values") or []
         lines = [f"Kalibrierung bestanden: {fmt(cal['passed'])}; außerhalb eines Faktors 3: "
@@ -858,21 +1075,53 @@ def _calibration_lines(cal: dict) -> list[str]:
     if cal.get("arm") is not None:
         lines += [f"Deckel-Arm `{cal['arm']}`, Seed {fmt(cal.get('seed'))}.", ""]
     values = cal.get("values_read") or cal.get("values") or {}
-    ref, checks = cal.get("reference") or {}, cal.get("checks") or {}
-    keys = list(dict.fromkeys([*("KN", "KA", "n80", "cancellation", "cap_holds", "KN_mean_ablation", "KA_uniform"),
-                               *checks]))
-    rows = [[f"`{k}`", values.get(k), ref.get(k), checks.get(k)] for k in keys if k in values or k in checks]
-    lines += table(["Größe", "gemessen", "Tabelle 7", "Prüfung bestanden"], rows, "keine Werte")
+    if failed_unchecked:
+        lines += ["Keine Werte geprüft: die Kalibrierung ist vor jeder Prüfung verfehlt.", ""]
+    else:
+        ref, checks = cal.get("reference") or {}, cal.get("checks") or {}
+        keys = list(dict.fromkeys([*("KN", "KA", "n80", "cancellation", "cap_holds", "KN_mean_ablation",
+                                     "KA_uniform"), *checks]))
+        rows = [[f"`{k}`", values.get(k), ref.get(k), checks.get(k)] for k in keys if k in values or k in checks]
+        lines += table(["Größe", "gemessen", "Tabelle 7", "Prüfung bestanden"], rows, "keine Werte")
+    if "dense_credit" in values or "frac_over" in values:
+        lines += [f"„Der Deckel hält“ heißt für die Kalibrierung: dichte Neuronen tragen je Seite höchstens "
+                  f"{fmt(endpoints.CHAIN_LIMITS['cap_dense_credit'])} des Credits; gemessen (Query; Key) "
+                  f"{fmt(values.get('dense_credit'))}. Berichtet, entscheidet nicht: Anteil der Neuronen über dem "
+                  f"1,15-Fachen des Deckels (Query; Key) {fmt(values.get('frac_over'))}.", ""]
+    if "pilot_cap_held" in cal:
+        lines += [f"Im Piloten der Kalibrierung hielt der Deckel bei einer Einstellung: {fmt(cal['pilot_cap_held'])} "
+                  "(berichtet, entscheidet nicht).", ""]
     if cal.get("missing"):
         lines += [f"Fehlende Werte: {fmt(cal['missing'])}", ""]
     if cal.get("reported"):
         lines += ["Berichtet, nicht beurteilt: " + fmt(cal["reported"]), ""]
-    if cal.get("problems"):
-        lines += [*[f"- {p}" for p in cal["problems"]], ""]
+    if problems and not failed_unchecked:
+        lines += [*[f"- {p}" for p in problems], ""]
     return lines
 
 
+def _pin_lines(pin: dict | None) -> list[str]:
+    """Whether the main grid started with the calibration that is there now (``collect``'s
+    ``calibration_pin``; docs/praeregistrierung.md, section 10)."""
+    if pin is None:
+        return []
+    runs = [(arm, seed, fp) for arm, by_seed in (pin.get("runs") or {}).items() for seed, fp in by_seed.items()]
+    current = pin.get("current")
+    if current is None:
+        return ["Fingerabdruck des Kalibrierungsberichts: keiner (der Bericht fehlt oder ist unbrauchbar).", ""]
+    agree = sum(fp == current for _, _, fp in runs)
+    verdict_text = ("ja: die Kalibrierung zählt für die Messkette" if pin.get("agrees")
+                    else "nein: die Kalibrierung fehlt in der Messkette")
+    return [f"Fingerabdruck des Kalibrierungsberichts jetzt `{current[:12]}`; {agree} von {len(runs)} gelesenen Läufen "
+            f"halten ihn in ihrer meta.json fest (die Kalibrierung, mit der das Hauptraster gestartet ist); alle: "
+            f"{verdict_text}.", ""]
+
+
 def _pilot_calibration(cfg: ExperimentCfg, col: dict) -> list[str]:
+    """Section 10: the pilot as ``collect`` recomputed it (per family the choice of
+    ``gates.choose_family``, whether it equals the file's, and for a cap family at which no
+    setting holds the next-best setting of rule 4, docs/praeregistrierung.md, section 10) and
+    its gate; then the calibration (:func:`_calibration_lines`, :func:`_pin_lines`)."""
     lines = ["## 10. Pilot und Kalibrierung", "", "### Pilot", ""]
     pilot = col["pilot"]
     if pilot is None:
@@ -882,8 +1131,8 @@ def _pilot_calibration(cfg: ExperimentCfg, col: dict) -> list[str]:
     else:
         f = pilot["file"]
         lines += [f"Pilot des Experiments `{pilot['experiment']}`, Seed {fmt(f.get('seed'))}, {fmt(f.get('steps'))} "
-                  f"Schritte; abgeschlossen: {fmt(f.get('complete'))}; nachgerechnete Wahl gleich der gespeicherten: "
-                  f"{fmt(pilot['consistent'])}.", ""]
+                  f"Schritte; abgeschlossen: {fmt(f.get('complete'))}; nachgerechnete Wahl gleich der gespeicherten "
+                  f"(Wahl und nächstbeste Einstellung jeder Familie): {fmt(pilot['consistent'])}.", ""]
         rows = []
         for family, choice in pilot["recomputed"].items():
             chosen = choice.get("chosen") or {}
@@ -891,6 +1140,17 @@ def _pilot_calibration(cfg: ExperimentCfg, col: dict) -> list[str]:
                          choice.get("eligible"), choice.get("outside_grid") or []])
         lines += table(["Familie", "lr-Faktor", "Koeffizient", "endgültig", "am Rand", "geeignet",
                         "außerhalb des Rasters trainiert"], rows, "keine Familie im Piloten")
+        for family, choice in pilot["recomputed"].items():
+            if family not in collect.PILOT_NEAREST or not choice.get("final") or choice.get("chosen") is not None:
+                continue
+            nearest = choice.get("nearest")
+            if nearest is None:
+                lines += [f"Familie `{family}`: der Deckel hält bei keiner Einstellung, und keine hat eine bekannte "
+                          "Nähe zum Halten: keine nächstbeste Einstellung (Regel 4).", ""]
+            else:
+                lines += [f"Familie `{family}`: der Deckel hält bei keiner Einstellung; nächstbeste Einstellung "
+                          f"(Regel 4): lr-Faktor {fmt(nearest.get('lr_factor'))}, Koeffizient "
+                          f"{fmt(nearest.get('coef'))}, am Rand: {fmt(choice.get('nearest_at_edge'))}.", ""]
         gate = f.get("gate") or {}
         if gate:
             lines += [f"Freigabe des Hauptlaufs: {fmt(gate.get('clear'))}; Blocker: {fmt(gate.get('blockers'))}; "
@@ -906,7 +1166,8 @@ def _pilot_calibration(cfg: ExperimentCfg, col: dict) -> list[str]:
         if cal is None:
             return lines + not_run(f"`report/calibration.json` des Experiments `{cfg.design.calibration}` fehlt oder "
                                    "gehört zu einem anderen Experiment")
-        return lines + [f"Aus `runs/{cfg.design.calibration}/report/calibration.json`:", ""] + _calibration_lines(cal)
+        return (lines + [f"Aus `runs/{cfg.design.calibration}/report/calibration.json`:", ""]
+                + _pin_lines(col["tables"].get("calibration_pin")) + _calibration_lines(cal))
     return lines + not_run("das Design nennt weder eine Referenz noch ein Kalibrierungsexperiment")
 
 
@@ -930,7 +1191,7 @@ def render(cfg: ExperimentCfg, col: dict, res: dict | None, crit: list[dict], su
     lines += _verdict(cfg, res)
     lines += _chain(res, col)
     lines += _conditions(res)
-    lines += _endpoints(res, crit)
+    lines += _endpoints(res, crit, col)
     lines += _controls(res, col)
     lines += _literal(res)
     lines += _arms(cfg, col)
@@ -952,11 +1213,12 @@ def code_sha256() -> str:
 
 def run_report(cfg: ExperimentCfg, out_root: str | os.PathLike, force: bool = False,
                seeds: list[int] | None = None) -> dict:
-    """Collect, analyse and write the report of ``cfg`` (module docstring).  Returns
+    """Collect, analyse with the switches of the decision rule (``cfg.rule``) and write the
+    report of ``cfg`` (module docstring).  Returns
     ``{"report_dir", "verdict", "verdict_label", "n_problems", "skipped", "files"}``; verdict and
     label are None without a bundle, ``n_problems`` counts the problems of ``collect`` and the
-    input problems of the rule.  ``seeds``: a subset of the config's seeds (prereg section 13,
-    the seeds that ran first): the report covers only these (``collect.collect(..., seeds=)``)
+    input problems of the rule.  ``seeds``: a subset of the config's seeds (an interim report on
+    the seeds that ran first, no finding): the report covers only these (``collect.collect(..., seeds=)``)
     and is written to ``report/seeds_<s1>_<s2>_...`` (seeds in config order); the full report
     stays in ``report/``.  ``seeds`` naming every seed of the config is the full report.
     summary.json records the seeds the report covers under ``seeds``."""
@@ -981,16 +1243,17 @@ def run_report(cfg: ExperimentCfg, out_root: str | os.PathLike, force: bool = Fa
                     "skipped": True, "files": outputs}
     ev = cfg.eval
     res = None
+    rule = dataclasses.asdict(cfg.rule)
     if col["bundle"] is not None:
         res = endpoints.analyse(col["bundle"], reps=int(ev.bootstrap_reps), reps_median=int(ev.bootstrap_reps_median),
-                                boot_seed=int(ev.bootstrap_seed))
-    crit = seed_criteria(col["bundle"])
+                                boot_seed=int(ev.bootstrap_seed), rule=rule)
+    crit = seed_criteria(col["bundle"], rule)
     n_problems = len(col["problems"]) + len((res or {}).get("input_problems") or [])
     if cfg.design.reference:
         collect.write_json(rdir / "calibration.json", col["calibration"])
     collect.write_text(rdir / "bericht.md", render(cfg, col, res, crit, subset=subset))
     collect.write_json(rdir / "summary.json", {
-        **key, "experiment": cfg.name, "n_problems": n_problems,
+        **key, "experiment": cfg.name, "n_problems": n_problems, "rule": rule,
         "bootstrap": {"reps": int(ev.bootstrap_reps), "reps_median": int(ev.bootstrap_reps_median),
                       "seed": int(ev.bootstrap_seed)},
         "analysis": res, "seed_criteria": crit, "tables": col["tables"], "pilot": col["pilot"],

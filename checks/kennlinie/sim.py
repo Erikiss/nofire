@@ -53,8 +53,13 @@ Units: every KL is a multiple of the true KL_m(A1); ``BASE`` only sets the scale
   section 14 gives for a 7 % firing rate); F of the neighbours about ``f_nb`` = 0.2.
 * Subspace: per-document sums on 48 documents around the true F of block, path, full head and
   block against path.  Links for E5: no true change against A1.
-* Measuring chain: every check passes; budget parity at 0.99 (world A1: 1.02, the tolerance).
-  ``training_gap`` 0.10 at 75 % and 0.09 at the end (no caveat).
+* Measuring chain: every check passes; budget parity at 0.99 (world A1: 1.02, the tolerance of
+  the stream), the same number for every budget arm on the stream, per head and on the
+  evaluation documents.  On the evaluation documents it lies within [0.95, 1.05], so E2's demands
+  there hold (section 5: at most 105 % of A1's active neurons for "erfüllt", at least 95 % for
+  "widerlegt").  ``training_gap`` 0.10 at 75 % and 0.09 at the end (no caveat), and A1's smoothed
+  fidelity error at the end ``cap_end`` 1.0: the gap does not grow, so the trigger "A2 holt noch
+  auf" of section 4 (``endpoints.training_gap_grows``) is checked and does not fire.
 
 Worlds (what is true; ``EXPECT`` is the right answer)
 ------------------------------------------------------
@@ -113,6 +118,7 @@ at its end, derived from the layer form without a random number, as
   ``n_docs`` = D, ``n_docs_subspace`` = 48, ``n_draws`` = 40 and ``n_nb_f`` = 10, as
   ``collect.design_of`` writes them for the main grid; the first three seeds of a 5-seed
   experiment (``slice_seeds``) carry the plan of their seeds and ``full_plan``, as a seed subset.
+* ``training_gap["cap_end"]`` (wave 3b): 1.0, a constant (see "Measuring chain" above).
 
 Every other entry is the layer form's, unchanged; the rule code of ``2e1c46b`` does not read the
 neighbour entries of F in this form (its results come from ``sim.py`` before wave 2c).
@@ -121,8 +127,8 @@ Random draws: ``bundle_for`` seeds a ``numpy`` generator with
 ``SeedSequence([20261225, WORLD_ORDER.index(world), round(1000 tau), round(10 shared), idx, S])``.
 The order of the draws in ``make_bundle`` must not change: experiments with the same key are
 then the same bundles as in earlier runs and can be compared in pairs.  The inputs of the
-per-head form draw nothing, so the stream and every number of the layer form are those of
-``sim.py`` before wave 2c.
+per-head form and ``cap_end`` draw nothing, so the stream and every number of the layer form are
+those of ``sim.py`` before wave 2c.
 
 Nothing here writes a file or imports the package.
 """
@@ -409,8 +415,10 @@ def make_bundle(rng: np.random.Generator, world: dict, tau: float, shared: float
         "budget": {a: {"active_ratio_stream": np.full((S, 2), ar), "head_ratio_max": np.full((S, 2), 1.02),
                        "active_ratio_eval": np.full((S, 2), ar)} for a in BUDGET_ARMS},
         "calibration": {"passed": True, "outside_factor3": False}}
-    # the smoothed gap of the training objective at 75 % and at the end: 0.09 / 0.10 = 0.9, no caveat
-    bundle["training_gap"] = {"gap_75": 0.10, "gap_end": 0.09}
+    # the smoothed gap in the fidelity error on the training batches at 75 % and at the end: 0.09 / 0.10
+    # = 0.9, no caveat; with A1's error at the end (cap_end) the growth trigger of section 4 is checked:
+    # 0.09 - 0.10 < 0, it does not fire
+    bundle["training_gap"] = {"gap_75": 0.10, "gap_end": 0.09, "cap_end": 1.0}
     _per_head_form(bundle)
     return bundle
 

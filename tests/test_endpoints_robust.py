@@ -72,19 +72,24 @@ def neighbors_of(res: dict) -> dict:
 
 
 WINDOWS_NOT_RUN = "Variante nicht gelaufen: verschobene Fenster"
-WINDOWS_TEXT = ("section 6: \"Die Variante Fenster liest zudem jeden Pfad- und Kontroll-Arm des Plans, denn an "
-                "ihnen hängt, ob E3 und die Kapazität dort widerlegt sein können. Sie ist deshalb nur gelaufen, wenn "
-                "die nie gekürzten unter ihnen (Abschnitt 12) im Plan stehen, wenn jeder dieser Arme für jeden "
-                "geplanten Seed KN und KA im primären Fenster hat und wenn für jeden bekannt ist, ob er den Deckel "
-                "hält und ob er austrainiert ist.\"")
+WINDOWS_TEXT = ("section 6 (wave 3b R.6): \"Die Variante Fenster liest zudem jeden Pfad- und Kontroll-Arm des Plans, "
+                "denn an ihnen hängt, ob E3 und die Kapazität dort widerlegt sein können. Sie ist deshalb nur "
+                "gelaufen, wenn die nie gekürzten unter ihnen (Abschnitt 12) im Plan stehen und jeder Arm, der in der "
+                "Hauptanalyse für seinen Rang zählt, auch die verschobenen Fenster hat. Ein Arm ohne Ergebnis, ohne "
+                "bekannte Deckel-Prüfung oder ohne bekanntes Trainingsziel, einer, der den Deckel verfehlt, und einer, "
+                "der nicht austrainiert ist, zählen hier wie dort für ihren Rang als nicht gelaufen; die Variante ist "
+                "trotzdem gelaufen.\"")
 
 
-def _assert_main_ja_but_the_windows_did_not_run(res: dict):
-    """The main analysis is the clear "Ja" with r* = 0, every variant but "Fenster" ran, and the
-    verdict is "nicht entscheidbar" because that variant did not run (section 7, step 2)."""
+def _assert_ja_without_the_path_arm_of_rank(res: dict, rank: int):
+    """The clear "Ja" with r* = 0, the path arm of ``rank`` counting as not run for its rank in the main analysis
+    and in the variant "Fenster" alike, which ran (wave 3b R.6, :data:`WINDOWS_TEXT`).  Before wave 3b the variant
+    did not run, because it read every path arm of the plan, and the verdict was "nicht entscheidbar"."""
     assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
-    assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
-    assert res["verdict"] == UNDECIDED and res["reasons"] == [WINDOWS_NOT_RUN], brief(res)
+    assert res["main"]["ranks_usable"][rank]["path"] is False, brief(res)
+    assert res["variants"]["windows"]["details"]["windows_shifted"]["ranks_usable"][rank]["path"] is False, brief(res)
+    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
+    assert res["contradictions"] == {} and res["verdict"] == JA, brief(res)
 
 
 def set_values(*path, index, value):
@@ -234,7 +239,8 @@ def test_f3_links_differ_not_in_the_planned_form_leaves_every_neighbour_quantity
     assert nb["testable"] is False and nb["specific"] is None and "links_differ" not in nb, nb
     assert nb["reason"] == ("whether the neighbour control of every seed with a dense block may be used is unknown "
                             "(links_differ is not in the planned form)"), nb
-    assert all(v == [None] * 10 for v in res["subspace"]["neighbors"].values()) and res["subspace"]["neighbors"]
+    assert all(v == {"draws": [None] * 10, "size_ratio": {"xx": None, "yy": None}}
+               for v in res["subspace"]["neighbors"].values()) and res["subspace"]["neighbors"]
     assert res["subspace"]["block_above_neighbors"] is False
     assert ("neighbors['links_differ']: not one yes/no per seed of the budget arm; whether the neighbour control of a "
             "seed may be used is unknown, so no neighbour value of F is used and the specificity is not testable") \
@@ -269,10 +275,13 @@ R_STAR_TEXT = ("section 5, Kapazität: \"r* ist der kleinste tragende Rang. Er s
 def _assert_r_star_unknown(res: dict, carrying: list[int]):
     assert res["main"]["r_star"] is None and res["main"]["r_star_unknown"] is True, R_STAR_TEXT
     assert res["main"]["carrying_ranks"] == carrying, brief(res)
+    # A2 is trained out: a smaller rank is the reason, and no rank is withdrawn (review of wave 3b, R-F2)
+    assert res["main"]["r_star_unknown_reason"] == "smaller_rank", brief(res)
+    assert "carrying_ranks_withdrawn_not_trained_out" not in res["main"], brief(res)
     assert res["conditions"]["beats_capacity"] == PASS, brief(res)        # "Mindestens ein Rang trägt."
     assert res["conditions"]["same_subspace"] in (UNCLEAR, NA), brief(res)
     assert res["verdict"] == UNDECIDED, brief(res)
-    assert any("r*" in c for c in res["caveats_not_checked"]), res["caveats_not_checked"]
+    assert T.R_STAR_SMALLER_RANK in res["caveats_not_checked"], res["caveats_not_checked"]
 
 
 def test_f4_r_star_unknown_when_a_smaller_rank_did_not_run():
@@ -314,7 +323,9 @@ CUTS_TEXT = ("section 12: \"Eine Kürzung steht in der Konfiguration des Hauptra
              "Ergebnisse ist nicht gelaufen, nicht gekürzt.\"")
 ALL_ARMS = ("A1", "A2", "A2dense", "LIN", "A1c5", "A2c5", *PATH.values(), *T.CTRL.values())   # the factory's arms
 RANKS_2_4 = ("A4r2", "A4r4", "K2", "K4")                  # section 12, cut 2: "die Ränge 2 und 4"
-ONE_SEED = {"A1c5": (0,), "A2c5": (0,)}                    # section 12, cut 1: "A1c5 und A2c5 auf einen Seed"
+# the 5 % pair on seed 0: cut 1 of section 12 before wave 3b ("A1c5 und A2c5 auf einen Seed"); since then section 12
+# never cuts A1c5 and A2c5 (R.7), and only a bundle without plan is judged from one seed of the pair
+ONE_SEED = {"A1c5": (0,), "A2c5": (0,)}
 NOT_CARRYING_0_1 = {"K0": 0.68, "K1": 0.68}               # K0 and K1 as good as A3 and A4r1: ranks 0 and 1 do not carry
 # a "Ja" that rests on rank 2 (r* = 2): A4r2 recovers 80 % of the gap in both windows, every other path arm 10 %,
 # as little as its control; without rank 2 no rank that ran can carry
@@ -336,6 +347,18 @@ def _plan(from_configuration=True, one_seed_pair=False, ranks_cut=(), not_allowe
             "ranks_cut": list(ranks_cut), "not_allowed": list(not_allowed), "without_results": list(without_results)}
 
 
+def _fewer_seeds(arm: str, label: str, seeds, every=(0, 1, 2)) -> str:
+    """The message of :func:`endpoints.cuts_not_allowed` for an arm that section 12 never cuts planned for the
+    seeds ``seeds`` only."""
+    return (f"{arm} ({label}) is planned for the seeds {list(seeds)}, not for every seed {list(every)}; section 12 "
+            f"never cuts it")
+
+
+# the 5 % pair planned for seed 0 alone (wave 3b R.7: "a 5 % pair on fewer seeds is a cut that section 12 does not
+# allow")
+PAIR_ON_SEED_0 = (_fewer_seeds("A1c5", "alt_cap", [0]), _fewer_seeds("A2c5", "alt_budget", [0]))
+
+
 def _partial_cut(not_in_the_plan: list[str], in_the_plan: list[str]) -> str:
     """The message of :func:`endpoints.cuts_not_allowed` for the ranks 2 and 4 cut in part."""
     return (f"the ranks 2 and 4 are cut in part: {not_in_the_plan} not in the plan, {in_the_plan} in it; section 12 "
@@ -352,18 +375,19 @@ def _all(*mutations):
 
 @pytest.mark.parametrize("cut_arms_have_results", [False, True], ids=["cut_arms_absent", "cut_arms_with_results"])
 def test_plan_cut_2_settles_r_star_at_rank_8(cut_arms_have_results):
-    # Ranks 0 and 1 run and do not carry, rank 8 carries.  The plan makes both cuts of section 12, in
-    # their order: the 5 % pair on one seed, and the ranks 2 and 4.  r* = 8 is settled ("Er steht nur
-    # fest, wenn jeder kleinere Rang gelaufen und auswertbar ist oder nach Abschnitt 12 gekürzt wurde").
-    # Results of the cut arms, should a bundle hold them, are not read: the cut is read from the plan.
-    b = make_bundle(levels=NOT_CARRYING_0_1, arm_seeds=ONE_SEED, drop_ranks=() if cut_arms_have_results else (2, 4),
-                    mutate=planned(cut=RANKS_2_4, seeds=ONE_SEED))
+    # Ranks 0 and 1 run and do not carry, rank 8 carries.  The plan makes the one cut of section 12, the ranks 2
+    # and 4 (wave 3b R.7: "cut 2 (ranks 2 and 4, all four together) needs no cut 1"; before, the plan also cut the
+    # 5 % pair to one seed first).  r* = 8 is settled ("Er steht nur fest, wenn jeder kleinere Rang gelaufen und
+    # auswertbar ist oder nach Abschnitt 12 gekürzt wurde").  Results of the cut arms, should a bundle hold them,
+    # are not read: the cut is read from the plan.
+    b = make_bundle(levels=NOT_CARRYING_0_1, drop_ranks=() if cut_arms_have_results else (2, 4),
+                    mutate=planned(cut=RANKS_2_4))
     res = analyse(b)
     assert res["main"]["r_star"] == 8 and res["main"]["r_star_unknown"] is False, CUTS_TEXT
     assert res["main"]["ranks_cut"] == [2, 4] and res["main"]["carrying_ranks"] == [8], brief(res)
     assert all(v["ran"] for v in res["variants"].values()), brief(res)
-    assert res["verdict"] == JA and res["notes"] == [T.C_ONE_SEED], brief(res)
-    assert res["plan"] == _plan(one_seed_pair=True, ranks_cut=(2, 4))
+    assert res["verdict"] == JA and res["notes"] == [], brief(res)
+    assert res["plan"] == _plan(ranks_cut=(2, 4))
     assert res["caveats_not_checked"] == []
     assert res["input_problems"] == ([f"arms[{a}]: not in the plan of the configuration, so cut; its results are not "
                                       f"used" for a in RANKS_2_4] if cut_arms_have_results else [])
@@ -372,15 +396,16 @@ def test_plan_cut_2_settles_r_star_at_rank_8(cut_arms_have_results):
 def test_plan_ranks_2_and_4_planned_without_results_did_not_run():
     # the same results, but the plan has the four arms: "Ein geplanter Arm ... ohne Ergebnisse ist nicht
     # gelaufen, nicht gekürzt."  Ranks 2 and 4 did not run, so r* is unknown and the part "Pfad" of
-    # Unterraum is unclear; the variant "Fenster" cannot read the four arms of its plan either
-    b = make_bundle(levels=NOT_CARRYING_0_1, arm_seeds=ONE_SEED, drop_ranks=(2, 4), mutate=planned(seeds=ONE_SEED))
+    # Unterraum is unclear.  The four arms count as not run in the variant "Fenster" as well, which ran (wave 3b
+    # R.6; before, it did not run because it read every arm of its plan)
+    b = make_bundle(levels=NOT_CARRYING_0_1, drop_ranks=(2, 4), mutate=planned())
     res = analyse(b)
     assert res["main"]["ranks_cut"] == [], CUTS_TEXT
     _assert_r_star_unknown(res, [8])
     # section 5, Unterraum: without r* the part "Pfad" is unclear; no seed pair of a path is read
     assert res["conditions"]["same_subspace"] == UNCLEAR and res["subspace"]["path"] == {}, res["subspace"]["state"]
-    assert res["variants"]["windows"]["ran"] is False, WINDOWS_TEXT
-    assert res["plan"] == _plan(one_seed_pair=True, without_results=RANKS_2_4)
+    assert res["variants"]["windows"]["ran"] is True, WINDOWS_TEXT
+    assert res["plan"] == _plan(without_results=RANKS_2_4)
     assert res["input_problems"] == [f"arms[{a}]: planned for the seeds [0, 1, 2], no results; the arm did not run"
                                      for a in RANKS_2_4]
 
@@ -392,10 +417,10 @@ def test_plan_that_cuts_the_ranks_2_and_4_in_part_is_recorded_and_the_rank_did_n
     # run, whatever results A4r2 has.  Rank 4 and rank 8 carry; below them rank 2 neither ran nor was
     # cut, so r* is unknown.
     def mutate(b):
-        planned(cut=("A4r2",), seeds=ONE_SEED)(b)
+        planned(cut=("A4r2",))(b)
         if not a4r2_has_results:
             del b["arms"]["A4r2"]
-    res = analyse(make_bundle(levels=NOT_CARRYING_0_1, arm_seeds=ONE_SEED, mutate=mutate))
+    res = analyse(make_bundle(levels=NOT_CARRYING_0_1, mutate=mutate))
     assert res["main"]["ranks_cut"] == [] and res["main"]["ranks_usable"][2] == {"path": False, "control": True}
     _assert_r_star_unknown(res, [4, 8])
     # rank 2 was not cut, so the variant "Fenster" reads it, and A4r2 is not in the plan (section 6)
@@ -410,7 +435,7 @@ def test_plan_that_cuts_the_ranks_2_and_4_in_part_is_recorded_and_the_rank_did_n
 
 
 def test_plan_pair_planned_for_every_seed_with_results_for_one_did_not_run():
-    # A1c5 and A2c5 are planned for the seeds 0, 1, 2 (no cut 1) and have results for seed 0 only:
+    # A1c5 and A2c5 are planned for the seeds 0, 1, 2 (section 12 cuts neither) and have results for seed 0 only:
     # they did not run, they were not cut.  So the variant "Deckel 5 %" did not run (section 6: "wenn
     # ihre eigenen Arme gelaufen sind"); it is not judged from one seed, and no arm ran with one seed.
     res = analyse(make_bundle(arm_seeds=ONE_SEED, mutate=planned()))
@@ -423,42 +448,60 @@ def test_plan_pair_planned_for_every_seed_with_results_for_one_did_not_run():
             in res["input_problems"], res["input_problems"]
 
 
-def test_plan_pair_cut_to_one_seed_runs_with_one_seed_and_the_caveat():
-    # cut 1 read from the plan: the pair runs with its one seed, "wird sein Zustand ohne Seed-Kriterium aus
-    # diesem Seed bestimmt, und das Urteil trägt den Vermerk „Kontrolle mit einem Seed“" (section 6)
+def test_plan_pair_on_one_seed_is_a_cut_that_section_12_does_not_allow():
+    # Before wave 3b this was cut 1, read from the plan: the pair ran with its one seed and was judged without the
+    # seed criterion.  Since R.7 section 12 never cuts A1c5 and A2c5 ("Nie gekürzt werden ... A1c5 und A2c5"): the
+    # plan is recorded as a cut that section 12 does not allow, which leaves the verdict open, and the pair is
+    # judged with the seed criterion, which one seed cannot meet ("one_seed_pair ... with a plan a one-seed 5 %
+    # pair is never allowed").  "Kontrolle mit einem Seed" is not in the table of section 7 and stays for bundles
+    # without plan only (R.7; review of wave 3b, R-F3: before, it stood next to this verdict as well).
     res = analyse(make_bundle(arm_seeds=ONE_SEED, mutate=planned(seeds=ONE_SEED)))
-    assert res["variants"]["cap5"]["ran"] is True, brief(res)
-    assert res["variants"]["cap5"]["readings"] == {"cap5": {"dauerfeuer": PASS, "gap": PASS, "few_components": PASS}}
-    assert res["verdict"] == JA and res["notes"] == [T.C_ONE_SEED], brief(res)
-    assert res["plan"] == _plan(one_seed_pair=True)
-    assert res["input_problems"] == [] and res["caveats_not_checked"] == []
+    assert res["plan"] == _plan(not_allowed=PAIR_ON_SEED_0), CUTS_TEXT
+    assert res["verdict"] == UNDECIDED and res["reasons"][0] == endpoints.CUT_NOT_ALLOWED + "; ".join(PAIR_ON_SEED_0)
+    assert res["notes"] == [], brief(res)
+    assert res["variants"]["cap5"]["readings"]["cap5"]["gap"] != PASS, brief(res)
+    assert res["caveats_not_checked"] == [], res["caveats_not_checked"]
 
 
-def test_plan_variant_arm_planned_with_one_seed_carries_the_caveat_whatever_the_reason():
-    # A2dense planned and run with one seed: "Ein Arm einer Variante lief mit einem Seed." -> "Kontrolle mit
-    # einem Seed." (section 7).  Section 12 never cuts A2dense, so the plan is recorded as a cut it does
-    # not allow; A2dense cannot be compared with A1 seed by seed, so the start variant did not run.
+def test_plan_variant_arm_planned_with_one_seed_is_a_cut_not_allowed_without_the_one_seed_caveat():
+    # A2dense planned and run with one seed.  Section 12 never cuts A2dense, so the plan is recorded as a cut it
+    # does not allow; A2dense cannot be compared with A1 seed by seed, so the start variant did not run.  Before
+    # the review of wave 3b (R-F3) the verdict also carried "Kontrolle mit einem Seed."; that caveat stays for
+    # bundles without plan only (R.7)
     res = analyse(make_bundle(arm_seeds={"A2dense": (1,)}, mutate=planned(seeds={"A2dense": (1,)})))
-    assert res["notes"] == [T.C_ONE_SEED], brief(res)
+    assert res["notes"] == [], brief(res)
     assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["start"], brief(res)
     assert res["verdict"] == UNDECIDED, brief(res)
     assert res["plan"]["not_allowed"] == ["A2dense (budget_dense_start) is planned for the seeds [1], not for every "
                                           "seed [0, 1, 2]; section 12 never cuts it"]
 
 
-def test_plan_cut_2_before_cut_1_is_recorded_as_not_allowed():
-    # "Gekürzt wird ... in dieser Reihenfolge: 1. A1c5 und A2c5 auf einen Seed; 2. die Ränge 2 und 4".  A
-    # plan that cuts the ranks but keeps the pair on every seed is recorded; the ranks are cut all the
-    # same (they are absent from the plan), so r* = 8 is settled and the main analysis meets every
-    # condition.  "Steht eine solche Kürzung trotzdem in der Konfiguration, ist das Urteil nicht
-    # entscheidbar." (section 12)
+@pytest.mark.parametrize("seeds", [ONE_SEED, {"A1c5": (0,), "A2c5": (1,)}, {"A1c5": (0,)}, {"A2dense": (1,)}],
+                         ids=["pair_on_seed_0", "pair_on_seeds_0_and_1", "a1c5_on_seed_0", "a2dense_on_seed_1"])
+@pytest.mark.parametrize("with_plan", [False, True], ids=["without_plan", "with_plan"])
+def test_the_one_seed_caveat_stands_only_without_a_plan(seeds, with_plan):
+    # wave 3b R.7: "one_seed_pair and the „Kontrolle mit einem Seed“ machinery stay for inferred designs without a
+    # plan, but with a plan a one-seed 5 % pair is never allowed"; section 7 does not list the caveat.  An own arm of
+    # a variant (A1c5, A2c5, A2dense) that ran with one seed: without a plan the caveat stands; with the plan that
+    # plans it so, the plan is a cut that section 12 does not allow, which leaves the verdict open, and no caveat
+    # stands (review of wave 3b, R-F3)
+    res = analyse(make_bundle(arm_seeds=seeds, mutate=planned(seeds=seeds) if with_plan else None))
+    assert res["notes"] == ([] if with_plan else [T.C_ONE_SEED]), brief(res)
+    assert bool(res["plan"]["not_allowed"]) is with_plan, res["plan"]
+    # without a plan the pair is judged from one seed iff A2c5 ran with one seed (endpoints.one_seed_pair)
+    assert res["plan"]["one_seed_pair"] is (not with_plan and len(seeds.get("A2c5", (0, 1, 2))) == 1), res["plan"]
+
+
+def test_plan_cut_2_needs_no_cut_1():
+    # Before wave 3b section 12 cut "in dieser Reihenfolge: 1. A1c5 und A2c5 auf einen Seed; 2. die Ränge 2 und 4",
+    # and a plan that cut the ranks with the pair on every seed was recorded as a cut it does not allow (verdict
+    # "nicht entscheidbar").  Since R.7 the ranks 2 and 4 are the only cut, and it needs no other: r* = 8 is
+    # settled, every condition is met, and the verdict is "Ja".
     res = analyse(make_bundle(levels=NOT_CARRYING_0_1, drop_ranks=(2, 4), mutate=planned(cut=RANKS_2_4)))
-    item = "the ranks 2 and 4 are cut, but A1c5 and A2c5 are not cut to one seed; section 12 cuts in this order"
     assert res["main"]["r_star"] == 8 and res["notes"] == [], brief(res)
     assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and all(v["ran"] for v in res["variants"].values())
-    assert res["plan"] == _plan(ranks_cut=(2, 4), not_allowed=(item,))
-    assert res["verdict"] == UNDECIDED and res["reasons"] == [endpoints.CUT_NOT_ALLOWED + item], brief(res)
-    assert res["rests_on"] == [] and res["verdict_label"] == verdict.VERDICT_LABELS[UNDECIDED]
+    assert res["plan"] == _plan(ranks_cut=(2, 4)), CUTS_TEXT
+    assert res["verdict"] == JA and res["verdict_label"] == verdict.VERDICT_LABELS[JA], brief(res)
 
 
 def test_without_a_plan_the_cuts_are_inferred_and_the_report_says_so():
@@ -497,45 +540,46 @@ def test_plan_that_is_malformed_raises(plan, match):
         analyse(make_bundle(mutate=setitem("design", "planned", plan)))
 
 
-def test_plan_pair_planned_for_two_different_single_seeds_is_not_cut_1():
-    # section 12, cut 1: "A1c5 und A2c5 auf einen Seed", one seed for both.  A1c5 planned and run on seed 0, A2c5
-    # on seed 1: no cut 1, a plan that section 12 does not allow, and the pair cannot be compared seed by seed, so
-    # the variant "Deckel 5 %" did not run
+def test_plan_pair_planned_for_two_different_single_seeds_is_not_allowed():
+    # section 12 never cuts A1c5 and A2c5 (wave 3b R.7; before, it cut both to the same single seed).  A1c5 planned
+    # and run on seed 0, A2c5 on seed 1: each is a cut that section 12 does not allow, and the pair cannot be
+    # compared seed by seed, so the variant "Deckel 5 %" did not run
     seeds = {"A1c5": (0,), "A2c5": (1,)}
     res = analyse(make_bundle(arm_seeds=seeds, mutate=planned(seeds=seeds)))
-    assert res["plan"] == _plan(not_allowed=("A1c5 and A2c5 are planned for the seeds [0] and [1]; section 12 plans "
-                                             "both for every seed or cuts both to the same single seed",)), CUTS_TEXT
+    assert res["plan"] == _plan(not_allowed=(_fewer_seeds("A1c5", "alt_cap", [0]),
+                                             _fewer_seeds("A2c5", "alt_budget", [1]))), CUTS_TEXT
     assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["cap5"], brief(res)
-    assert res["verdict"] == UNDECIDED and res["notes"] == [T.C_ONE_SEED], brief(res)
+    # no "Kontrolle mit einem Seed." with a plan (R.7; review of wave 3b, R-F3: before, it stood here)
+    assert res["verdict"] == UNDECIDED and res["notes"] == [], brief(res)
 
 
-def test_plan_with_one_arm_of_the_pair_on_one_seed_is_not_cut_1():
-    # A1c5 planned and run on seed 0, A2c5 planned and run on every seed: no cut 1
+def test_plan_with_one_arm_of_the_pair_on_one_seed_is_not_allowed():
+    # A1c5 planned and run on seed 0, A2c5 planned and run on every seed: section 12 never cuts A1c5 (R.7)
     res = analyse(make_bundle(arm_seeds={"A1c5": (0,)}, mutate=planned(seeds={"A1c5": (0,)})))
-    assert res["plan"] == _plan(not_allowed=("A1c5 and A2c5 are planned for the seeds [0] and [0, 1, 2]; section 12 "
-                                             "plans both for every seed or cuts both to the same single seed",))
+    assert res["plan"] == _plan(not_allowed=(_fewer_seeds("A1c5", "alt_cap", [0]),)), CUTS_TEXT
     assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["cap5"], brief(res)
     assert res["verdict"] == UNDECIDED, brief(res)
 
 
-def test_plan_pair_cut_to_one_seed_without_results_did_not_run():
-    # cut 1 stands in the plan, read from there: the pair is cut to seed 0.  The bundle holds no results of it:
-    # "Ein geplanter Arm oder Seed ohne Ergebnisse ist nicht gelaufen, nicht gekürzt."  The variant "Deckel 5 %"
-    # did not run, and no arm ran with one seed, so the verdict carries no "Kontrolle mit einem Seed"
+def test_plan_pair_on_one_seed_without_results_did_not_run():
+    # the plan has the pair on seed 0 (a cut that section 12 does not allow since wave 3b R.7, recorded as such).
+    # The bundle holds no results of it: "Ein geplanter Arm oder Seed ohne Ergebnisse ist nicht gelaufen, nicht
+    # gekürzt."  The variant "Deckel 5 %" did not run, and no arm ran with one seed, so the verdict carries no
+    # "Kontrolle mit einem Seed"
     def mutate(b):
         planned(seeds=ONE_SEED)(b)
         del b["arms"]["A1c5"], b["arms"]["A2c5"]
     res = analyse(make_bundle(arm_seeds=ONE_SEED, mutate=mutate))
-    assert res["plan"] == _plan(one_seed_pair=True, without_results=("A1c5", "A2c5")), CUTS_TEXT
+    assert res["plan"] == _plan(not_allowed=PAIR_ON_SEED_0, without_results=("A1c5", "A2c5")), CUTS_TEXT
     assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["cap5"], brief(res)
     assert res["verdict"] == UNDECIDED and res["notes"] == [], brief(res)
 
 
 def test_plan_arm_with_results_for_more_seeds_than_planned_did_not_run():
-    # cut 1 stands in the plan (the pair on seed 0), but the pair has results for every seed: the results are not
-    # those of the plan, and the arms did not run
+    # the plan has the pair on seed 0 (not allowed since wave 3b R.7), but the pair has results for every seed: the
+    # results are not those of the plan, and the arms did not run
     res = analyse(make_bundle(mutate=planned(seeds=ONE_SEED)))
-    assert res["plan"] == _plan(one_seed_pair=True, without_results=("A1c5", "A2c5")), CUTS_TEXT
+    assert res["plan"] == _plan(not_allowed=PAIR_ON_SEED_0, without_results=("A1c5", "A2c5")), CUTS_TEXT
     assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["cap5"], brief(res)
     assert res["verdict"] == UNDECIDED and res["notes"] == [], brief(res)
     for a in ("A1c5", "A2c5"):
@@ -578,27 +622,28 @@ def _never_cut(role: str) -> str:
 
 @pytest.mark.parametrize("arms, one_seed, want", [
     ((), (), []),
-    (RANKS_2_4, PAIR, []),
-    ((), PAIR, []),
+    (RANKS_2_4, (), []),
+    (RANKS_2_4, PAIR, list(PAIR_ON_SEED_0)),
+    ((), PAIR, list(PAIR_ON_SEED_0)),
     (("A4r2", "K2"), (), [_partial_cut(["path[2] (no arm)", "capacity[2] (no arm)"], ["A4r4", "K4"])]),
     (("K2",), (), [_partial_cut(["capacity[2] (no arm)"], ["A4r2", "A4r4", "K4"])]),
-    (("A4r4", "K4"), PAIR, [_partial_cut(["path[4] (no arm)", "capacity[4] (no arm)"], ["A4r2", "K2"])]),
-    (RANKS_2_4, (), ["the ranks 2 and 4 are cut, but A1c5 and A2c5 are not cut to one seed; section 12 cuts in "
-                     "this order"]),
+    (("A4r4", "K4"), PAIR, [*PAIR_ON_SEED_0, _partial_cut(["path[4] (no arm)", "capacity[4] (no arm)"], ["A4r2", "K2"])]),
     (("A3", "K0"), (), [_never_cut("path[0]"), _never_cut("capacity[0]")]),
     (("A4r1", "K1"), (), [_never_cut("path[1]"), _never_cut("capacity[1]")]),
     (("K8",), (), [_never_cut("capacity[8]")]),
     (("A2dense",), (), [_never_cut("budget_dense_start")]),
     (("LIN",), (), [_never_cut("linear")]),
-    (PAIR, (), ["alt_cap has no arm in the configuration; section 12 cuts it only to one seed",
-                "alt_budget has no arm in the configuration; section 12 cuts it only to one seed"]),
-    ((), ("A2c5",), ["A1c5 and A2c5 are planned for the seeds [0, 1, 2] and [0]; section 12 plans both "
-                                "for every seed or cuts both to the same single seed"]),
-], ids=["uncut", "cut_1_and_cut_2", "cut_1", "rank_2_alone", "K2_alone", "rank_4_alone_after_cut_1",
-        "cut_2_before_cut_1", "A3_and_K0", "A4r1_and_K1", "K8", "A2dense", "LIN", "pair", "A2c5_alone_on_one_seed"])
+    (PAIR, (), [_never_cut("alt_cap"), _never_cut("alt_budget")]),
+    ((), ("A2c5",), [_fewer_seeds("A2c5", "alt_budget", [0])]),
+], ids=["uncut", "ranks_2_and_4", "ranks_2_and_4_and_pair_on_one_seed", "pair_on_one_seed", "rank_2_alone",
+        "K2_alone", "rank_4_alone_and_pair_on_one_seed", "A3_and_K0", "A4r1_and_K1", "K8", "A2dense", "LIN", "pair",
+        "A2c5_alone_on_one_seed"])
 def test_plan_cuts_written_into_the_configuration_are_judged_by_role(tmp_path, arms, one_seed, want):
-    # section 12: "1. A1c5 und A2c5 auf einen Seed; 2. die Ränge 2 und 4 (A4r2, A4r4, K2, K4). Nie gekürzt werden
-    # A1, A2, A2dense, A3, K0, A4r1, K1, A4r8, K8 und LIN."
+    # section 12 (wave 3b R.7): "die Ränge 2 und 4 (A4r2, A4r4, K2, K4). Nie gekürzt werden A1, A2, A2dense, A3,
+    # K0, A4r1, K1, A4r8, K8, LIN, A1c5 und A2c5."  Before wave 3b the 5 % pair on one seed was cut 1 and had to
+    # come before the ranks 2 and 4 (the cases "ranks_2_and_4", "ranks_2_and_4_and_pair_on_one_seed",
+    # "pair_on_one_seed", "rank_4_alone_and_pair_on_one_seed", "pair" and "A2c5_alone_on_one_seed" had other
+    # messages).
     design = _core_design_without(tmp_path, arms, one_seed)
     assert endpoints.main_grid(design) is True
     assert endpoints.cuts_not_allowed(design, [0, 1, 2]) == want, CUTS_TEXT
@@ -623,7 +668,8 @@ def _not_read(arms):
 
 @pytest.mark.parametrize("cut", ["ranks_2_and_4", "rank_2_alone"])
 def test_plan_cut_of_rank_2_alone_written_into_the_configuration_leaves_the_verdict_open(tmp_path, cut):
-    # The "Ja" of RANK_2_CARRIES rests on rank 2.  The configuration makes cut 1 and then cuts:
+    # The "Ja" of RANK_2_CARRIES rests on rank 2.  The configuration cuts (with the 5 % pair on every seed; before
+    # wave 3b it also cut the pair to one seed, cut 1):
     # - the ranks 2 and 4, as section 12 allows: every rank that ran cannot carry, and the verdict is "Nein"
     #   ("Nach einer Kürzung meinen „jeder gelaufene Pfad-Arm“ und „jeder gelaufene Rang“ die übrigen");
     # - rank 2 alone (A4r2 and K2), which section 12 does not allow: rank 2 was not cut, so it is a planned rank
@@ -631,18 +677,17 @@ def test_plan_cut_of_rank_2_alone_written_into_the_configuration_leaves_the_verd
     #   but the variant "Fenster" reads every rank that was not cut and did not run, so the unknown rank carries
     #   no "Nein" (section 4: "Ein unbekannter Wert zählt nie für ein Bestehen oder ein Widerlegen").
     arms = RANKS_2_4 if cut == "ranks_2_and_4" else ("A4r2", "K2")
-    design = _core_design_without(tmp_path, arms, one_seed=PAIR)
-    res = analyse(make_bundle(levels=RANK_2_CARRIES, arm_seeds=ONE_SEED,
-                              mutate=_all(setitem("design", design), _not_read(arms))))
+    design = _core_design_without(tmp_path, arms)
+    res = analyse(make_bundle(levels=RANK_2_CARRIES, mutate=_all(setitem("design", design), _not_read(arms))))
     assert res["main"]["r_star"] is None and res["conditions"]["recovery"] == FAIL, brief(res)
-    assert res["notes"] == [T.C_ONE_SEED] and res["caveats_not_checked"] == [], brief(res)
+    assert res["notes"] == [] and res["caveats_not_checked"] == [], brief(res)
     if cut == "ranks_2_and_4":
-        assert res["plan"] == _plan(one_seed_pair=True, ranks_cut=(2, 4)), CUTS_TEXT
+        assert res["plan"] == _plan(ranks_cut=(2, 4)), CUTS_TEXT
         assert all(v["ran"] for v in res["variants"].values()), brief(res)
         assert res["verdict"] == NEIN and res["contradictions"] == {}, brief(res)
     else:
         item = _partial_cut(["path[2] (no arm)", "capacity[2] (no arm)"], ["A4r4", "K4"])
-        assert res["plan"] == _plan(one_seed_pair=True, not_allowed=(item,)), CUTS_TEXT
+        assert res["plan"] == _plan(not_allowed=(item,)), CUTS_TEXT
         assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
         # section 12: the cut leaves the verdict open, and so does the variant that did not run
         assert res["verdict"] == UNDECIDED and res["reasons"] == [endpoints.CUT_NOT_ALLOWED + item, WINDOWS_NOT_RUN], \
@@ -669,8 +714,8 @@ def test_a_design_that_is_not_the_main_grid_cuts_nothing():
 
 
 # ----------------------------------------------------------------- the plan of a seed subset
-# Section 13: the seeds that ran first are evaluated before the others (collect(cfg, out, seeds=...)).  The bundle of
-# such a subset holds the plan of its seeds (design["planned"]) and the plan of the whole configuration
+# A report on the seeds that ran first is an interim report, no finding (collect(cfg, out, seeds=...)).  The bundle
+# of such a subset holds the plan of its seeds (design["planned"]) and the plan of the whole configuration
 # (design["full_plan"], as collect.design_of writes it); section 12 judges the plan of the configuration.
 CONFIG_SEEDS = [0, 1, 2, 3, 4]      # the configuration of the subset: the bundle's seeds 0, 1, 2 and the seeds 3, 4
 
@@ -695,30 +740,36 @@ def _pair_on(alt_cap: int, alt_budget: int) -> dict:
 
 
 def test_plan_of_a_seed_subset_is_judged_against_the_plan_of_the_whole_configuration():
-    # The configuration cuts the 5 % pair to seed 3 ("1. A1c5 und A2c5 auf einen Seed"), as section 12 allows; the
-    # seeds 0, 1, 2 that ran first hold no seed of the pair.  That is no cut section 12 does not allow (it would make
-    # the verdict "nicht entscheidbar" for good); in the subset the pair did not run, so the variant "Deckel 5 %" did
-    # not run and the verdict of the subset is open for that reason alone.
-    res = analyse(make_bundle(mutate=subset_of(_pair_on(3, 3))))
+    # The configuration plans every arm for its five seeds; the seeds 0, 1, 2 that ran first hold that plan
+    # restricted to them: no cut, the "Ja" of the factory.
+    res = analyse(make_bundle(mutate=subset_of({a: CONFIG_SEEDS for a in ALL_ARMS})))
     assert res["plan"] == _plan(), CUTS_TEXT
+    assert res["verdict"] == JA and res["input_problems"] == [] and res["notes"] == [], brief(res)
+    # The configuration plans the 5 % pair for seed 3 alone, outside the subset.  Before wave 3b that was cut 1, a
+    # cut that section 12 allows, and the subset was open only because its pair did not run; since R.7 section 12
+    # never cuts A1c5 and A2c5, so it is a cut that section 12 does not allow, named with the seeds of the whole
+    # configuration.  In the subset the pair did not run, so the variant "Deckel 5 %" did not run either.
+    res = analyse(make_bundle(mutate=subset_of(_pair_on(3, 3))))
+    items = tuple(_fewer_seeds(a, role, [3], CONFIG_SEEDS) for a, role in (("A1c5", "alt_cap"), ("A2c5", "alt_budget")))
+    assert res["plan"] == _plan(not_allowed=items), CUTS_TEXT
     assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["cap5"], brief(res)
-    assert res["verdict"] == UNDECIDED and res["reasons"] == ["Variante nicht gelaufen: Deckel 5 %"], brief(res)
-    assert res["input_problems"] == [] and res["notes"] == [], brief(res)
-    # the same plan judged by the subset's seeds alone (no full_plan): the pair counts as cut out of the main grid
+    assert res["verdict"] == UNDECIDED and res["reasons"][0] == endpoints.CUT_NOT_ALLOWED + "; ".join(items), brief(res)
+    # the same plan judged by the subset's seeds alone (no full_plan): the pair is not in the plan at all
     alone = analyse(make_bundle(mutate=_all(subset_of(_pair_on(3, 3)), lambda b: b["design"].pop("full_plan"))))
-    assert alone["plan"]["not_allowed"] == [f"{a} ({role}) is not in the plan; section 12 cuts it only to one seed"
+    assert alone["plan"]["not_allowed"] == [f"{a} ({role}) is not in the plan; section 12 never cuts it"
                                             for a, role in (("A1c5", "alt_cap"), ("A2c5", "alt_budget"))]
 
 
 def test_plan_of_a_seed_subset_names_a_cut_of_the_whole_configuration_that_section_12_does_not_allow():
-    # the configuration plans A1c5 on seed 3 and A2c5 on seed 4: not one seed for both, outside the subset
+    # the configuration plans A1c5 on seed 3 and A2c5 on seed 4, both outside the subset: section 12 never cuts
+    # either (wave 3b R.7; before, the message said that the pair was not cut to the same single seed)
     res = analyse(make_bundle(mutate=subset_of(_pair_on(3, 4))))
-    item = ("A1c5 and A2c5 are planned for the seeds [3] and [4]; section 12 plans both for every seed or cuts both "
-            "to the same single seed")
-    assert res["plan"] == _plan(not_allowed=(item,)), CUTS_TEXT
-    assert res["verdict"] == UNDECIDED and res["reasons"][0] == endpoints.CUT_NOT_ALLOWED + item, brief(res)
-    # and a configuration that plans K8 for some seeds only: section 12 never cuts it
-    plan = {**_pair_on(3, 3), "K8": [0, 1, 2, 3]}
+    items = (_fewer_seeds("A1c5", "alt_cap", [3], CONFIG_SEEDS), _fewer_seeds("A2c5", "alt_budget", [4], CONFIG_SEEDS))
+    assert res["plan"] == _plan(not_allowed=items), CUTS_TEXT
+    assert res["verdict"] == UNDECIDED and res["reasons"][0] == endpoints.CUT_NOT_ALLOWED + "; ".join(items), brief(res)
+    # and a configuration that plans K8 for some seeds only (every other arm for every seed): section 12 never
+    # cuts it, although the subset holds K8 for each of its seeds
+    plan = {**{a: CONFIG_SEEDS for a in ALL_ARMS}, "K8": [0, 1, 2, 3]}
     got = analyse(make_bundle(mutate=subset_of(plan)))["plan"]["not_allowed"]
     assert got == ["K8 (capacity[8]) is planned for the seeds [0, 1, 2, 3], not for every seed [0, 1, 2, 3, 4]; "
                    "section 12 never cuts it"], got
@@ -861,6 +912,46 @@ def test_f8_unknown_budget_use_cannot_refute_e2():
     assert res["conditions"]["gap"] != FAIL and res["verdict"] != NEIN, brief(res)
 
 
+EVAL_NOT_CHECKED = "Vorbehalt nicht prüfbar: Die aktiven Neuronen von A2 gegenüber A1 auf den Auswertungsdokumenten fehlen."
+
+
+@pytest.mark.parametrize("field, eval_known, uses_budget, gap_ja, gap_nein", [
+    ("head_ratio_max", True, True, PASS, FAIL),
+    ("active_ratio_stream", True, None, PASS, UNCLEAR),
+    ("active_ratio_eval", False, True, UNCLEAR, UNCLEAR),
+])
+def test_f8_each_number_of_the_budget_parity_is_a_quantity_of_its_own(field, eval_known, uses_budget, gap_ja,
+                                                                       gap_nein):
+    # section 4, "Fehlende Werte": "Fehlt eine Größe ganz oder teilweise ..., ist sie unbekannt.  Eine Prüfung der
+    # Messkette, die sie braucht, ist dann nicht bestanden; ... eine Voraussetzung, die von ihr abhängt (...,
+    # Budget genutzt, ...), gilt als nicht gegeben".  The parity needs all three numbers; E2 reads two of them
+    # (section 5, E2 "erfüllt": "Auf den Auswertungsdokumenten (primäres Fenster) hat A2 in jedem Seed je Seite
+    # höchstens 105 % der aktiven Neuronen pro Token von A1"; "widerlegt": "nutzt sein Budget: In jedem Seed hat es
+    # je Seite auf dem zurückgehaltenen Strom und auf den Auswertungsdokumenten (primäres Fenster) mindestens 95 %
+    # ..."), and the head ratio neither (review of wave 3b, R-F1: before, any unknown number of the three left E2
+    # unclear).  One value of A2 unknown in seed 1, side q: the chain check of the parity is missing in each case
+    # (verdict "nicht entscheidbar"); E2 of the clear "Ja" and of the clear "Nein" is what the two known numbers
+    # give, and the note that the numbers of the evaluation documents are missing stands only when they are.
+    mutate = set_values("chain", "budget", "A2", field, index=(1, 0), value=np.nan)
+    res = analyse(make_bundle(mutate=mutate))
+    assert res["chain"]["budget_parity"] == NA and res["verdict"] == UNDECIDED, brief(res)
+    gap = res["main"]["gap"]
+    want_eval = True if eval_known else None
+    assert (gap["eval_ratio_ok"], gap["eval_budget_used"], gap["budget_arm_uses_budget"]) == (
+        want_eval, want_eval, uses_budget), gap
+    assert res["conditions"]["gap"] == gap_ja, brief(res)
+    assert gap["M_star"] == (["KA", "KN"] if gap_ja == PASS else []), gap
+    if gap_ja == PASS:                     # with M*, E3 and Kapazität are read as in the clear "Ja"
+        assert res["conditions"] == {c: PASS for c in T.CONDITIONS}, brief(res)
+    assert (EVAL_NOT_CHECKED in res["caveats_not_checked"]) is not eval_known, res["caveats_not_checked"]
+    assert res["notes"] == [], brief(res)
+    assert f"chain[budget][A2][{field}]: not 3 seeds of values that are finite or +inf" in res["input_problems"], \
+        res["input_problems"]
+    nein = analyse(make_nein(mutate=mutate))
+    assert nein["conditions"]["gap"] == gap_nein and nein["verdict"] == UNDECIDED, brief(nein)
+    assert nein["chain"]["budget_parity"] == NA, brief(nein)
+
+
 def test_f8_cap_check_of_path_arms_without_numbers_counts_them_as_not_run():
     b = make_bundle(levels=E3_REFUTED,
                     mutate=lambda b: [b["chain"]["cap"][a].__setitem__("dense_credit", np.zeros((0, 2)))
@@ -870,7 +961,8 @@ def test_f8_cap_check_of_path_arms_without_numbers_counts_them_as_not_run():
 
 
 def test_f8_chain_arrays_follow_the_seeds_of_their_arm():
-    # section 12, cut 1: "A1c5 und A2c5 auf einen Seed": their chain numbers come for that one seed
+    # a bundle without plan whose 5 % pair ran with one seed (cut 1 of section 12 before wave 3b, still judged from
+    # that seed without a plan, endpoints.one_seed_pair): their chain numbers come for that one seed
     res = analyse(make_bundle(arm_seeds={"A1c5": (0,), "A2c5": (0,)}))
     assert res["variants"]["cap5"]["ran"] is True, brief(res)
 
@@ -1009,9 +1101,9 @@ def test_f14_unknown_document_value_of_a_path_arm_makes_only_its_tests_not_compu
     assert res["main"]["ranks_usable"][8] == {"path": False, "control": True}
     row = res["tests"]["main"]["main:R_KN_r8"]
     assert np.isnan(row["p"]) and row["reject"] is False
-    # in the main analysis ranks 0 to 4 decide and r* = 0 is settled; but the variant "Fenster" needs the
-    # KN of A4r8 in the primary window for every planned seed, so it did not run
-    _assert_main_ja_but_the_windows_did_not_run(res)
+    # in the main analysis ranks 0 to 4 decide and r* = 0 is settled; A4r8 counts as not run in the variant
+    # "Fenster" as well, which ran
+    _assert_ja_without_the_path_arm_of_rank(res, 8)
 
 
 def test_f14_unknown_document_value_of_a2dense_means_the_start_variant_did_not_run():
@@ -1082,15 +1174,13 @@ def test_f15_arm_entry_without_results_means_the_arm_did_not_run(entry):
 
 
 def test_f15_path_arm_without_its_primary_kl_did_not_run():
-    # A4r2 without its primary KL: rank 2 did not run; r* = 0 is settled (no smaller rank).  The
-    # variant "Fenster" reads every path arm of the plan and needs its KN and KA in the primary
-    # window for every planned seed: A4r2 is planned (the ranks 2 and 4 were not cut), so the
-    # variant did not run
+    # A4r2 without its primary KL: rank 2 did not run; r* = 0 is settled (no smaller rank).  A4r2 does not
+    # count for its rank in the main analysis, so the variant "Fenster" ran without it
     def mutate(b):
         b["arms"]["A4r2"]["kl"] = {"shifted": b["arms"]["A4r2"]["kl"]["shifted"]}
     res = analyse(make_bundle(mutate=mutate))
     assert res["main"]["ranks_usable"][2] == {"path": False, "control": True}
-    _assert_main_ja_but_the_windows_did_not_run(res)
+    _assert_ja_without_the_path_arm_of_rank(res, 2)
 
 
 # =========================================================================== "Fenster" reads the plan (section 6)
@@ -1127,21 +1217,30 @@ UNKNOWN_FOR_THE_WINDOWS = {
 }
 
 
-@pytest.mark.parametrize("route", list(UNKNOWN_FOR_THE_WINDOWS))
-@pytest.mark.parametrize("arm, world", [("A4r8", "shifted_recovery_10"), ("A3", "shifted_recovery_10"),
-                                        ("K8", "shifted_controls_as_good"), ("A4r1", "shifted_recovery_10"),
-                                        ("K1", "shifted_controls_as_good"), ("K0", "shifted_controls_as_good")])
-def test_windows_did_not_run_when_a_never_cut_arm_of_the_plan_is_unknown(arm, world, route):
-    # every arm of the plan that is never cut must be planned and named, have KN and KA in the primary
-    # window for every planned seed, a known cap check and a known objective; otherwise the variant did
-    # not run (section 4, "Fehlende Werte": "Damit dabei kein Widerspruch einer Variante verloren geht,
-    # ist dann ... die Variante Fenster (Trainingsziel von A1 oder eines Pfad- oder Kontroll-Arms
-    # unbekannt) nicht gelaufen")
+# the routes by which the plan of the windows is not known (the variant did not run), and those by which the arm
+# counts as not run for its rank (the variant ran without it, wave 3b R.6)
+PLAN_UNKNOWN_ROUTES = ("not_in_the_design", "not_in_the_plan")
+NOT_RUN_ROUTES = tuple(r for r in UNKNOWN_FOR_THE_WINDOWS if r not in PLAN_UNKNOWN_ROUTES)
+NEVER_CUT_ARMS_AND_WORLDS = [("A4r8", "shifted_recovery_10"), ("A3", "shifted_recovery_10"),
+                             ("K8", "shifted_controls_as_good"), ("A4r1", "shifted_recovery_10"),
+                             ("K1", "shifted_controls_as_good"), ("K0", "shifted_controls_as_good")]
+
+
+def _assert_the_windows_world_without_a_defect(world: str):
     levels, condition = WINDOWS_WORLDS[world]
     base = _windows_world(world)           # without the defect: the windows contradict the main analysis
     assert base["conditions"] == {c: PASS for c in T.CONDITIONS} and all(v["ran"] for v in base["variants"].values())
     assert base["variants"]["windows"]["readings"]["windows_shifted"][condition] == FAIL, brief(base)
     assert set(base["contradictions"]) == {condition} and base["verdict"] == UNDECIDED, brief(base)
+
+
+@pytest.mark.parametrize("route", PLAN_UNKNOWN_ROUTES)
+@pytest.mark.parametrize("arm, world", NEVER_CUT_ARMS_AND_WORLDS)
+def test_windows_did_not_run_when_a_never_cut_arm_is_not_in_the_plan(arm, world, route):
+    # every arm of the plan that is never cut must be named by the design and planned; otherwise the variant did
+    # not run (WINDOWS_TEXT: "nur gelaufen, wenn die nie gekürzten unter ihnen (Abschnitt 12) im Plan stehen")
+    _assert_the_windows_world_without_a_defect(world)
+    levels, condition = WINDOWS_WORLDS[world]
     res = analyse(make_bundle(levels=levels, mutate=UNKNOWN_FOR_THE_WINDOWS[route](arm)))
     assert res["variants"]["windows"]["ran"] is False, WINDOWS_TEXT
     assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], brief(res)
@@ -1157,11 +1256,48 @@ def test_windows_did_not_run_when_a_never_cut_arm_of_the_plan_is_unknown(arm, wo
         assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
 
 
-def test_windows_did_not_run_when_the_objective_of_a1_is_unknown():
-    # whether a path arm or control is trained out compares its objective with A1's
+@pytest.mark.parametrize("route", NOT_RUN_ROUTES)
+@pytest.mark.parametrize("arm, world", NEVER_CUT_ARMS_AND_WORLDS)
+def test_windows_ran_without_a_never_cut_arm_that_counts_as_not_run(arm, world, route):
+    # An arm without results, without a known cap check, without a known objective or without its primary KN does
+    # not count for its rank in the main analysis, and "zählt hier wie dort für seinen Rang als nicht gelaufen":
+    # the variant ran (wave 3b R.6, WINDOWS_TEXT; section 4 drops "oder die Variante Fenster (Trainingsziel von A1
+    # oder eines Pfad- oder Kontroll-Arms unbekannt)"); before wave 3b it did not.  E3 can be refuted only if A3,
+    # A4r1 and A4r8 ran and are trained out, Kapazität only if K0, K1 and K8 did as well (section 4), so in the
+    # windows the refutation that the arm would carry is not there: the condition is unclear, not contradicted.
+    # With rank 1 or 8 missing the main analysis is the clear "Ja" with r* = 0 and the verdict is "Ja"; without
+    # rank 0 r* is unknown and the part "Pfad" of Unterraum is unclear.
+    _assert_the_windows_world_without_a_defect(world)
+    levels, condition = WINDOWS_WORLDS[world]
+    role, rank = ROLE_OF[arm]
+    res = analyse(make_bundle(levels=levels, mutate=UNKNOWN_FOR_THE_WINDOWS[route](arm)))
+    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
+    key = "path" if role == "path" else "control"
+    assert res["main"]["ranks_usable"][rank][key] is False, brief(res)
+    assert res["variants"]["windows"]["details"]["windows_shifted"]["ranks_usable"][rank][key] is False, brief(res)
+    assert res["variants"]["windows"]["readings"]["windows_shifted"][condition] in (UNCLEAR, NA), brief(res)
+    assert res["contradictions"] == {} and res["plan"]["not_allowed"] is None, brief(res)
+    if rank == 0:
+        assert res["main"]["r_star"] is None and res["main"]["r_star_unknown"] is True, brief(res)
+        assert res["conditions"]["same_subspace"] == UNCLEAR and res["verdict"] == UNDECIDED, brief(res)
+    else:
+        assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
+        assert res["verdict"] == JA, brief(res)
+
+
+def test_windows_ran_when_the_objective_of_a1_is_unknown():
+    # whether a path arm, a control or A2 is trained out compares its objective with A1's; with A1's objective
+    # unknown in seed 2 it is unknown for each of them.  Every path arm and control counts as not run for its rank,
+    # in the main analysis and in the windows alike, so the windows ran (wave 3b R.6; before, they did not), and
+    # since it is unknown whether A2 is trained out, E3 and Kapazität cannot be met (wave 3b R.1).  Nothing is
+    # refuted: "nicht entscheidbar".
     res = analyse(make_bundle(levels=SHIFTED_RECOVERY_10, mutate=_objective_nan_in_seed_2("A1")))
-    assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
-    assert res["verdict"] == UNDECIDED and res["reasons"] == [WINDOWS_NOT_RUN], brief(res)
+    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
+    assert res["main"]["budget_arm_trained_out"] is None, brief(res)
+    assert all(u == {"path": False, "control": False} for u in res["main"]["ranks_usable"].values()), brief(res)
+    assert res["conditions"]["recovery"] == UNCLEAR and res["conditions"]["beats_capacity"] == UNCLEAR, brief(res)
+    assert res["contradictions"] == {} and res["verdict"] == UNDECIDED, brief(res)
+    assert WINDOWS_NOT_RUN not in res["reasons"], brief(res)
 
 
 # The arms of the ranks 2 and 4 are read as well unless section 12 cut both ranks: a rank that was not cut is a
@@ -1222,6 +1358,34 @@ def test_windows_ran_when_an_arm_is_known_not_to_be_trained_out(arm, world):
     # the verdict is the "Ja" of the main analysis
     res = analyse(make_bundle(levels=WINDOWS_WORLDS[world][0], objectives={arm: 1.2}))
     assert all(v["ran"] for v in res["variants"].values()), brief(res)
+    assert res["contradictions"] == {} and res["verdict"] == JA, brief(res)
+
+
+@pytest.mark.parametrize("arm", list(RANK_OF))
+def test_windows_need_the_shifted_kl_of_the_arms_that_count_and_of_no_other(arm):
+    # WINDOWS_TEXT: "nur gelaufen, wenn ... jeder Arm, der in der Hauptanalyse für seinen Rang zählt, auch die
+    # verschobenen Fenster hat"; one "der den Deckel verfehlt ... zählt hier wie dort für ihren Rang als nicht
+    # gelaufen; die Variante ist trotzdem gelaufen" (review of wave 3b, R-T1).  The clear "Ja" (r* = 0) with the
+    # shifted KL of A4r2 or K2 missing: the arm counts for rank 2, so the variant did not run.  The same arm also
+    # missing its cap (dense credit 50 % on both sides in every seed, the limit is 1 %): it counts for its rank in
+    # neither analysis, its missing shifted KL is not needed, the variant ran, and the "Ja" stands.
+    role, rank = RANK_OF[arm]
+    key = "path" if role == "path" else "control"
+
+    def without_shifted(b):
+        b["arms"][arm]["kl"].pop("shifted")
+
+    res = analyse(make_bundle(mutate=without_shifted))
+    assert res["main"]["ranks_usable"][rank][key] is True, brief(res)
+    assert [v for v in T.VARIANTS if not res["variants"][v]["ran"]] == ["windows"], WINDOWS_TEXT
+    assert res["verdict"] == UNDECIDED and res["reasons"] == [WINDOWS_NOT_RUN], brief(res)
+    res = analyse(make_bundle(mutate=_all(setitem("chain", "cap", arm, "dense_credit", np.full((3, 2), 0.5)),
+                                          without_shifted)))
+    assert res["chain"]["cap_holds"] == PASS, brief(res)          # the chain checks the cap of A1 alone
+    assert res["main"]["ranks_usable"][rank][key] is False, brief(res)
+    assert res["variants"]["windows"]["details"]["windows_shifted"]["ranks_usable"][rank][key] is False, brief(res)
+    assert all(v["ran"] for v in res["variants"].values()), WINDOWS_TEXT
+    assert res["conditions"] == {c: PASS for c in T.CONDITIONS} and res["main"]["r_star"] == 0, brief(res)
     assert res["contradictions"] == {} and res["verdict"] == JA, brief(res)
 
 
@@ -1771,15 +1935,15 @@ def test_d_unknown_stage_of_the_variant_block_does_not_let_a_nein_stand(arm, var
                                                                           "duplicate"])
 def test_e_seed_list_with_an_entry_that_is_no_integer_means_the_arm_did_not_run(value):
     # section 4, "Fehlende Werte": the seeds of the arm are unknown, so is every number of it; no exception.
-    # A4r2 did not run: in the main analysis rank 2 is missing and r* = 0 is settled, but the variant
-    # "Fenster" reads every path arm of the plan (section 6), so it did not run.
+    # A4r2 did not run: in the main analysis rank 2 is missing and r* = 0 is settled, and the variant
+    # "Fenster" ran without it (section 6, wave 3b R.6).
     def mutate(b):
         b["arms"]["A4r2"]["seeds"][1] = value
     res = analyse(make_bundle(mutate=mutate))
     assert any(p.startswith("arms[A4r2]['seeds']") and p.endswith("; the arm did not run") for p in res["input_problems"]), \
         res["input_problems"]
     assert res["main"]["ranks_usable"][2] == {"path": False, "control": True}, brief(res)
-    _assert_main_ja_but_the_windows_did_not_run(res)
+    _assert_ja_without_the_path_arm_of_rank(res, 2)
 
 
 def test_e_seed_list_of_a2_with_nan_fails_completeness_without_an_exception():
@@ -1793,8 +1957,8 @@ def test_e_seed_list_of_a2_with_nan_fails_completeness_without_an_exception():
 # =========================================================================== second review: caveats (C3, F)
 def test_c3_caveats_stand_whether_or_not_their_variant_ran():
     # section 7: "Sie ändern das Urteil nicht und stehen daneben, wenn ihr Auslöser eintritt".
-    # "Ein Arm einer Variante lief mit einem Seed": the 5 % pair with one seed, and A2c5 misses budget
-    # parity, so that the variant did not run
+    # a variant's arm ran with one seed ("Kontrolle mit einem Seed"): the 5 % pair with one seed, and A2c5
+    # misses budget parity, so that the variant did not run
     res = analyse(make_bundle(arm_seeds={"A1c5": (0,), "A2c5": (0,)},
                               mutate=setitem("chain", "budget", "A2c5", "active_ratio_stream", np.full((1, 2), 1.2))))
     assert res["variants"]["cap5"]["ran"] is False and res["verdict"] == UNDECIDED, brief(res)

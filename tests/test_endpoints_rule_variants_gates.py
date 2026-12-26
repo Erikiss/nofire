@@ -2,9 +2,10 @@
 
 Scope: the measuring chain (section 6, "Messkette"), the variants (section 6, "Varianten"), the
 decision rule end to end (section 7), the caveats fixed in advance (section 7), the "Lesarten
-nach Wortlaut" (section 8), the Holm families (sections 4 and 6) and the parts of the gates of
-section 10 that feed the rule (training gap, calibration in the chain).  The pilot's choice, its
-gate and the calibration check alone (``dauerfeuer/gates.py``) are tested in tests/test_gates.py.
+nach Wortlaut" (section 8), the Holm families (sections 4 and 6), the parts of the gates of
+section 10 that feed the rule (training gap, calibration in the chain) and the switches of the
+decision rule (section 13, ``rule``).  The pilot's choice, its gate and the calibration check alone
+(``dauerfeuer/gates.py``) are tested in tests/test_gates.py.
 
 Every expected value is derived from the TEXT of the preregistration, not from the
 implementation: each scenario is a synthetic bundle in which, by the text, the state of a
@@ -82,7 +83,8 @@ N_READINGS = {"cap5": 1, "windows": 2, "dense_by_window": 3, "dense_by_threshold
 # sections 4 and 6: planned family sizes
 PLANNED_FAMILY = {"main": 52, "cap5": 12, "windows": 38, "dense_by_window": 24, "dense_by_threshold": 16, "start": 12}
 
-# section 7, table "Vorab festgelegte Vorbehalte", in the order of its rows
+# section 7, table "Vorab festgelegte Vorbehalte", in the order of its rows; the last, for a variant arm that ran
+# with one seed, is no longer in that table and stays for bundles without plan (wave 3b R.7, endpoints.one_seed_pair)
 CAVEATS = (
     "Der Nachbau trifft Tabelle 7 nur in der Größenordnung.",
     "Der Pfad holt die Lücke auf anderem Weg zurück als der Block.",
@@ -351,7 +353,8 @@ def make_bundle(seeds=(0, 1, 2), n_docs: int = 200, *, levels: dict | None = Non
         "calibration": {"passed": True, "outside_factor3": False},
     }
     bundle = {"seeds": seeds, "design": design, "arms": arms, "blocks": blk, "neighbors": neighbors,
-              "subspace": subspace, "links": links, "chain": chain, "training_gap": {"gap_75": 0.10, "gap_end": 0.09}}
+              "subspace": subspace, "links": links, "chain": chain,
+              "training_gap": {"gap_75": 0.10, "gap_end": 0.09, "cap_end": 1.0}}
     if mutate is not None:
         mutate(bundle)
     return add_head_keys(bundle)
@@ -689,6 +692,10 @@ scenario("caveat/eval_budget", lambda: make_bundle(mutate=setitem("chain", "budg
 scenario("caveat/eval_budget_other_arms", lambda: make_bundle(mutate=mutations(
     setitem("chain", "budget", "A2c5", "active_ratio_eval", (1, 1), 1.08),
     setitem("chain", "budget", "A2dense", "active_ratio_eval", (1, 1), 1.08))))
+# A2 at exactly 105 % on the evaluation documents: not "mehr als 105 %" (row 9), and E2 "erfüllt" allows
+# "höchstens 105 %" (section 5, E2, wave 3b R.4)
+scenario("caveat/eval_budget_at_105", lambda: make_bundle(
+    mutate=setitem("chain", "budget", "A2", "active_ratio_eval", (1, 1), 1.05)))
 scenario("caveat/gap_shrinks", lambda: make_bundle(mutate=setitem("training_gap", "gap_end", 0.04)))
 scenario("caveat/several_next_to_nein", lambda: make_nein(mutate=mutations(
     setitem("chain", "calibration", "outside_factor3", True),
@@ -1292,7 +1299,18 @@ def test_variant_that_did_not_run_means_not_decidable(variant):
     # planned (section 4, "Fehlende Werte": "für jeden Seed des Arms, für beide Maße und jede
     # benutzte Lesart"), so "Vollständigkeit: A1 und A2 sind gelaufen" fails as well
     assert_chain_passes(res, except_for=("completeness",) if variant == "windows" else ())
-    assert_all_met(res)
+    if variant == "start":
+        # without A2dense it is unknown whether A2 is trained out (section 4: "Ist ein Trainingsziel unbekannt,
+        # ist auch unbekannt, ob der Arm austrainiert ist"), and since wave 3b (R.1) "Ist A2 nicht austrainiert
+        # oder ist das unbekannt, können E3 und Kapazität deshalb nicht erfüllt sein (ein „erfüllt“ wird
+        # unklar), und r* ist unbekannt", so that the part "Pfad" of Unterraum is unclear as well
+        assert res["main"]["budget_arm_trained_out"] is None, brief(res)
+        assert res["main"]["fulfilments_withdrawn_not_trained_out"] == ["recovery", "beats_capacity"], brief(res)
+        assert res["main"]["r_star"] is None and res["main"]["r_star_unknown"] is True, brief(res)
+        assert res["conditions"] == {**{c: PASS for c in CONDITIONS}, "recovery": UNCLEAR, "beats_capacity": UNCLEAR,
+                                     "same_subspace": UNCLEAR}, brief(res)
+    else:
+        assert_all_met(res)
     assert res["verdict"] == UNDECIDED, brief(res)
 
 
@@ -1541,24 +1559,82 @@ def test_a2_that_is_not_trained_out_refutes_nothing_in_the_variants_either(name,
     assert states and all(st[condition] in UNKLAR for st in states), brief(res)
 
 
+# the notes on the caveats that need r*, by the reason r* is unknown (wave 3b R.1 and section 5, Kapazität)
+R_STAR_NOT_TRAINED_OUT = ("Vorbehalte nicht prüfbar, die r* brauchen: r* ist unbekannt, weil A2 nicht austrainiert ist "
+                          "oder unbekannt ist, ob es austrainiert ist (Abschnitt 4).")
+R_STAR_SMALLER_RANK = ("Vorbehalte nicht prüfbar, die r* brauchen: Ein Rang trägt, aber r* ist unbekannt, weil ein "
+                       "kleinerer Rang weder gelaufen und auswertbar ist noch nach Abschnitt 12 gekürzt wurde.")
+
+
 @pytest.mark.parametrize("name", [
     "a2_not_trained_out/stream_not_replaceable",
     "a2_not_trained_out/late_gap",
 ])
-def test_variant_reading_of_an_arm_that_is_not_trained_out_does_not_take_a_ja_away(name):
-    # The main analysis is the clear "Ja" (an arm that is not trained out can still meet conditions); the
-    # variant has no "widerlegt" that counts, so nothing contradicts and the verdict is "Ja".
+def test_variant_reading_of_an_arm_that_is_not_trained_out_contradicts_nothing(name):
+    # The variant has no "widerlegt" that counts, so nothing contradicts.  E1, E2 and E4 are met in the main
+    # analysis (their rows "erfüllt" do not ask for a trained-out arm), but since wave 3b (R.1, section 4) "Ist
+    # A2 nicht austrainiert oder ist das unbekannt, können E3 und Kapazität deshalb nicht erfüllt sein (ein
+    # „erfüllt“ wird unklar), und r* ist unbekannt": the verdict is "nicht entscheidbar" (step 5), no longer
+    # the "Ja" of before.
     res = run(name)
-    assert_all_met(res)
     assert_chain_passes(res)
+    assert {c: res["conditions"][c] for c in ("dauerfeuer", "gap", "few_components")} == {
+        "dauerfeuer": PASS, "gap": PASS, "few_components": PASS}, brief(res)
+    assert res["conditions"]["recovery"] == UNCLEAR and res["conditions"]["beats_capacity"] == UNCLEAR, brief(res)
+    assert res["conditions"]["same_subspace"] == UNCLEAR, brief(res)          # r* unknown: the part "Pfad"
+    assert res["main"]["budget_arm_trained_out"] is False, brief(res)
+    assert res["main"]["fulfilments_withdrawn_not_trained_out"] == ["recovery", "beats_capacity"], brief(res)
+    assert res["main"]["r_star"] is None and res["main"]["r_star_unknown"] is True, brief(res)
     assert res["contradictions"] == {}, brief(res)
-    assert res["verdict"] == JA, brief(res)
+    assert res["verdict"] == UNDECIDED, brief(res)
     assert res["notes"] == []
+    # the note names why r* is unknown; since the review of wave 3b (R-F2) it no longer says "Ein Rang trägt": on an
+    # A2 that is not trained out no rank carries (test_no_rank_carries_on_an_a2_that_is_not_trained_out)
+    assert R_STAR_NOT_TRAINED_OUT in res["caveats_not_checked"], res["caveats_not_checked"]
+
+
+def objective_of_a2_unknown_in_seed_1(b):
+    """Mutation: the held-out objective of A2 unknown (NaN) in seed 1."""
+    obj = np.array(b["arms"]["A2"]["objective"], dtype=np.float64)
+    obj[1] = np.nan
+    b["arms"]["A2"]["objective"] = obj
+
+
+@pytest.mark.parametrize("kw, trained", [
+    ({"mutate": setitem("training_gap", "gap_end", 0.14)}, False),
+    ({"objectives": {"A2": 1.1}}, False),
+    ({"mutate": objective_of_a2_unknown_in_seed_1}, None),
+], ids=["lead_still_grows", "objective_above_a1", "objective_unknown"])
+def test_no_rank_carries_on_an_a2_that_is_not_trained_out(kw, trained):
+    # section 4 (wave 3b R.1): "Ist A2 nicht austrainiert oder ist das unbekannt, können E3 und Kapazität deshalb
+    # nicht erfüllt sein (ein „erfüllt“ wird unklar), und r* ist unbekannt."  Kapazität "erfüllt: Mindestens ein
+    # Rang trägt" cannot hold, so no rank carries: the ranks that carry by the tests (every rank of the clear "Ja")
+    # are reported as withdrawn, and the result names why r* is unknown (review of wave 3b, R-F2: before, the
+    # carrying ranks stood and the note said "Ein Rang trägt").  A2 is not trained out because its lead still grows
+    # (R.2), because its objective is 10 % above A1's in every seed, or it is unknown whether it is (its objective
+    # unknown in seed 1).  The same holds in the windows, whose readings have E3 and Kapazität and the budget arm A2.
+    res = analyse(make_bundle(**kw))
+    assert res["main"]["budget_arm_trained_out"] is trained, brief(res)
+    for details in (res["main"], res["variants"]["windows"]["details"]["windows_shifted"]):
+        assert details["carrying_ranks"] == [] and details["carrying_ranks_withdrawn_not_trained_out"] == list(RANKS), \
+            details
+        assert details["r_star"] is None and details["r_star_unknown"] is True, details
+        assert details["r_star_unknown_reason"] == "not_trained_out", details
+        assert details["fulfilments_withdrawn_not_trained_out"] == ["recovery", "beats_capacity"], details
+    assert res["conditions"]["recovery"] == UNCLEAR and res["conditions"]["beats_capacity"] == UNCLEAR, brief(res)
+    assert res["verdict"] == UNDECIDED, brief(res)
+    assert R_STAR_NOT_TRAINED_OUT in res["caveats_not_checked"], res["caveats_not_checked"]
+    assert not any("Ein Rang trägt" in c for c in res["caveats_not_checked"]), res["caveats_not_checked"]
+    # trained out: the carrying ranks stand, r* is the smallest, and nothing is withdrawn
+    ja = run("ja")["main"]
+    assert ja["carrying_ranks"] == list(RANKS) and ja["r_star"] == 0 and ja["r_star_unknown"] is False, ja
+    assert ja["r_star_unknown_reason"] is None and "carrying_ranks_withdrawn_not_trained_out" not in ja, ja
 
 
 def test_cap5_pair_with_one_seed_is_judged_without_the_seed_criterion():
-    # section 6: "Läuft ein Kontroll-Arm nach einer Kürzung mit einem Seed, wird sein Zustand ohne Seed-Kriterium
-    # aus diesem Seed bestimmt, und das Urteil trägt den Vermerk „Kontrolle mit einem Seed“."
+    # A bundle without plan whose 5 % pair ran with one seed: the pair is judged from that seed without the seed
+    # criterion, and the verdict carries "Kontrolle mit einem Seed" (the rule of section 6 before section 12
+    # stopped cutting the pair to one seed; wave 3b R.7 keeps it for bundles without plan)
     res = run("cap5_one_seed")
     assert res["variants"]["cap5"]["ran"] is True, brief(res)
     # E2 "erfüllt" asks for the seed criterion, which one seed cannot meet; without it the planted
@@ -1702,7 +1778,6 @@ def test_step_5_nothing_refuted_and_not_everything_met():
     ("caveat/not_only_dauerfeuer", C_NOT_ONLY_DAUERFEUER),
     ("caveat/start", C_START),
     ("caveat/path_beats_a2", C_PATH_BEATS_A2),
-    ("caveat/eval_budget", C_EVAL_BUDGET),
     ("caveat/gap_shrinks", C_GAP_SHRINKS),
     ("cap5_one_seed", C_ONE_SEED),
 ])
@@ -1722,13 +1797,49 @@ def test_each_trigger_puts_exactly_its_caveat_next_to_the_verdict(name, caveat):
     "caveat/block_vs_path_other_rank",            # row 2: "F zwischen Block und Pfad", the path of rank r*
     "caveat/replacement_costs_outside_mstar",     # row 5: "S_m(8) ≥ L_m für ein Maß in M*"
     "caveat/not_only_dauerfeuer_outside_mstar",   # row 6: "S_m(nichts) < L_m für ein Maß in M*"
-    "caveat/eval_budget_other_arms",              # row 9: "hat A2 ... mehr als 105 %"
+    "caveat/eval_budget_at_105",                  # row 9: "hat A2 ... mehr als 105 %"
 ])
 def test_near_misses_trigger_no_caveat(name):
     res = run(name)
     assert res["main"]["r_star"] == 0, brief(res)
     assert res["notes"] == [], brief(res)
     assert res["verdict"] == JA, brief(res)
+
+
+def test_eval_budget_caveat_stands_and_leaves_e2_at_most_unclear():
+    # section 7, row 9: "Im Auswertungsfenster ist das Budget nicht gleich." when A2 has more than 105 % of A1's
+    # active neurons on the evaluation documents; and since wave 3b (R.4, section 5, E2) "erfüllt" needs "A2 hat
+    # auf den Auswertungsdokumenten (primäres Fenster) in jedem Seed je Seite höchstens 105 % der aktiven Neuronen
+    # von A1; liegt es darüber, ist E2 höchstens unklar."  Planted: 107 % in seed 1, side 1, the clear "Ja"
+    # otherwise.  Before wave 3b the caveat stood next to a "Ja".  Without E2 met, M* is empty, so E3 and
+    # Kapazität cannot be evaluated (section 5: they read M*).
+    res = run("caveat/eval_budget")
+    assert res["notes"] == [C_EVAL_BUDGET], brief(res)
+    assert_chain_passes(res)
+    gap = res["main"]["gap"]
+    assert gap["eval_ratio_ok"] is False and gap["eval_budget_used"] is True and gap["M_star"] == [], gap
+    assert res["conditions"]["gap"] == UNCLEAR, brief(res)
+    assert res["conditions"]["recovery"] == NA and res["conditions"]["beats_capacity"] == NA, brief(res)
+    assert FAIL not in res["conditions"].values() and res["verdict"] == UNDECIDED, brief(res)
+    # the windows read A2 as well: the same numbers of the evaluation documents, E2 unclear there too
+    assert res["variants"]["windows"]["readings"]["windows_late"]["gap"] == UNCLEAR, brief(res)
+
+
+def test_eval_budget_of_the_other_budget_arms_has_no_caveat_but_bounds_e2_of_their_variants():
+    # row 9 names A2 alone; R.4 reads "the reading's budget arm against its cap arm (A2 vs A1; A2c5 vs A1c5;
+    # A2dense vs A1)".  A2c5 and A2dense at 108 % in seed 1, side 1 (within their parity on the stream): no
+    # caveat, but E2 of "Deckel 5 %" and of "Startpunkt" is at most unclear.  "Deckel 5 %" must repeat the
+    # "Ja" of the main analysis (verdict.MUST_PASS_FOR_YES), so the verdict is "nicht entscheidbar"; the
+    # unclear E2 of "Startpunkt" contradicts nothing (only a FAIL against a PASS of the main analysis
+    # does).  Before wave 3b this was a near miss with the verdict "Ja".
+    res = run("caveat/eval_budget_other_arms")
+    assert res["notes"] == [], brief(res)
+    assert_all_met(res)
+    assert res["variants"]["cap5"]["readings"]["cap5"]["gap"] == UNCLEAR, brief(res)
+    assert res["variants"]["start"]["readings"]["start"]["gap"] == UNCLEAR, brief(res)
+    for variant in ("cap5", "start"):
+        assert res["variants"][variant]["details"][variant]["gap"]["eval_ratio_ok"] is False, brief(res)
+    assert res["contradictions"] == {} and res["verdict"] == UNDECIDED, brief(res)
 
 
 def test_near_misses_outside_mstar_are_what_they_claim():
@@ -1784,6 +1895,64 @@ def test_caveat_triggers_are_what_the_table_says():
     b = bundle_of("caveat/block_vs_path")                               # "liegt in einem Seed unter 0,5"
     f_seed = {s: f_by_hand(b["subspace"]["block_vs_path"][0][s]) for s in b["seeds"]}
     assert f_seed[1] < 0.31 and min(f_seed[0], f_seed[2]) > 0.85
+
+
+def test_caveat_20_to_50_stands_when_no_neuron_is_dense_from_50_whatever_the_credit():
+    # section 7, row 3 (wave 3b R.5): the caveat also stands when the primary block has dense neurons and the
+    # block "dicht ab 50 %" has none, whatever the credit.  The trigger by the credit (the credit from 50 % below
+    # half of the dense credit) needs a positive dense credit; planted: the clear "Ja" whose dense neurons carry
+    # no credit on either side (E1 rests on the damage), and no neuron dense from 50 %.  Before wave 3b no caveat
+    # stood.  One dense neuron from 50 % in one seed and side is a near miss.
+    zero_credit = {("A2", "primary"): {"dc": (0.0, 0.0)}}
+    b = make_bundle(blocks={**zero_credit, ("A2", "thr50"): {"n_dense": (0, 0)}})
+    blocks = b["blocks"]["A2"]
+    assert float(blocks["primary"]["dc_num"].sum()) == 0.0 and blocks["primary"]["n_dense"].sum() > 0
+    assert blocks["thr50"]["n_dense"].sum() == 0
+    res = analyse(b)
+    assert res["notes"] == [C_MOSTLY_20_50], brief(res)
+    assert res["conditions"]["dauerfeuer"] == PASS, brief(res)
+    near = analyse(make_bundle(blocks={**zero_credit, ("A2", "thr50"): {"n_dense_per_seed": [[1, 0], [0, 0], [0, 0]]}}))
+    assert near["notes"] == [] and near["conditions"]["dauerfeuer"] == PASS, brief(near)
+
+
+CREDIT_NOT_CHECKED = ("Vorbehalt nicht prüfbar: Der Credit der dichten Neuronen (primär oder ab 50 %) ist nicht für "
+                      "jedes Dokument bekannt.")
+
+
+def primary_credit_unknown_in_one_document(b):
+    """Mutation: the dense credit of A2's primary block unknown (NaN) in document 3 of seed 0, side 0."""
+    num = np.array(b["blocks"]["A2"]["primary"]["dc_num"], dtype=np.float64)
+    num[0, 0, 3] = np.nan
+    b["blocks"]["A2"]["primary"]["dc_num"] = num
+
+
+@pytest.mark.parametrize("dense_from_50, caveat", [((0, 0), True), ([[1, 0], [0, 0], [0, 0]], False)],
+                         ids=["none_dense_from_50", "one_dense_from_50"])
+def test_caveat_20_to_50_set_off_by_the_count_needs_no_credit(dense_from_50, caveat):
+    # R.5: the count sets the caveat off "whatever the credit", so an unknown credit leaves it checked (section 7,
+    # "Für jeden anderen Vorbehalt gilt dasselbe": not checked is only a trigger that no known number sets off;
+    # review of wave 3b, R-T2).  The clear "Ja" with the dense credit of the primary block unknown in one document:
+    # with no neuron dense from 50 % the caveat stands and nothing about the credit is unchecked; with one neuron
+    # dense from 50 % (seed 0, side q) the count does not set it off, and the trigger by the credit is unchecked.
+    key = "n_dense" if dense_from_50 == (0, 0) else "n_dense_per_seed"
+    res = analyse(make_bundle(blocks={("A2", "thr50"): {key: dense_from_50}}, mutate=primary_credit_unknown_in_one_document))
+    assert (res["notes"] == [C_MOSTLY_20_50]) is caveat and (res["notes"] == []) is not caveat, brief(res)
+    assert (CREDIT_NOT_CHECKED in res["caveats_not_checked"]) is not caveat, res["caveats_not_checked"]
+    assert res["conditions"]["dauerfeuer"] == PASS and res["verdict"] == JA, brief(res)
+
+
+def test_caveat_20_to_50_is_not_checked_without_the_dense_set_from_50():
+    # R.5: "when the primary block has dense neurons and the thr50 block is missing, „Vorbehalt nicht prüfbar:
+    # Die dichte Menge ab 50 % fehlt.“"  The variant "dichte Menge nach Schwelle" did not run for that reason.
+    note = "Vorbehalt nicht prüfbar: Die dichte Menge ab 50 % fehlt."
+    res = analyse(make_bundle(mutate=lambda b: b["blocks"]["A2"].pop("thr50")))
+    assert res["notes"] == [] and note in res["caveats_not_checked"], res["caveats_not_checked"]
+    assert res["variants"]["dense_by_threshold"]["ran"] is False and res["verdict"] == UNDECIDED, brief(res)
+    # without a dense neuron in the primary block the caveat has nothing to concern
+    res = analyse(make_bundle(blocks={("A2", "primary"): {"n_dense": (0, 0)}},
+                              mutate=lambda b: b["blocks"]["A2"].pop("thr50")))
+    assert note not in res["caveats_not_checked"], res["caveats_not_checked"]
+    assert run("ja")["caveats_not_checked"] == [C_CUTS_INFERRED]
 
 
 # =========================================================================== Lesarten nach Wortlaut
@@ -1971,6 +2140,13 @@ def calibration(**changes) -> dict:
     return gates.calibration_check(values)
 
 
+# section 7 and section 4 (wave 3b R.2): the notes on the two triggers of the training gap that cannot be checked
+GAP_SHRINK_NOT_CHECKED = ("Vorbehalt nicht prüfbar: Die Lücke im Treue-Fehler der Trainings-Batches (geglättet, bei "
+                          "75 % und am Ende) fehlt.")
+GAP_GROWTH_NOT_CHECKED = ("Auslöser nicht prüfbar: Ob die Lücke im Treue-Fehler der Trainings-Batches im letzten "
+                          "Viertel weiter gewachsen ist (A2 holt noch auf), ist unbekannt.")
+
+
 @pytest.mark.parametrize("gap, shrinks", [
     ({"gap_75": 0.10, "gap_end": 0.049}, True),
     ({"gap_75": 0.10, "gap_end": 0.05}, False),       # "kleiner ist als die Hälfte": exactly half is not
@@ -1985,36 +2161,122 @@ def calibration(**changes) -> dict:
 def test_training_gap_caveat_trigger(gap, shrinks):
     # section 7, "Geglättet": "Die Lücke wird über die protokollierten Schritte der letzten 5 % vor 75 % und vor
     # 100 % der Schritte gemittelt, dann über Seeds. Der Vorbehalt greift, wenn der Wert am Ende kleiner ist
-    # als die Hälfte des Werts bei 75 %. Ist die Lücke bei 75 % nicht positiv, entfällt er."
+    # als die Hälfte des Werts bei 75 %. Ist die Lücke bei 75 % nicht positiv, entfällt er."  The note on the
+    # unchecked caveat is named by its text: since wave 3b the list also holds the unchecked growth trigger
+    # of section 4 (cap_end is not given here), so it is no longer the only entry
     b = {} if gap is None else {"training_gap": gap}
     assert endpoints.training_gap_shrinks(b) is shrinks
-    assert bool(endpoints.caveats_not_checked(b)) is (shrinks is None)
+    assert (GAP_SHRINK_NOT_CHECKED in endpoints.caveats_not_checked(b)) is (shrinks is None)
 
 
 def test_training_gap_caveat_end_to_end():
-    # the clear "Ja" carries a gap of 0.10 at 75 % and 0.09 at the end: no caveat, nothing unchecked but
-    # the cuts, which a bundle without a plan cannot show; "caveat/gap_shrinks" has 0.04 at the end
+    # the clear "Ja" carries a gap of 0.10 at 75 % and 0.09 at the end (A1's error at the end 1.0): no caveat,
+    # A2 is not catching up, nothing unchecked but the cuts, which a bundle without a plan cannot show;
+    # "caveat/gap_shrinks" has 0.04 at the end
     assert run("ja")["notes"] == [] and run("ja")["caveats_not_checked"] == [C_CUTS_INFERRED]
+    assert run("ja")["main"]["training_gap_grows"] is False
     assert run("caveat/gap_shrinks")["notes"] == [C_GAP_SHRINKS]
+    # without the numbers both triggers are unchecked (section 7: "Fehlen die protokollierten Werte, ist er
+    # nicht geprüft, und der Bericht nennt ihn als ungeprüft"; section 4 likewise for "A2 holt noch auf");
+    # an unchecked growth does not withdraw "austrainiert", so the "Ja" stands
     res = analyse(make_bundle(mutate=lambda b: b.pop("training_gap")))
     assert res["notes"] == [] and res["verdict"] == JA, brief(res)
-    unchecked = [c for c in res["caveats_not_checked"] if c != C_CUTS_INFERRED]
-    assert len(unchecked) == 1 and "Trainingsziel" in unchecked[0], res["caveats_not_checked"]
+    assert res["main"]["training_gap_grows"] is None and res["main"]["budget_arm_trained_out"] is True
+    assert res["caveats_not_checked"] == [C_CUTS_INFERRED, GAP_SHRINK_NOT_CHECKED, GAP_GROWTH_NOT_CHECKED], \
+        res["caveats_not_checked"]
+    # A1's error at the end alone missing: the shrinking is checked, the growth is not
+    res = analyse(make_bundle(mutate=lambda b: b["training_gap"].pop("cap_end")))
+    assert res["caveats_not_checked"] == [C_CUTS_INFERRED, GAP_GROWTH_NOT_CHECKED] and res["verdict"] == JA, brief(res)
 
 
-def test_calibration_fails_when_the_cap_held_at_no_setting_of_its_pilot():
-    # section 10, Kalibrierung: "Hält der Deckel im Pilot bei keiner Einstellung, ist die Kalibrierung verfehlt."
-    held = gates.choose_setting(cap_arms({(1.0, 10.0): 1.0}), holds=gates.cap_holds)
-    none_held = gates.choose_setting(cap_arms(n_dense=1), holds=gates.cap_holds)
-    assert held["chosen"] is not None and none_held["chosen"] is None
-    out = gates.calibration_check({**SOURCE, "cap_holds": True, "KN_mean_ablation": 1.0, "KA_uniform": 50.0}, held)
-    assert out["passed"] is True and out["checks"]["pilot_cap_held"] is True
-    out = gates.calibration_check({**SOURCE, "cap_holds": True, "KN_mean_ablation": 1.0, "KA_uniform": 50.0}, none_held)
-    assert out["passed"] is False and out["checks"]["pilot_cap_held"] is False
-    # without a chosen setting there is no calibration run to measure
-    out = gates.calibration_check(None, none_held)
-    assert out["passed"] is False and out["checks"] == {"pilot_cap_held": False}
-    assert chain_state("calibration", setitem("chain", "calibration", out)) != PASS
+@pytest.mark.parametrize("gap, grows", [
+    ({"gap_75": 0.01, "gap_end": 0.0351, "cap_end": 1.0}, True),     # +0.0251: above 25 % of 0.01 and 2.5 % of 1.0
+    ({"gap_75": 0.01, "gap_end": 0.0349, "cap_end": 1.0}, False),    # +0.0249: not above 2.5 % of A1's error
+    ({"gap_75": 0.01, "gap_end": 0.0351, "cap_end": 2.0}, False),    # 2.5 % of 2.0 is 0.05
+    ({"gap_75": 0.40, "gap_end": 0.501, "cap_end": 1.0}, True),      # +0.101: above 25 % of 0.40
+    ({"gap_75": 0.40, "gap_end": 0.499, "cap_end": 1.0}, False),     # +0.099: not above 25 % of 0.40
+    ({"gap_75": 0.5, "gap_end": 0.625, "cap_end": 1.0}, False),      # exactly a quarter more is not "mehr als"
+    ({"gap_75": 0.0, "gap_end": 0.025, "cap_end": 1.0}, False),      # exactly 2.5 % of A1's error is not "mehr als"
+    ({"gap_75": 0.0, "gap_end": 0.0251, "cap_end": 1.0}, True),      # (base 0: the quarter of it holds for any gain)
+    ({"gap_75": -0.10, "gap_end": 0.03, "cap_end": 1.0}, True),      # "ein Wert unter null zählt als null"
+    ({"gap_75": -0.10, "gap_end": 0.02, "cap_end": 1.0}, False),     # +0.02 over 0 (over -0.10 it would be +0.12)
+    ({"gap_75": -0.50, "gap_end": -0.10, "cap_end": 1.0}, False),    # "am Ende positiv"
+    ({"gap_75": -0.50, "gap_end": 0.0, "cap_end": 1.0}, False),
+    ({"gap_75": 0.10, "gap_end": 0.30}, None),                       # A1's error at the end missing
+    ({"gap_75": 0.10, "gap_end": float("nan"), "cap_end": 1.0}, None),
+    ({"gap_75": float("inf"), "gap_end": 0.30, "cap_end": 1.0}, None),
+    ({"gap_75": 0.10, "gap_end": 0.30, "cap_end": 0.0}, None),       # not a fidelity error (a KL is positive)
+    ({"gap_75": 0.10, "gap_end": 0.30, "cap_end": -1.0}, None),
+    ({"gap_75": 0.10, "gap_end": True, "cap_end": 1.0}, None),       # not a number
+    ({}, None),
+    (None, None),
+], ids=["abs_above", "abs_below", "abs_scales_with_cap_end", "rel_above", "rel_below", "rel_exactly_a_quarter",
+        "abs_exactly_2_5_percent", "abs_just_above_2_5_percent", "negative_base_counts_as_zero",
+        "negative_base_not_as_itself", "end_negative", "end_zero", "no_cap_end",
+        "nan", "inf", "cap_end_zero", "cap_end_negative", "bool", "empty", "absent"])
+def test_training_gap_grows_by_the_two_thresholds_of_section_4(gap, grows):
+    # section 4 (wave 3b R.2): "A2 ist auch dann nicht austrainiert, wenn sein Vorsprung vor A1 im letzten Viertel
+    # noch deutlich wächst: wenn die geglättete Lücke ... am Ende positiv ist und um mehr als ein Viertel ihres
+    # Werts bei 75 % (ein Wert unter null zählt als null) und um mehr als 2,5 % des geglätteten Treue-Fehlers von
+    # A1 am Ende über diesem Wert liegt."  GAP_GROW_REL = 0.25, GAP_GROW_ABS = 0.025.
+    assert (endpoints.GAP_GROW_REL, endpoints.GAP_GROW_ABS) == (0.25, 0.025)
+    b = {} if gap is None else {"training_gap": gap}
+    assert endpoints.training_gap_grows(b) is grows
+    assert (GAP_GROWTH_NOT_CHECKED in endpoints.caveats_not_checked(b)) is (grows is None)
+
+
+def test_a2_whose_lead_still_grows_is_not_trained_out():
+    # The clear "Ja", but the gap grows from 0.10 at 75 % to 0.14 at the end (+0.04: above 0.025 and above 2.5 %
+    # of A1's error 1.0): A2 is not trained out (section 4, R.2), whatever its objective, so E3 and Kapazität
+    # cannot be met and r* is unknown (R.1): "nicht entscheidbar".  The same at +0.02 is no growth: "Ja".
+    res = analyse(make_bundle(mutate=setitem("training_gap", "gap_end", 0.14)))
+    assert res["main"]["training_gap_grows"] is True and res["main"]["budget_arm_trained_out"] is False, brief(res)
+    assert res["main"]["fulfilments_withdrawn_not_trained_out"] == ["recovery", "beats_capacity"], brief(res)
+    assert res["conditions"]["recovery"] == UNCLEAR and res["conditions"]["beats_capacity"] == UNCLEAR, brief(res)
+    assert res["main"]["r_star"] is None and res["verdict"] == UNDECIDED, brief(res)
+    assert res["contradictions"] == {} and res["notes"] == [], brief(res)
+    # the trigger concerns the design's budget arm A2: A2c5 and A2dense are judged by their objectives alone
+    for variant in ("cap5", "start"):
+        assert res["variants"][variant]["details"][variant]["budget_arm_trained_out"] is True, brief(res)
+    near = analyse(make_bundle(mutate=setitem("training_gap", "gap_end", 0.12)))
+    assert near["main"]["training_gap_grows"] is False and near["verdict"] == JA, brief(near)
+
+
+
+def none_held_arms() -> list[dict]:
+    """A calibration pilot in which the cap holds at no setting: one dense neuron everywhere, except
+    at the centre (1.0, 10.0), which misses rule 1 only by its share over the cap (2 %).  By rule 4
+    the centre is the next-best setting ("die wenigsten dichten Neuronen"); it lies inside the grid,
+    so nothing is extended and the choice is final once every setting has delivered."""
+    arms = cap_arms(n_dense=1)
+    for a in arms:
+        if (a["lr_factor"], a["coef"]) == (1.0, 10.0):
+            a.update(n_dense=0, frac_over=0.02)
+    return arms
+
+
+def test_calibration_reports_whether_the_cap_held_in_its_pilot_and_is_not_decided_by_it():
+    # section 10, Kalibrierung (wave 3b P1.4, which changes the rule this test held before): "Hält der Deckel im
+    # Pilot der Kalibrierung bei keiner Einstellung (nach der Erweiterung), läuft Arm 1 trotzdem, mit der
+    # nächstbesten Einstellung."  Whether the pilot's cap held is reported (``pilot_cap_held``, no longer a check)
+    # and does not decide; until the run of Arm 1 has values the calibration is pending.  The pilot without a
+    # holding setting has a next-best one (wave 3c G.1: without one the calibration has failed, see
+    # test_calibration_is_pending_while_the_choice_of_its_pilot_is_not_final; before G.1 this test chose without
+    # the nearness key, so its pilot had no next-best setting)
+    held = gates.choose_setting(cap_arms({(1.0, 10.0): 1.0}), holds=gates.cap_holds, nearness=gates.cap_nearness)
+    none_held = gates.choose_setting(none_held_arms(), holds=gates.cap_holds, nearness=gates.cap_nearness)
+    assert held["chosen"] is not None and none_held["chosen"] is None and none_held["final"] is True
+    assert (none_held["nearest"]["lr_factor"], none_held["nearest"]["coef"]) == (1.0, 10.0), none_held
+    values = {**SOURCE, "cap_holds": True, "KN_mean_ablation": 1.0, "KA_uniform": 50.0}
+    for pilot, was_held in ((held, True), (none_held, False)):
+        out = gates.calibration_check(values, pilot)
+        assert out["passed"] is True and out["pilot_cap_held"] is was_held, out
+        assert "pilot_cap_held" not in out["checks"] and out["pending"] == [], out
+    # without the values of the run there is no calibration to judge yet: pending, read by the chain as not passed
+    for pilot, setting in ((none_held, "nächstbesten"), (held, "gewählten")):
+        out = gates.calibration_check(None, pilot)
+        assert out["passed"] is None and out["pending"] == [f"Kalibrierungslauf mit der {setting} Einstellung fehlt"], out
+        assert chain_state("calibration", setitem("chain", "calibration", out)) == NA
 
 
 def test_calibration_is_pending_while_the_choice_of_its_pilot_is_not_final():
@@ -2026,14 +2288,27 @@ def test_calibration_is_pending_while_the_choice_of_its_pilot_is_not_final():
     values = {**SOURCE, "cap_holds": True, "KN_mean_ablation": 1.0, "KA_uniform": 50.0}
     # (a) one setting of the pilot has not delivered and the cap holds at none of the others: that is not
     # yet "Hält der Deckel im Pilot bei keiner Einstellung"
-    arms = [a for a in cap_arms(n_dense=1) if (a["lr_factor"], a["coef"]) != (1.0, 10.0)]
-    pilot = gates.choose_setting(arms, holds=gates.cap_holds)
+    arms = [a for a in none_held_arms() if (a["lr_factor"], a["coef"]) != (1.0, 10.0)]
+    pilot = gates.choose_setting(arms, holds=gates.cap_holds, nearness=gates.cap_nearness)
     assert pilot["chosen"] is None and pilot["final"] is False and len(pilot["missing"]) == 1
     out = gates.calibration_check(None, pilot)
     assert out["passed"] is None and out["pending"], out
-    # ... once it has delivered without holding, the calibration has failed
+    # ... once it has delivered without holding, the choice is final and Arm 1 runs with the nearest setting
+    # (wave 3b P1.4; before, the calibration had failed here): pending until that run has values
+    pilot = gates.choose_setting(none_held_arms(), holds=gates.cap_holds, nearness=gates.cap_nearness)
+    out = gates.calibration_check(None, pilot)
+    assert out["passed"] is None and out["pending"] == ["Kalibrierungslauf mit der nächstbesten Einstellung fehlt"], out
+    # ... but a final pilot with neither a chosen nor a next-best setting (here: no nearness key is known, as
+    # when every setting diverged) cannot run Arm 1, and the calibration has failed (wave 3c G.1, which changes
+    # the rule this test held before: until then such a pilot was taken for "nächstbeste Einstellung fehlt").
+    # The chain reads it as failed, and the verdict is "nicht entscheidbar"
     pilot = gates.choose_setting(cap_arms(n_dense=1), holds=gates.cap_holds)
-    assert gates.calibration_check(None, pilot)["passed"] is False
+    assert (pilot["final"], pilot["chosen"], pilot["nearest"]) == (True, None, None), pilot
+    out = gates.calibration_check(None, pilot)
+    assert (out["passed"], out["pending"], out["problems"]) == (False, [], [gates.NO_CALIBRATION_SETTING]), out
+    assert chain_state("calibration", setitem("chain", "calibration", out)) == FAIL
+    res = analyse(make_bundle(mutate=setitem("chain", "calibration", out)))
+    assert res["chain"]["calibration"] == FAIL and res["verdict"] == UNDECIDED, brief(res)
     # (b) the choice lies in a corner and the extension has not run: the run of that setting, with values
     # inside every window, is not yet the calibration
     pilot = gates.choose_setting(cap_arms({(0.3, 1.0): 1.0}), holds=gates.cap_holds)
@@ -2056,3 +2331,468 @@ def test_calibration_result_feeds_the_chain_and_the_caveat():
     assert chain_state("calibration", setitem("chain", "calibration", failed)) != PASS
     res = run("caveat/calibration")
     assert res["chain"]["calibration"] == PASS and res["notes"] == [C_CALIBRATION]
+
+
+# =========================================================================== section 13: the switches of the rule
+# Section 13: "Ohne Entscheidung gilt die Vorgabe. ... Jede Alternative ist im festgeschriebenen Code
+# umgesetzt und getestet: ... die Punkte der Entscheidungsregel als Schalter im Abschnitt `rule` der
+# Konfiguration (Name in Klammern)".  ``endpoints.analyse(..., rule=...)`` (wave 3b R.8); every other test
+# of these modules runs the defaults.  Each alternative has planted scenarios with a known verdict, in both
+# directions where it can move the verdict both ways.
+RULE_ALTERNATIVES = {"seed_criterion": "vorzeichen_t", "sesoi": "wortlaut", "uncovered_blocks": "vorbehalt",
+                     "block_path": "bedingung", "negative_gap_lock": "jeder_seed"}
+C_UNCOVERED = ("Blöcke ohne Vergleichsmenge tragen bis zu {credit} % des dichten Credits und bis zu {damage} % des "
+               "Schadens S_KA(nichts) (Abschnitt 13, Nachbarn ohne Vergleich).")
+UNCOVERED_NOT_CHECKED = ("Vorbehalt nicht prüfbar: Der Anteil der Blöcke ohne Vergleichsmenge am dichten Credit oder "
+                         "am Schaden S_KA(nichts) ist nicht für jeden Seed mit Block bekannt.")
+
+
+@functools.lru_cache(maxsize=None)
+def run_rule(name: str, key: str | None) -> dict:
+    """The analysis of a named scenario with the switch ``key`` at its alternative and every other switch
+    at its default; ``key`` None: the defaults (computed once per test session; do not mutate)."""
+    if key is None:
+        return run(name)
+    return endpoints.analyse(SCENARIOS[name](), reps=4000, reps_median=500, rule={key: RULE_ALTERNATIVES[key]})
+
+
+def assert_rule(res: dict, key: str | None):
+    """The result names the rule it was analysed under, every switch included."""
+    assert res["rule"] == {**endpoints.RULE_DEFAULTS, **({} if key is None else {key: RULE_ALTERNATIVES[key]})}
+
+
+# seed criterion: every arm of the main grid but the 5 % pair and LIN moves by -0.5, 0 and +0.5 of KL(A1) in
+# the seeds 0, 1 and 2, a seed effect the arms of a seed share.  Gap (0.4), recovery (0.32) and the lead of
+# the path arms over their controls (0.28) are then the same in every seed but below the pooled standard
+# deviation over the seeds within the two series (about 0.5): "Wortlaut des Auftrags" fails, "Vorzeichen
+# und gepaarter t-Test" holds
+SEED_SHIFT = (-0.5, 0.0, 0.5)
+scenario("rule/seeds_move_together", lambda: make_bundle(levels={
+    a: [LEVELS[a] + d for d in SEED_SHIFT] for a in ("A1", "A2", "A2dense", *PATH.values(), *CTRL.values())}))
+# ... and the training objective in the refutation of the gap: A2 (and A2dense) end 0.1 above A1 in every
+# seed, the seeds' objectives 0.5 apart
+scenario("rule/objective_moves_with_the_seed", lambda: make_nein(objectives={"A1": [0.5, 1.0, 1.5],
+                                                                             "A2": [0.6, 1.1, 1.6]}))
+# smallest relevant effect: a gap of 5 % (l_m = 0.05, in every budget arm), the path arms recovering 80 %
+# of it and leading their controls by 70 % of it
+scenario("rule/gap_of_5_percent", lambda: make_bundle(levels={
+    "A2": 0.95, "A2dense": 0.95, "A2c5": 1.14, **{a: 0.96 for a in PATH.values()}, **{a: 0.995 for a in CTRL.values()}}))
+# ... a lead of the path arms over their controls of 5 % of the gap (d_m(r) = 0.05; the gap as planted)
+scenario("rule/lead_of_5_percent", lambda: make_bundle(levels={a: 0.70 for a in CTRL.values()}))
+# ... a gap below 10 % in every seed whose sign differs between the seeds (A2 at 0.95, 0.95 and 1.01 of its
+# cap arm in every budget arm) and a lead below 10 % of the gap whose sign differs (controls at 0.70, 0.70
+# and 0.67 against the path arms' 0.68): neither is above the seed noise
+MIXED_GAP = (0.95, 0.95, 1.01)
+scenario("rule/small_gap_of_mixed_sign", lambda: make_nein(levels={
+    "A2": list(MIXED_GAP), "A2dense": list(MIXED_GAP), "A2c5": [1.2 * x for x in MIXED_GAP]}))
+scenario("rule/small_lead_of_mixed_sign", lambda: make_bundle(levels={a: [0.70, 0.70, 0.67] for a in CTRL.values()}))
+# the lock "L_m < 0 belegt": KN of A2 5 % above A1 in the seeds 0 and 1 and 1 % below it in seed 2 (L_KN < 0
+# established over the seeds, not in every seed), in the clear "Ja" and in the clear "Nein"; and 5, 5 and
+# 3 % above it (in every seed)
+scenario("rule/kn_of_a2_above_a1_in_two_seeds", lambda: make_bundle(levels={("A2", "KN"): [1.05, 1.05, 0.99]}))
+scenario("rule/nein_kn_of_a2_above_a1_in_two_seeds", lambda: make_nein(levels={("A2", "KN"): [1.05, 1.05, 0.99]}))
+scenario("rule/kn_of_a2_above_a1_in_every_seed", lambda: make_bundle(levels={("A2", "KN"): [1.05, 1.05, 1.03]}))
+
+
+def uncovered(credit, damage):
+    """Mutation: the shares of the blocks without comparison set per seed of A2 (section 6, "Nachbarn"):
+    of the dense credit (``uncovered_share``) and of the damage S_KA(nichts) (``uncovered_damage_share``)."""
+    def mutate(b):
+        b["neighbors"]["uncovered_share"] = np.array(credit, dtype=np.float64)
+        b["neighbors"]["uncovered_damage_share"] = np.array(damage, dtype=np.float64)
+    return mutate
+
+
+NO_BLOCK_IN_SEED_2 = {("A2", "primary"): {"n_dense_per_seed": [[6, 5], [6, 5], [0, 0]]}}
+# blocks without comparison set, per seed: more than half of the dense credit (seed 1) ...
+scenario("rule/uncovered_credit_60", lambda: make_bundle(mutate=uncovered([0.1, 0.6, 0.2], [0.0, 0.1, 0.35])))
+# ... more than half of the damage, without credit ...
+scenario("rule/uncovered_damage_55", lambda: make_bundle(mutate=uncovered([0.0, 0.0, 0.0], [0.2, 0.55, 0.1])))
+# ... exactly half of both (not "mehr als die Hälfte") ...
+scenario("rule/uncovered_half", lambda: make_bundle(mutate=uncovered([0.5, 0.3, 0.0], [0.2, 0.5, 0.1])))
+# ... shares whose percentages are not whole (30.1 % and 0.4 %) ...
+scenario("rule/uncovered_not_whole_percent", lambda: make_bundle(mutate=uncovered([0.301, 0.2, 0.0], [0.004, 0.001, 0.0])))
+# ... shares whose percentages are whole, but just above it in binary floating point (100 * 0.28 =
+# 28.000000000000004, 100 * 0.07 = 7.000000000000001) ...
+scenario("rule/uncovered_whole_percent", lambda: make_bundle(mutate=uncovered([0.28, 0.14, 0.0], [0.07, 0.0, 0.0])))
+# ... 90 % of both in seed 2, which has no dense block ...
+scenario("rule/uncovered_in_a_seed_without_block", lambda: make_bundle(
+    blocks=NO_BLOCK_IN_SEED_2, mutate=uncovered([0.2, 0.1, 0.9], [0.05, 0.3, 0.9])))
+# ... and the share of the damage unknown in seed 1
+scenario("rule/uncovered_damage_unknown", lambda: make_bundle(mutate=uncovered([0.2, 0.1, 0.0], [0.2, np.nan, 0.1])))
+
+
+def f_sums_exact(key, f: float, n: int = N_SUB) -> dict:
+    """Per-document sums whose F is ``f`` up to the rounding of one product (exactly 0.5 for f = 0.5, as the
+    sum of the halved squares is the halved sum and sqrt(fl(s * s)) = s): xx = yy = a^2, xy = f a^2."""
+    a = 1 + 0.1 * _rng("f_exact", *key).standard_normal(n)
+    return {"xy": f * a * a, "xx": a * a, "yy": a * a}
+
+
+def block_vs_path_in_seed(seed: int, sums: dict):
+    """Mutation: the sums of F between the block and the path of rank 0 (r* of the clear "Ja") in ``seed``."""
+    def mutate(b):
+        b["subspace"]["block_vs_path"][0][seed] = sums
+    return mutate
+
+
+# block and path: F between the block and the path of r* in seed 1 exactly 0.5, just below it, unknown; and
+# 0.4 in seed 2, which has no dense block
+scenario("rule/block_vs_path_at_half", lambda: make_bundle(
+    mutate=block_vs_path_in_seed(1, f_sums_exact(("bvp", 1), 0.5))))
+scenario("rule/block_vs_path_just_below_half", lambda: make_bundle(
+    mutate=block_vs_path_in_seed(1, f_sums_exact(("bvp", 1), 0.5 * (1 - 1e-12)))))
+scenario("rule/block_vs_path_unknown", lambda: make_bundle(
+    mutate=block_vs_path_in_seed(1, {**f_sums_exact(("bvp", 1), 0.9), "xy": np.full(N_SUB, np.nan)})))
+scenario("rule/block_vs_path_low_in_a_seed_without_block", lambda: make_bundle(
+    blocks=NO_BLOCK_IN_SEED_2, f={"block_vs_path": {0: 0.9, 1: 0.9, 2: 0.4}}))
+# ... and r* unknown: A2's objective above A1's in every seed (A2 is not trained out, section 4)
+scenario("rule/a2_not_trained_out", lambda: make_bundle(objectives={"A2": 1.2}))
+
+
+def test_rule_has_the_five_switches_of_section_13_with_the_default_first():
+    # section 13, the rows with a name in brackets: "Seed-Kriterium" (seed_criterion: vorzeichen_t), "Kleinster
+    # relevanter Effekt" (sesoi: wortlaut), "Nachbarn ohne Vergleich" (uncovered_blocks: vorbehalt), "Block und
+    # Pfad" (block_path: bedingung), "Sperre L_m < 0 belegt" (negative_gap_lock: jeder_seed)
+    assert {k: v[1] for k, v in endpoints.RULE_VALUES.items()} == RULE_ALTERNATIVES
+    assert endpoints.RULE_DEFAULTS == {"seed_criterion": "wortlaut_plus", "sesoi": "an", "uncovered_blocks": "nicht_erfuellt",
+                                       "block_path": "vorbehalt", "negative_gap_lock": "belegt"}
+    assert all(len(v) == 2 for v in endpoints.RULE_VALUES.values())
+    # "Ohne Entscheidung gilt die Vorgabe": None and every missing key take the default
+    rule = endpoints.normalise_rule(None)
+    assert rule == endpoints.RULE_DEFAULTS and rule is not endpoints.RULE_DEFAULTS
+    rule["sesoi"] = "wortlaut"
+    assert endpoints.RULE_DEFAULTS["sesoi"] == "an"
+    assert endpoints.normalise_rule({}) == endpoints.RULE_DEFAULTS
+    assert endpoints.normalise_rule({"sesoi": "wortlaut"}) == {**endpoints.RULE_DEFAULTS, "sesoi": "wortlaut"}
+    assert endpoints.normalise_rule(dict(RULE_ALTERNATIVES)) == RULE_ALTERNATIVES
+
+
+@pytest.mark.parametrize("rule, message", [
+    (["an"], r"rule must be a dict with keys among \['seed_criterion', 'sesoi', 'uncovered_blocks', 'block_path', "
+             r"'negative_gap_lock'\], not list"),
+    ({"sesoi_rows": "an"}, r"rule: unknown key\(s\) \['sesoi_rows'\]"),
+    ({"sesoi": "aus"}, r"rule\['sesoi'\] must be one of \['an', 'wortlaut'\] .*, not 'aus'"),
+    ({"block_path": True}, r"rule\['block_path'\] must be one of \['vorbehalt', 'bedingung'\] .*, not True"),
+    ({"seed_criterion": None}, r"rule\['seed_criterion'\] must be one of \['wortlaut_plus', 'vorzeichen_t'\] .*, not None"),
+    ({"negative_gap_lock": "jeder seed"}, r"rule\['negative_gap_lock'\] must be one of \['belegt', 'jeder_seed'\]"),
+], ids=["not_a_dict", "unknown_key", "unknown_value", "not_a_string", "none", "misspelt"])
+def test_rule_with_an_unknown_switch_or_value_raises_and_names_the_allowed_ones(rule, message):
+    with pytest.raises(ValueError, match=message):
+        endpoints.normalise_rule(rule)
+    # the analysis refuses it before it reads the bundle, and so does prepare
+    with pytest.raises(ValueError, match=message):
+        endpoints.analyse({}, reps=10, reps_median=10, rule=rule)
+    with pytest.raises(ValueError, match=message):
+        endpoints.prepare(make_bundle(), rule)
+
+
+def test_rule_of_the_analysis_is_in_its_result_and_in_the_prepared_bundle():
+    # the result names the rule it was analysed under, every switch included (the report prints it)
+    assert_rule(run("ja"), None)
+    assert_rule(run_rule("rule/seeds_move_together", "seed_criterion"), "seed_criterion")
+    # prepare keeps the normalised rule under endpoints.RULE, whatever the input holds there: a bundle cannot
+    # switch the rule by a key of its own
+    raw = make_bundle()
+    raw[endpoints.RULE] = dict(RULE_ALTERNATIVES)
+    prepared = endpoints.prepare(raw)
+    assert prepared[endpoints.RULE] == endpoints.RULE_DEFAULTS
+    alternative = endpoints.prepare(make_bundle(), {"seed_criterion": "vorzeichen_t"})
+    assert alternative[endpoints.RULE] == {**endpoints.RULE_DEFAULTS, "seed_criterion": "vorzeichen_t"}
+    # a prepared bundle again: itself without a rule, a shallow copy with another rule, the input unchanged
+    assert endpoints.prepare(prepared) is prepared
+    assert endpoints.prepare(prepared, {}) is prepared
+    other = endpoints.prepare(prepared, {"block_path": "bedingung"})
+    assert other is not prepared and other[endpoints.RULE] == {**endpoints.RULE_DEFAULTS, "block_path": "bedingung"}
+    assert prepared[endpoints.RULE] == endpoints.RULE_DEFAULTS and other["arms"] is prepared["arms"]
+
+
+def test_rule_none_analyses_with_the_defaults_also_a_bundle_prepared_with_another_rule():
+    # analyse(rule=None) is the default ("Ohne Entscheidung gilt die Vorgabe"), whatever rule prepare left in
+    # the bundle; the planted scenario turns from "nicht entscheidbar" into "Ja" only under the alternative
+    prepared = endpoints.prepare(SCENARIOS["rule/seeds_move_together"](), {"seed_criterion": "vorzeichen_t"})
+    res = endpoints.analyse(prepared, reps=4000, reps_median=500)
+    assert_rule(res, None)
+    assert res["verdict"] == UNDECIDED and res["verdict"] == run("rule/seeds_move_together")["verdict"], brief(res)
+    res = endpoints.analyse(prepared, reps=4000, reps_median=500, rule={"seed_criterion": "vorzeichen_t"})
+    assert_rule(res, "seed_criterion")
+    assert res["verdict"] == JA, brief(res)
+
+
+def test_seed_criterion_vorzeichen_t_lets_a_difference_below_the_seed_spread_count():
+    # section 13, "Seed-Kriterium": "nur Vorzeichen und gepaarter t-Test (`seed_criterion: vorzeichen_t`),
+    # überall, wo das Seed-Kriterium gilt"; section 4: "Seed-Kriterium: Die Differenz der Seed-Mittel ist
+    # größer als die gepoolte Standardabweichung über Seeds innerhalb beider Reihen", plus sign and paired t.
+    # By hand from the bundle: gap, recovery and the lead over the control have the same sign in every seed
+    # and pass the paired t-test, but stay below the pooled standard deviation within the series.
+    from dauerfeuer import stats
+    name = "rule/seeds_move_together"
+    b = bundle_of(name)
+    for m in MEASURES:
+        a1, a2 = seed_means(b, "A1", m), seed_means(b, "A2", m)
+        for x, y in ((a1, a2), (0.5 * (a1 + a2), seed_means(b, "A3", m)), (seed_means(b, "K0", m), seed_means(b, "A3", m))):
+            assert abs((x - y).mean()) < 0.85 * pooled_sd(x, y)
+            assert np.all(x > y)
+            wortlaut, vorzeichen = stats.seed_criterion(x, y), stats.seed_criterion(x, y, mode="vorzeichen_t")
+            assert (wortlaut["exceeds_within_sd"], wortlaut["paired_t"], wortlaut["met"]) == (False, True, False)
+            assert (vorzeichen["exceeds_within_sd"], vorzeichen["paired_t"], vorzeichen["met"]) == (False, True, True)
+    # the default: no measure in M*, so E2 is unclear and E3 and Kapazität cannot be evaluated
+    res = run_rule(name, None)
+    assert_rule(res, None)
+    assert res["main"]["gap"]["M_star"] == [] and res["conditions"]["gap"] == UNCLEAR, brief(res)
+    assert res["conditions"]["recovery"] == NA and res["conditions"]["beats_capacity"] == NA, brief(res)
+    assert res["verdict"] == UNDECIDED and res["notes"] == [], brief(res)
+    # the alternative: every condition met, a "Ja" without caveat
+    res = run_rule(name, "seed_criterion")
+    assert_rule(res, "seed_criterion")
+    assert sorted(res["main"]["gap"]["M_star"]) == ["KA", "KN"] and res["main"]["r_star"] == 0, brief(res)
+    assert_all_met(res)
+    assert res["verdict"] == JA and res["notes"] == [] and res["contradictions"] == {}, brief(res)
+
+
+def test_seed_criterion_vorzeichen_t_also_judges_whether_a2_is_trained_out():
+    # section 4: "A2 ist nicht austrainiert, wenn sein Trainingsziel auf den zurückgehaltenen Dokumenten über
+    # dem von A1 liegt und das Seed-Kriterium erfüllt ist"; "ein Arm, der nicht austrainiert ist, widerlegt
+    # nichts".  A2 ends 0.1 above A1 in every seed, the seeds 0.5 apart: by the default that is within the
+    # seed spread and the clear "Nein" stands; by the alternative A2 is not trained out and refutes nothing.
+    name = "rule/objective_moves_with_the_seed"
+    b = bundle_of(name)
+    a1, a2 = b["arms"]["A1"]["objective"], b["arms"]["A2"]["objective"]
+    assert np.all(a2 > a1) and (a2 - a1).mean() < 0.25 * pooled_sd(a1, a2)
+    res = run_rule(name, None)
+    assert res["main"]["budget_arm_trained_out"] is True, brief(res)
+    assert_nein_rests_on(res, "gap")
+    res = run_rule(name, "seed_criterion")
+    assert_rule(res, "seed_criterion")
+    assert res["main"]["budget_arm_trained_out"] is False, brief(res)
+    assert res["conditions"]["gap"] == UNCLEAR and res["verdict"] == UNDECIDED, brief(res)
+    # A2dense has A2's objective: not trained out either, so the start variant refutes nothing
+    assert res["variants"]["start"]["readings"]["start"]["gap"] == UNCLEAR, brief(res)
+
+
+def test_sesoi_wortlaut_counts_an_established_gap_below_10_percent():
+    # section 13, "Kleinster relevanter Effekt": default "Eine belegte Lücke unter 10 % ist ein Nein"; the
+    # alternative "Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10" in der
+    # Zeile „erfüllt"".  l_m = 0.05 by hand, established, above the seed noise.
+    name = "rule/gap_of_5_percent"
+    b = bundle_of(name)
+    for m in MEASURES:
+        a1, a2 = seed_means(b, "A1", m), seed_means(b, "A2", m)
+        assert (a1 - a2) / a1 == pytest.approx([0.05] * 3, abs=0.002)
+        assert (a1 - a2).mean() > pooled_sd(a1, a2)
+    res = run_rule(name, None)
+    assert res["conditions"]["gap"] == FAIL, brief(res)
+    assert_nein_rests_on(res, "gap")
+    res = run_rule(name, "sesoi")
+    assert_rule(res, "sesoi")
+    assert sorted(res["main"]["gap"]["M_star"]) == ["KA", "KN"], brief(res)
+    assert_all_met(res)
+    assert res["verdict"] == JA and res["notes"] == [], brief(res)
+
+
+def test_sesoi_wortlaut_counts_an_established_lead_below_10_percent_of_the_gap():
+    # the same for "Kapazität": d_m(r) = 0.05 in every seed for every rank (controls at 0.70, path arms at 0.68,
+    # gap 0.4); by default "d_m(r) < 0,10 belegt" refutes it, by the alternative the lead counts
+    name = "rule/lead_of_5_percent"
+    b = bundle_of(name)
+    for m in MEASURES:
+        gap = seed_means(b, "A1", m) - seed_means(b, "A2", m)
+        for r in RANKS:
+            # 0.02 between two arms with 1 % noise per document each: within 0.005 of 0.05
+            assert (seed_means(b, CTRL[r], m) - seed_means(b, PATH[r], m)) / gap == pytest.approx([0.05] * 3, abs=0.005)
+    res = run_rule(name, None)
+    assert res["conditions"]["recovery"] == PASS and res["conditions"]["beats_capacity"] == FAIL, brief(res)
+    assert_nein_rests_on(res, "beats_capacity")
+    res = run_rule(name, "sesoi")
+    assert_rule(res, "sesoi")
+    assert_all_met(res)
+    assert res["verdict"] == JA and res["notes"] == [], brief(res)
+
+
+@pytest.mark.parametrize("name, condition", [("rule/small_gap_of_mixed_sign", "gap"),
+                                             ("rule/small_lead_of_mixed_sign", "beats_capacity")])
+def test_sesoi_wortlaut_keeps_the_refutation_where_erfuellt_does_not_hold(name, condition):
+    # "... und „widerlegt" verlangt zusätzlich, dass die Zeile „erfüllt" nicht gilt": a gap (a lead) below
+    # 10 % whose sign differs between the seeds is not above the seed noise, so it is refuted under both rules
+    b = bundle_of(name)
+    for m in MEASURES:
+        gap = seed_means(b, "A1", m) - seed_means(b, "A2", m)
+        if condition == "gap":
+            l = gap / seed_means(b, "A1", m)
+        else:
+            l = (seed_means(b, "K0", m) - seed_means(b, "A3", m)) / gap
+        assert np.all(l < 0.10) and np.any(l > 0) and np.any(l < 0)
+    for key in (None, "sesoi"):
+        res = run_rule(name, key)
+        assert_rule(res, key)
+        assert res["conditions"][condition] == FAIL, brief(res)
+        assert_nein_rests_on(res, condition)
+
+
+@pytest.mark.parametrize("name, default, alternative, m_star", [
+    # L_KN < 0 established, but in seed 2 KN of A2 lies below A1: the lock holds only by default
+    ("rule/kn_of_a2_above_a1_in_two_seeds", UNDECIDED, JA, ["KA"]),
+    # the same in the clear "Nein": by default E2 is neither met nor refuted, by the alternative refuted
+    ("rule/nein_kn_of_a2_above_a1_in_two_seeds", UNDECIDED, NEIN, []),
+    # L_KN < 0 in every seed: the lock holds by both
+    ("rule/kn_of_a2_above_a1_in_every_seed", UNDECIDED, UNDECIDED, []),
+], ids=["ja_unlocked", "nein_unlocked", "locked_by_both"])
+def test_negative_gap_lock_jeder_seed_needs_l_below_zero_in_every_seed(name, default, alternative, m_star):
+    # section 13, "Sperre „L_m < 0 belegt"": default "E2 ist weder erfüllt noch widerlegt, solange für ein Maß
+    # L_m < 0 belegt ist"; alternative "Die Sperre greift nur, wenn L_m < 0 zusätzlich in jedem Seed als
+    # Punktschätzung gilt (`negative_gap_lock: jeder_seed`)"
+    b = bundle_of(name)
+    kn = seed_means(b, "A1", "KN") - seed_means(b, "A2", "KN")
+    assert kn.mean() < 0 and bool(np.all(kn < 0)) is (alternative == default)
+    res = run_rule(name, None)
+    assert res["main"]["gap"]["negative_gap_established"] == ["KN"], brief(res)
+    assert res["conditions"]["gap"] == UNCLEAR and res["verdict"] == default, brief(res)
+    res = run_rule(name, "negative_gap_lock")
+    assert_rule(res, "negative_gap_lock")
+    locked = alternative == default
+    assert res["main"]["gap"]["negative_gap_established"] == (["KN"] if locked else []), brief(res)
+    assert res["main"]["gap"]["M_star"] == m_star, brief(res)
+    assert res["conditions"]["gap"] == {JA: PASS, NEIN: FAIL, UNDECIDED: UNCLEAR}[alternative], brief(res)
+    assert res["verdict"] == alternative, brief(res)
+    if alternative == JA:
+        assert_all_met(res)
+    if alternative == NEIN:
+        assert_nein_rests_on(res, "gap")
+
+
+@pytest.mark.parametrize("name, reason, credit, damage", [
+    ("rule/uncovered_credit_60", "blocks with more than half of the dense credit have no comparison set", 60, 35),
+    ("rule/uncovered_damage_55", "blocks without comparison set carry more than half of the damage S_KA(nichts)", 0, 55),
+    ("rule/uncovered_half", None, 50, 50),                       # "mehr als die Hälfte": half is testable
+    ("rule/uncovered_not_whole_percent", None, 31, 1),           # "bis zu": rounded up to a whole percent
+    ("rule/uncovered_whole_percent", None, 28, 7),               # ... and 28 % stays 28 %
+    ("ja", None, None, None),                                     # no share above 0: no caveat
+], ids=["credit_60", "damage_55", "half", "not_whole_percent", "whole_percent", "none"])
+def test_uncovered_blocks_vorbehalt_drops_condition_c_and_states_the_largest_share(name, reason, credit, damage):
+    # section 13, "Nachbarn ohne Vergleich": default "Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt"
+    # (section 6, condition (c): "Tragen Blöcke ohne Vergleichsmenge mehr als die Hälfte des dichten Credits
+    # oder des Schadens S_KA(nichts), ist die Spezifität nicht prüfbar"); alternative "Bedingung (c) unter
+    # Nachbarn entfällt ... Der größte Anteil solcher Blöcke am dichten Credit und am Schaden S_KA(nichts) über
+    # die Seeds mit Block steht als Vorbehalt neben dem Urteil."
+    res = run_rule(name, None)
+    nb = res["main"]["few_components"]["neighbors"]
+    if reason is None:
+        assert nb["testable"] is True and nb["specific"] is True, nb
+        assert res["verdict"] == JA and res["notes"] == [], brief(res)
+    else:
+        assert nb["testable"] is False and nb["specific"] is None and nb["reason"] == reason, nb
+        assert res["conditions"]["few_components"] in UNKLAR and res["verdict"] == UNDECIDED, brief(res)
+    res = run_rule(name, "uncovered_blocks")
+    assert_rule(res, "uncovered_blocks")
+    nb = res["main"]["few_components"]["neighbors"]
+    assert nb["testable"] is True and nb["specific"] is True, nb
+    assert_all_met(res)
+    assert res["verdict"] == JA, brief(res)
+    assert res["notes"] == ([] if credit is None else [C_UNCOVERED.format(credit=credit, damage=damage)]), brief(res)
+    assert UNCOVERED_NOT_CHECKED not in res["caveats_not_checked"]
+
+
+def test_uncovered_blocks_vorbehalt_reads_the_shares_of_the_seeds_with_block_only():
+    # "über die Seeds mit Block": seed 2 has no dense block, its 90 % neither block the specificity (default)
+    # nor enter the caveat (alternative, 20 % and 30 % from the seeds 0 and 1)
+    name = "rule/uncovered_in_a_seed_without_block"
+    default, alternative = run_rule(name, None), run_rule(name, "uncovered_blocks")
+    for res in (default, alternative):
+        nb = res["main"]["few_components"]["neighbors"]
+        assert nb["testable"] is True and nb["specific"] is True, nb
+    assert not any(n.startswith("Blöcke ohne Vergleichsmenge") for n in default["notes"]), brief(default)
+    assert C_UNCOVERED.format(credit=20, damage=30) in alternative["notes"], brief(alternative)
+    # section 5, E1 "erfüllt": "A2 hat in jedem Seed ein dichtes Neuron": neither rule gives more than that
+    assert default["verdict"] == alternative["verdict"] == UNDECIDED, brief(alternative)
+
+
+def test_uncovered_blocks_vorbehalt_still_needs_both_shares():
+    # "... fehlende Angaben machen die Spezifität weiter unprüfbar": the share of the damage is unknown in
+    # seed 1, which has a block.  By the alternative the caveat cannot be checked either.
+    name = "rule/uncovered_damage_unknown"
+    for key in (None, "uncovered_blocks"):
+        res = run_rule(name, key)
+        nb = res["main"]["few_components"]["neighbors"]
+        assert nb["testable"] is False and nb["reason"] == "the share of the damage without comparison set is missing", nb
+        assert res["conditions"]["few_components"] in UNKLAR and res["verdict"] == UNDECIDED, brief(res)
+        assert not any(n.startswith("Blöcke ohne Vergleichsmenge") for n in res["notes"]), brief(res)
+        assert (UNCOVERED_NOT_CHECKED in res["caveats_not_checked"]) is (key is not None), res["caveats_not_checked"]
+
+
+@pytest.mark.parametrize("name, value, met", [
+    ("caveat/block_vs_path", None, False),                       # F about 0.3 in seed 1
+    ("rule/block_vs_path_just_below_half", 0.5 * (1 - 1e-12), False),
+    ("rule/block_vs_path_at_half", 0.5, True),                    # "bei mindestens 0,5"
+    ("rule/block_vs_path_unknown", float("nan"), False),
+], ids=["low", "just_below_half", "at_half", "unknown"])
+def test_block_path_bedingung_needs_f_of_at_least_half_in_every_seed_with_block(name, value, met):
+    # section 13, "Block und Pfad": default "F zwischen Block und Pfad ist ein Vorbehalt"; alternative "Teil der
+    # Bedingung (`block_path: bedingung`): Unterraum ist nur erfüllt, wenn F zwischen dem Block und dem Pfad
+    # des Arms mit Rang r* in jedem Seed mit Block als Punktschätzung bei mindestens 0,5 liegt; sonst ... ist
+    # Unterraum unklar. Der Vorbehalt bleibt."  Seeds 0 and 2 at about 0.9.
+    default, alternative = run_rule(name, None), run_rule(name, "block_path")
+    assert_rule(alternative, "block_path")
+    f = alternative["subspace"]["block_vs_path"]
+    if value is None:
+        assert f["1"] < 0.35, f
+    elif math.isnan(value):
+        assert math.isnan(f["1"]), f
+    else:
+        assert f["1"] == value, f
+    assert all(0.85 < f[s] < 0.95 for s in ("0", "2")), f
+    # the default: Unterraum met and "Ja", with the caveat where F lies below 0.5
+    caveat = [C_OTHER_WAY] if (value is None or value < 0.5) else []
+    assert "block_path_met" not in default["subspace"], default["subspace"]
+    assert default["conditions"]["same_subspace"] == PASS and default["verdict"] == JA, brief(default)
+    assert default["notes"] == caveat, brief(default)
+    # the alternative: met only at 0.5 and above; the caveat stays as it is
+    assert alternative["main"]["r_star"] == 0 and alternative["subspace"]["block_path_met"] is met, brief(alternative)
+    assert alternative["conditions"]["same_subspace"] == (PASS if met else UNCLEAR), brief(alternative)
+    assert alternative["verdict"] == (JA if met else UNDECIDED), brief(alternative)
+    assert alternative["notes"] == caveat, brief(alternative)
+    assert alternative["caveats_not_checked"] == default["caveats_not_checked"]
+
+
+def test_block_path_bedingung_reads_the_seeds_with_block_only():
+    # "in jedem Seed mit Block": F = 0.4 in seed 2, which has no dense block, does not count
+    name = "rule/block_vs_path_low_in_a_seed_without_block"
+    res = run_rule(name, "block_path")
+    assert res["subspace"]["block_vs_path"]["2"] < 0.5, res["subspace"]["block_vs_path"]
+    assert res["main"]["r_star"] == 0 and res["subspace"]["block_path_met"] is True, brief(res)
+    assert res["conditions"]["same_subspace"] == run_rule(name, None)["conditions"]["same_subspace"] == PASS, brief(res)
+
+
+def test_block_path_bedingung_needs_r_star():
+    # "... sonst, und wenn r* unbekannt ist, ist Unterraum unklar": A2 is not trained out, so r* is unknown
+    # (section 5, "r* steht nur fest, wenn A2 austrainiert ist")
+    for key in (None, "block_path"):
+        res = run_rule("rule/a2_not_trained_out", key)
+        assert res["main"]["budget_arm_trained_out"] is False and res["main"]["r_star"] is None, brief(res)
+        assert res["conditions"]["same_subspace"] == UNCLEAR and res["verdict"] == UNDECIDED, brief(res)
+        assert ("block_path_met" in res["subspace"]) is (key is not None)
+    assert run_rule("rule/a2_not_trained_out", "block_path")["subspace"]["block_path_met"] is False
+
+
+def test_every_alternative_at_once_on_the_clear_ja_and_the_clear_nein():
+    # The clear "Ja" meets every alternative as well.  The clear "Nein" has a gap of 2 % (l_m = 0.02,
+    # established, the same in every seed and above the pooled seed standard deviation), which its path arms
+    # recover to 80 % (0.016 of 0.02) and by which they lead their controls to 70 % (0.014): with every
+    # alternative the gap counts ("Jede Lücke über dem Seed-Rauschen zählt"), and so do recovery and lead (by
+    # sign and paired t-test; by the default seed criterion they stay within the seed spread), so the text
+    # gives a "Ja".  With every alternative but the smallest relevant effect it stays a "Nein".
+    res = endpoints.analyse(make_bundle(), reps=4000, reps_median=500, rule=dict(RULE_ALTERNATIVES))
+    assert res["rule"] == RULE_ALTERNATIVES
+    assert_all_met(res)
+    assert res["verdict"] == JA and res["notes"] == [] and res["subspace"]["block_path_met"] is True, brief(res)
+    b = make_nein()
+    for m in MEASURES:
+        a1, a2 = seed_means(b, "A1", m), seed_means(b, "A2", m)
+        assert (a1 - a2) / a1 == pytest.approx([0.02] * 3, abs=0.002) and (a1 - a2).mean() > pooled_sd(a1, a2)
+        # 0.016 of 0.02 between arms with 1 % noise per document: between 0.7 and 0.9 in every seed
+        assert np.all(np.abs((a1 - seed_means(b, "A3", m)) / (a1 - a2) - 0.8) < 0.1)
+        assert (0.5 * (a1 + a2) - seed_means(b, "A3", m)).mean() < pooled_sd(0.5 * (a1 + a2), seed_means(b, "A3", m))
+    res = endpoints.analyse(b, reps=4000, reps_median=500, rule=dict(RULE_ALTERNATIVES))
+    assert_all_met(res)
+    assert res["verdict"] == JA and res["notes"] == [], brief(res)
+    res = endpoints.analyse(make_nein(), reps=4000, reps_median=500, rule={**RULE_ALTERNATIVES, "sesoi": "an"})
+    assert_nein_rests_on(res, "gap")

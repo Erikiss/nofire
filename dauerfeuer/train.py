@@ -26,15 +26,24 @@ Per seed and phase (``run_training``):
 
 Files written (``<run>/seed<k>/``): ``basis.pt``, ``train/phase<p>.ckpt.pt``,
 ``train/phase<p>.log.jsonl``, ``train/phase<p>.done.json``, ``train/budgets.json``,
-``arms/<arm>/weights.safetensors``, ``arms/<arm>/meta.json``; and ``<run>/bench.json``.
+``arms/<arm>/weights.safetensors`` (only for an arm that ran), ``arms/<arm>/meta.json``; and
+``<run>/bench.json`` and, for the main grid, ``<run>/calibration_pin.json``.
 
 Settings.  Learning-rate factor (``lr_scale``) and hinge coefficient (``cap_coef``) of an arm
 come from the pilot's choice when the config has a ``pilot`` section, else from the arm itself
 (:func:`resolve_settings`).  A choice whose gate is not clear (rules 5 and 6 of the pilot), or
-that has no setting for some arm, is refused unless ``accept_blockers``; the main grid
-(``design.calibration``) is refused while its calibration has not passed unless
-``accept_calibration`` (:func:`calibration_blockers`).  Both are decisions to train anyway and
-are recorded in every ``meta.json``.
+that has no chosen setting for some arm (it then trains with the nearest setting of its family,
+the setting of the cap arm of its family or the config's base values: docs/praeregistrierung.md,
+section 10, rule 5), is refused unless ``accept_blockers``; only the cap arm of a calibration run
+(``design.reference``) trains with the nearest setting without that decision (section 10,
+"Kalibrierung").  The main grid (``design.calibration``) is refused while its calibration has
+not passed unless ``accept_calibration`` (:func:`calibration_blockers`).  Both are decisions to
+train anyway and are recorded in every ``meta.json``.  Every ``meta.json`` of the main grid also
+records the fingerprint of the calibration report that existed before the main grid's first
+training step (``calibration_sha256``, :mod:`dauerfeuer.pins`; null without one): for the
+measuring chain counts that calibration (section 10).  The first training call of the main grid
+records it in ``<run>/calibration_pin.json`` before that step, and every later call writes the
+recorded value, whatever the report says by then (:func:`_pin_calibration`).
 
 Identity of the products.  Every product records the inputs it was made from
 (:func:`_identity`): the fields of ``sess.stamp()`` other than ``provenance`` (experiment,
@@ -54,10 +63,11 @@ other inputs (another token pool, student format or settings) is refused.
 
 Consistency rules beyond plain resumption:
 
-* a phase counts as finished if its done marker and the weights and meta file of every planned
-  arm exist (phase 2 also ``budgets.json``).  A finished phase with a missing output file is
-  finalised again from its final checkpoint; without one, ``RuntimeError`` (restore the
-  files or retrain with ``force``) instead of an implicit retraining of every arm;
+* a phase counts as finished if its done marker and the meta file of every planned arm exist,
+  and the weights of every such arm that the done marker does not list as not run (phase 2 also
+  ``budgets.json``).  A finished phase with a missing output file is finalised again from its
+  final checkpoint; without one, ``RuntimeError`` (restore the files or retrain with ``force``)
+  instead of an implicit retraining of every arm;
 * finalising never rewrites a weight file that already holds exactly the same tensors and
   metadata (later stages identify a weight file by the hash of its bytes, and safetensors
   writes its metadata in no fixed order);
@@ -68,12 +78,23 @@ Consistency rules beyond plain resumption:
   retrained with other results) or with ``force``, never because a file is missing: a lost
   ``budgets.json`` is measured again and must equal the budgets recorded by the trained arms
   (:func:`_prepare_budgets`);
-* a non-finite loss or gradient stops that arm before its optimiser step (no NaN ever reaches
-  a checkpoint): the arm keeps the weights from before that step and takes no further step,
-  the other arms of the phase are trained to the end and finalised, and the phase ends with
-  :class:`TrainingDiverged` instead of its done marker.  The checkpoint records the next step
-  of every arm (``arm_steps``), so a rerun retries a diverged arm from where it stopped and
-  never repeats a step of the other arms.
+* an arm whose loss or gradient is not finite at some step diverges (docs/praeregistrierung.md,
+  section 12, and section 4, "Gelaufen, austrainiert"): it stops before that optimiser step (no
+  NaN ever reaches a checkpoint) and has not run, while the other arms of the phase are trained
+  to the end and finalised.  Its ``meta.json`` records ``diverged`` (``{"step", "error"}``), it
+  gets no weight file (one from an earlier run is deleted, with the evaluation, decomposition and
+  pair check made from it), and the done marker of the phase, written as for any other phase,
+  lists it under ``diverged``.  A diverged arm is never trained again: the checkpoint records it
+  next to the next step of every arm (``arm_steps``), written at once after the step in which
+  it diverged (not only at the next regular checkpoint), so neither a resumed run -- also after
+  an interruption right after the divergence -- nor a rerun takes another step of it; only
+  ``force`` retrains the whole phase from step 0.  A budget arm whose budget source did not run
+  (an arm of this experiment or of another one, same seed, whose ``meta.json`` records
+  ``diverged`` or ``not_trained``: ``session.arm_not_run``) is not trained and has not run
+  either: its ``meta.json`` records ``not_trained`` (``{"reason"}``), it gets no weight file (nor
+  results, as above), and the done marker of phase 2 lists it under ``not_trained``.  The
+  training goes on with the later phases and seeds; :func:`run_training` returns both kinds of
+  arms.
 
 Precision.  The measurements of the trainer (calibration inputs, ICA basis, initial statistics
 of the students, budgets, held-out numbers) run in IEEE float32 without autocast, whatever the
@@ -100,6 +121,7 @@ import dataclasses
 import hashlib
 import json
 import math
+import re
 import statistics
 import time
 from dataclasses import dataclass
@@ -118,7 +140,8 @@ from .measure import batches, pattern_kl64
 from .neurons import STUDENT_FORMAT, FoldedQK, QKNeurons, QKSide, load_folded, save_folded
 from .optim import build_optimizer, lr_factor, set_lr
 from .paths import RunPaths
-from .session import Session
+from .pins import calibration_report_path, read_calibration_fingerprint
+from .session import Session, arm_not_run
 from .utils import (atomic_torch_save, atomic_write_text, log, read_json, seed_everything, sha256_text, torch_load,
                     write_json)
 
@@ -137,27 +160,17 @@ BUDGETS_KEYS = ("seed", "n_tokens", "weights_sha256", "matmul_tf32")  # top-leve
 # threshold (:func:`_carrier`; before, the mean pre-activation over all positions).
 TRAINER_FORMAT = "pinned-carrier-1"
 NAN = float("nan")
+# The blocker of the pilot's gate when no cap setting holds (``gates.pilot_gate``); it does not stop
+# the calibration run, whose Arm 1 then runs with the nearest setting (docs/praeregistrierung.md,
+# section 10, "Kalibrierung").
+NO_CAP_BLOCKER = "Bei keiner Einstellung hält der Deckel."
+# File in the run directory of a main grid that records the calibration it started with
+# (:func:`_pin_calibration`).
+CALIBRATION_PIN_FILE = "calibration_pin.json"
 
 
 class TrainingInterrupted(RuntimeError):
     """Raised by the private ``_stop_after`` argument of :func:`run_training` (tests only)."""
-
-
-class TrainingDiverged(FloatingPointError):
-    """Raised by :func:`run_training` at the end of a phase in which arms diverged: a step of
-    theirs met a non-finite loss or gradient (:func:`_arm_step`), so they stopped there with the
-    weights from before that step, while every other arm of the phase was trained to the end
-    and finalised.  ``diverged``: ``{arm: {"step": s, "error": message}}``.  The phase has no
-    done marker and the diverged arms no weight file; their ``meta.json`` records ``diverged``
-    (:func:`_finalize_phase`).  A rerun retries the diverged arms from that step (the others
-    are not trained again)."""
-
-    def __init__(self, seed: int, phase: int, diverged: dict[str, dict]) -> None:
-        self.seed, self.phase, self.diverged = seed, phase, {k: dict(v) for k, v in diverged.items()}
-        listed = "; ".join(d["error"] for d in diverged.values())
-        super().__init__(f"seed {seed} phase {phase}: the arms {list(diverged)} diverged ({listed}); every other arm "
-                         "of the phase was trained to the end and finalised. A setting whose training diverges has no "
-                         "held-out objective; a rerun retries the diverged arms from the step at which they stopped")
 
 
 @dataclass
@@ -436,8 +449,15 @@ def _setting(entry: Any, family: str, path: Path, with_coef: bool) -> tuple[floa
     return float(factor), (float(coef) if with_coef else None)
 
 
-def _family(spec: ArmSpec) -> str:
-    """Pilot family of an arm: "cap" (per-neuron cap), "budget" or "linear" (identity)."""
+def _family(spec: ArmSpec, design) -> str:
+    """Pilot family of an arm (docs/praeregistrierung.md, section 10, rules 4 and 5): "alt_cap"
+    for the arm ``design.alt_cap`` (the cap arm at the alternative cap), "alt_budget" for
+    ``design.alt_budget`` (its budget arm), else "linear" (identity), "cap" (per-neuron cap) or
+    "budget"."""
+    if spec.name == design.alt_cap:
+        return "alt_cap"
+    if spec.name == design.alt_budget:
+        return "alt_budget"
     if spec.activation != "relu":
         return "linear"
     if spec.rate_cap is not None:
@@ -447,94 +467,145 @@ def _family(spec: ArmSpec) -> str:
     raise ValueError(f"arm {spec.name}: a ReLU arm needs rate_cap or budget_from")
 
 
+def _entries(family: str, choice: dict) -> list[tuple[str, str]]:
+    """The entries of the pilot choice ``choice`` an arm of ``family`` (:func:`_family`) takes its
+    setting from, in order, as ``(key of the choice, entry recorded)``; the first key whose value
+    is not null wins (docs/praeregistrierung.md, section 10, rule 5), and without any the arm keeps
+    the config's base values (entry "config"):
+
+        cap          cap, cap_nearest
+        budget       budget, cap (entry "cap_fallback" when the pilot had a budget arm,
+                     ``roles.budget``; "cap" when it had none), cap_nearest
+        linear       linear, cap, cap_nearest (the factor only)
+        alt_cap      alt_cap, alt_cap_nearest
+        alt_budget   alt_budget, alt_cap (entry "alt_cap_fallback"), alt_cap_nearest
+
+    A key the choice does not have counts as null (W3c L.3): a choice without ``alt_cap`` (or
+    ``alt_budget``), such as a file written before the pilot trained the 5 % pair, delivered no
+    setting of that family, so an arm of the 5 % pair never takes a setting of the 7 % families;
+    without any entry of its own order it keeps the config's base values, a decision
+    (:func:`resolve_settings`; section 10, rule 5: "Nur wenn keine Einstellung der Familie
+    geliefert hat, gelten die Grundwerte der Konfiguration")."""
+    cap = [("cap", "cap"), ("cap_nearest", "cap_nearest")]
+    if family == "cap":
+        return cap
+    if family == "budget":
+        budget_role = (choice.get("roles") or {}).get("budget")
+        return [("budget", "budget"), ("cap", "cap_fallback" if budget_role else "cap"), *cap[1:]]
+    if family == "linear":
+        return [("linear", "linear"), *cap]
+    if family == "alt_cap":
+        return [("alt_cap", "alt_cap"), ("alt_cap_nearest", "alt_cap_nearest")]
+    if family == "alt_budget":
+        return [("alt_budget", "alt_budget"), ("alt_cap", "alt_cap_fallback"), ("alt_cap_nearest", "alt_cap_nearest")]
+    raise ValueError(f"unknown pilot family {family!r} (known: cap, budget, linear, alt_cap, alt_budget)")
+
+
 def resolve_settings(sess: Session, specs: list[ArmSpec], require: bool = True) -> tuple[list[ArmSpec], dict]:
     """Learning-rate factor and hinge coefficient of ``specs``: ``(resolved specs, settings)``.
 
     Without ``cfg.pilot`` every arm keeps its own ``lr_scale`` and coefficient (``cap_coef``,
     else ``train.cap_coef``); source "config".  With ``cfg.pilot`` they come from the
     ``pilot_choice.json`` of the experiment that ran the pilot (``cfg.pilot.source``, else this
-    one; checked by :func:`_read_choice`), by family:
+    one; checked by :func:`_read_choice`): each arm from the first entry of its family
+    (:func:`_family`) that the choice holds, in the order of :func:`_entries`
+    (docs/praeregistrierung.md, section 10, rule 5).  The linear control takes the factor only
+    (it has no hinge).  An arm for which the choice holds none of its entries -- no setting of
+    the family delivered, not even a nearest one; a key the file does not have counts as null,
+    e.g. ``alt_cap`` and ``alt_budget`` in a file written before the pilot trained the 5 % pair --
+    keeps the config's base values (its ``lr_scale``, 1 under a pilot, and ``train.cap_coef``;
+    entry "config").
 
-        per-neuron cap (``rate_cap`` set)   choice["cap"]
-        budget arm (``budget_from`` set)    choice["budget"], or choice["cap"] where the choice has
-                                            no budget entry: entry "cap" when its pilot had no
-                                            budget arm (``choice["roles"]["budget"]`` null), entry
-                                            "cap_fallback" when it had one but no budget setting
-                                            held (a blocker of its gate; these arms are listed in
-                                            ``settings["cap_fallback"]`` and
-                                            :func:`_accepted_blockers` names them)
-        linear control (identity)           choice["linear"]["lr_factor"], or the cap's factor where
-                                            the choice has no linear entry; no coefficient (it
-                                            has no hinge)
-
-    An arm whose family has no setting in the choice, not even by the fallback (no cap setting
-    held in the pilot, which is a blocker of its gate), keeps the config's base values (its
-    ``lr_scale``, 1 under a pilot, and ``train.cap_coef``; entry "config") and is listed in
-    ``settings["unchosen"]``: :func:`_accepted_blockers` trains it only with the blockers
-    accepted, and never in a calibration run (:func:`_refuse_failed_calibration`).  The
-    resolved specs are copies with ``lr_scale`` and ``cap_coef`` set (the linear control keeps
-    ``cap_coef``).  A missing choice is an error that names the pilot command when
-    ``require``; otherwise (the benchmark: throughput does not depend on the values) the arms'
-    own values are used, source "config".
+    The chosen setting of the arm's own family needs no decision.  Every other entry does
+    (:func:`_accepted_blockers` trains the arm only with the blockers accepted, and names it):
+    the config's base values (``settings["unchosen"]``), the cap arm's setting for a budget arm
+    of a pilot that had a budget arm (``settings["cap_fallback"]``) and the alternative cap arm's
+    setting for the alternative budget arm (``settings["alt_cap_fallback"]``), and a nearest
+    setting (``settings["cap_nearest"]``, ``settings["alt_cap_nearest"]``).  The one exception is
+    a calibration run (``design.reference``, section 10, "Kalibrierung": "Hält der Deckel im Pilot
+    der Kalibrierung bei keiner Einstellung (nach der Erweiterung), läuft Arm 1 trotzdem, mit der
+    nächstbesten Einstellung"): there an arm of the cap family on "cap_nearest" is listed nowhere
+    and needs no decision (``settings["calibration_run"]``; :func:`_accepted_blockers` also lets
+    the gate's blocker :data:`NO_CAP_BLOCKER` pass, :func:`_refuse_failed_calibration` refuses an
+    arm without any setting).  The resolved specs are copies with ``lr_scale`` and ``cap_coef``
+    set (the linear control keeps ``cap_coef``).  A missing choice is an error that names the
+    pilot command when ``require``; otherwise (the benchmark: throughput does not depend on the
+    values) the arms' own values are used, source "config".
 
     ``settings``: ``{"source": "pilot_choice" | "config", "file": path or None, "gate": the
     choice's gate or None, "arms": {name: {"lr_factor", "coef", "entry"}}, "unchosen": [names],
-    "cap_fallback": [names], "budget_role": the pilot's budget arm or None, "sha256"}`` with
-    ``entry`` the entry of the choice the values come from ("cap", "cap_fallback", "budget",
-    "linear") or "config", and ``sha256`` the hash of ``{name: [lr_factor, coef]}``."""
-    tcfg = sess.cfg.train
+    "cap_fallback": [names], "alt_cap_fallback": [names], "cap_nearest": [names],
+    "alt_cap_nearest": [names], "budget_role": the pilot's budget arm or None,
+    "alt_budget_role": the pilot's budget arm of the alternative cap or None, "calibration_run":
+    bool, "sha256"}`` with ``entry`` the entry of the choice the values come from ("cap",
+    "cap_nearest", "cap_fallback", "budget", "linear", "alt_cap", "alt_cap_nearest",
+    "alt_cap_fallback", "alt_budget") or "config", and ``sha256`` the hash of ``{name:
+    [lr_factor, coef]}``."""
+    tcfg, design = sess.cfg.train, sess.cfg.design
     choice, path = (None, None) if sess.cfg.pilot is None else _read_choice(sess, require)
-    budget_role = None if choice is None else (choice.get("roles") or {}).get("budget")
-    resolved, arms, unchosen, cap_fallback = [], {}, [], []
+    roles = {} if choice is None else (choice.get("roles") or {})
+    calibration_run = bool(design.reference)
+    resolved, arms = [], {}
+    listed: dict[str, list[str]] = {key: [] for key in ("unchosen", "cap_fallback", "alt_cap_fallback", "cap_nearest",
+                                                         "alt_cap_nearest")}
     for spec in specs:
-        family = _family(spec)
-        entry = "config" if choice is None else (family if choice.get(family) is not None else "cap")
-        if choice is not None and choice.get(entry) is None:
+        family = _family(spec, design)
+        key = entry = None
+        if choice is not None:
+            key, entry = next(((k, e) for k, e in _entries(family, choice) if choice.get(k) is not None), (None, None))
+        if key is None:
             entry = "config"
-            unchosen.append(spec.name)
-        if entry == "config":
             factor = spec.lr_scale
             coef = None if family == "linear" else (tcfg.cap_coef if spec.cap_coef is None else spec.cap_coef)
+            if choice is not None:
+                listed["unchosen"].append(spec.name)
         else:
-            factor, coef = _setting(choice[entry], entry, path, with_coef=family != "linear")
-            if family == "budget" and entry == "cap" and budget_role:
-                entry = "cap_fallback"
-                cap_fallback.append(spec.name)
+            factor, coef = _setting(choice[key], key, path, with_coef=family != "linear")
+            exempt = calibration_run and family == "cap" and entry == "cap_nearest"
+            if entry in listed and not exempt:
+                listed[entry].append(spec.name)
         # the linear control has no hinge: its cap_coef stays what the config says (unused)
         resolved.append(dataclasses.replace(spec, lr_scale=factor, cap_coef=spec.cap_coef if family == "linear" else coef))
         arms[spec.name] = {"lr_factor": factor, "coef": coef, "entry": entry}
     digest = sha256_text(json.dumps({name: [a["lr_factor"], a["coef"]] for name, a in arms.items()}, sort_keys=True))
     settings = {"source": "config" if choice is None else "pilot_choice", "file": None if choice is None else str(path),
-                "gate": None if choice is None else choice.get("gate"), "arms": arms, "unchosen": unchosen,
-                "cap_fallback": cap_fallback, "budget_role": budget_role, "sha256": digest}
+                "gate": None if choice is None else choice.get("gate"), "arms": arms, **listed,
+                "budget_role": roles.get("budget"), "alt_budget_role": roles.get("alt_budget"),
+                "calibration_run": calibration_run, "sha256": digest}
     return resolved, settings
 
 
 def _refuse_failed_calibration(sess: Session, settings: dict) -> None:
     """An experiment with ``design.reference`` is the calibration run of docs/praeregistrierung.md,
-    section "Pilot und Kalibrierung": "Hält der Deckel im Pilot bei keiner Einstellung, ist die
-    Kalibrierung verfehlt" -- it is not run then (``gates.calibration_check`` fails it without
-    values).  So an arm of such an experiment without a chosen setting (``settings["unchosen"]``)
-    is a ``RuntimeError`` that no decision on the blockers lifts."""
+    section 10, "Kalibrierung": its Arm 1 runs with the chosen setting of its pilot or, when the
+    cap held at no setting, with the nearest one.  An arm of such an experiment for which the
+    pilot delivered neither (``settings["unchosen"]``: no setting of the grid has a known
+    nearness, e.g. every one diverged) has no setting to run with: ``RuntimeError``, which no
+    decision on the blockers lifts.  The calibration then stays pending ("Solange ... der Lauf von
+    Arm 1 fehlt, steht die Kalibrierung aus")."""
     if sess.cfg.design.reference and settings.get("unchosen"):
         raise RuntimeError(f"{sess.cfg.name} is a calibration run (design.reference), and its pilot "
-                           f"({settings['file']}) chose no setting for the arms {settings['unchosen']}: the cap holds at "
-                           "no setting, so the calibration has failed (docs/praeregistrierung.md, section \"Pilot und "
-                           "Kalibrierung\") and there is no calibration run, also not with --accept-pilot-blockers; its "
-                           "report (dauerfeuer report) records the failed calibration")
+                           f"({settings['file']}) chose no setting for the arms {settings['unchosen']} and has no "
+                           "nearest setting for them either (cap_nearest: no setting of the grid delivered a known "
+                           "nearness to holding the cap, docs/praeregistrierung.md, section 10, rule 4): Arm 1 has no "
+                           "setting to run with, also not with --accept-pilot-blockers, so the calibration stays "
+                           "pending (section 10, \"Kalibrierung\"); its report (dauerfeuer report) records it")
 
 
 def _accepted_blockers(settings: dict, accept_blockers: bool) -> list[str]:
     """What stands in the way of training that this run goes ahead with: the blockers of a
-    pilot's gate that is not clear and, for arms without a chosen setting
-    (``settings["unchosen"]``), a line naming them, and for budget arms that fall back to the
-    cap setting although the pilot had a budget arm (``settings["cap_fallback"]``), a line naming
-    them; [] for a clear gate with every arm chosen (or no pilot).  Anything else is refused
+    pilot's gate that is not clear (in a calibration run without :data:`NO_CAP_BLOCKER`, see
+    :func:`resolve_settings`) and one line for each kind of arm that trains without a chosen
+    setting of its own family, naming the arms (:func:`resolve_settings`): the config's base
+    values, the cap arm's setting (budget arms; the alternative cap arm's for the alternative
+    budget arm), a nearest setting (cap family; alternative cap family); [] for a clear gate with
+    every arm on its own chosen setting (or no pilot).  Anything else is refused
     (``RuntimeError`` listing it) unless ``accept_blockers`` (docs/praeregistrierung.md, section
-    "Pilot und Kalibrierung", rules 5 and 6: the main grid does not start without a decision on
-    the blockers)."""
+    10, rules 5 and 6: the main grid does not start without a decision on the blockers)."""
     gate = settings.get("gate")
     blockers = [] if gate is None or gate.get("clear") is True else list(gate.get("blockers") or ["(none listed)"])
+    if settings.get("calibration_run"):
+        blockers = [b for b in blockers if b != NO_CAP_BLOCKER]
     if settings.get("unchosen"):
         blockers.append(f"no setting chosen by the pilot for the arms {settings['unchosen']}: they train with the "
                         "config's base values")
@@ -542,6 +613,18 @@ def _accepted_blockers(settings: dict, accept_blockers: bool) -> list[str]:
         blockers.append(f"no budget setting chosen by the pilot (its budget arm {settings.get('budget_role')} held at "
                         f"no setting): the budget arms {settings['cap_fallback']} train with the cap arm's setting, "
                         "which the pilot did not try on a budget arm")
+    if settings.get("alt_cap_fallback"):
+        blockers.append(f"no budget setting of the alternative cap chosen by the pilot (its budget arm "
+                        f"{settings.get('alt_budget_role')} held at no setting): the arms "
+                        f"{settings['alt_cap_fallback']} train with the setting of the alternative cap arm, which the "
+                        "pilot did not try on a budget arm")
+    if settings.get("cap_nearest"):
+        blockers.append(f"no cap setting held in the pilot: the arms {settings['cap_nearest']} train with the nearest "
+                        "setting (cap_nearest, docs/praeregistrierung.md, section 10, rule 4), at which the cap did "
+                        "not hold")
+    if settings.get("alt_cap_nearest"):
+        blockers.append(f"no setting of the alternative cap held in the pilot: the arms {settings['alt_cap_nearest']} "
+                        "train with its nearest setting (alt_cap_nearest), at which that cap did not hold")
     if not blockers:
         return []
     if not accept_blockers:
@@ -594,6 +677,79 @@ def _accepted_calibration(cfg: ExperimentCfg, out_root: str | Path, accept_calib
     if blockers:
         log(f"WARNING training although the calibration has not passed (accepted): {blockers}")
     return blockers
+
+
+def calibration_pin_path(paths: RunPaths) -> Path:
+    """``<run>/calibration_pin.json`` (:data:`CALIBRATION_PIN_FILE`): the calibration a main grid
+    started with, recorded by :func:`_pin_calibration`."""
+    return paths.root / CALIBRATION_PIN_FILE
+
+
+def _training_products(sess: Session) -> list[str]:
+    """The training products of ``sess`` on disk, relative to its run directory: checkpoints and
+    training logs of every seed of the config and every phase, weight and meta files of every
+    seed and arm of the config -- what the first training step leaves behind (``basis.pt``,
+    fitted before it, is not among them)."""
+    cfg, paths = sess.cfg, sess.paths
+    files = [path for seed in cfg.seeds for path in (
+        [paths.train_ckpt(seed, phase) for phase in PHASES] + [paths.train_log(seed, phase) for phase in PHASES]
+        + [where(seed, spec.name) for spec in cfg.arms for where in (paths.weights, paths.arm_meta)])]
+    return [str(path.relative_to(paths.root)) for path in files if path.exists()]
+
+
+def _pin_calibration(sess: Session) -> str | None:
+    """The fingerprint of the calibration that counts for the main grid ``sess`` (a config with
+    ``design.calibration``), docs/praeregistrierung.md, section 10: "Für die Messkette zählt der
+    letzte Kalibrierungslauf, dessen Bericht vor dem ersten Trainingsschritt des Hauptrasters
+    vorliegt" -- a report written after that step is not it.
+
+    :func:`run_training` calls this before the first phase it trains.  The first such call of
+    the main grid reads the fingerprint (``pins.read_calibration_fingerprint``, None while there
+    is no report) and records it, before any training step, in :func:`calibration_pin_path`:
+    ``{**sess.stamp(), "calibration": the experiment design.calibration names, "report": the path
+    of its report/calibration.json, "calibration_sha256": the fingerprint or null}``.  Every later
+    call returns the recorded value and never rewrites the file, also with ``force`` and after the
+    report changed; then a WARNING names both fingerprints (the collector, which compares the
+    value every ``meta.json`` records with the report it reads, finds the calibration missing
+    from the measuring chain).  ``RuntimeError`` for a pin that cannot be read, that names
+    another experiment or calibration or whose ``calibration_sha256`` is neither null nor a
+    SHA-256, and for a missing pin while the main grid already has training products
+    (:func:`_training_products`): the calibration found before its first step is then unknown
+    (restore the file, or move the products away and start the main grid anew)."""
+    cfg, paths = sess.cfg, sess.paths
+    name = cfg.design.calibration
+    path = calibration_pin_path(paths)
+    current = read_calibration_fingerprint(paths.out_root, name)
+    if not path.exists():
+        started = _training_products(sess)
+        if not started:
+            write_json(path, {**sess.stamp(), "calibration": name,
+                              "report": str(calibration_report_path(paths.out_root, name)),
+                              "calibration_sha256": current})
+            log(f"calibration {name}: the main grid {cfg.name} starts with the report fingerprint "
+                f"{current or 'none (no report)'}, recorded in {path} (docs/praeregistrierung.md, section 10)")
+            return current
+        if not path.exists():  # (and not recorded in the meantime by the process of another seed)
+            raise RuntimeError(
+                f"{path} is missing, but the main grid {cfg.name} has trained already ({', '.join(started[:4])}"
+                f"{', ...' if len(started) > 4 else ''}): the calibration whose report existed before its first "
+                "training step (docs/praeregistrierung.md, section 10) is not known here. Restore the file, or move "
+                "the training products away and start the main grid anew")
+    try:
+        doc = read_json(path)
+    except (OSError, ValueError) as err:
+        raise RuntimeError(f"cannot read the calibration pin {path}: {err}") from err
+    pinned = doc.get("calibration_sha256", "") if isinstance(doc, dict) else ""
+    if (not isinstance(doc, dict) or doc.get("experiment") != cfg.name or doc.get("calibration") != name
+            or not (pinned is None or (isinstance(pinned, str) and re.fullmatch(r"[0-9a-f]{64}", pinned)))):
+        raise RuntimeError(f"{path} is not the calibration pin of the main grid {cfg.name}: it must name the "
+                           f"experiment {cfg.name}, the calibration {name} and a calibration_sha256 that is null or a "
+                           "SHA-256")
+    if pinned != current:
+        log(f"WARNING calibration {name}: its report now has the fingerprint {current or 'none (no report)'}, the "
+            f"main grid started with {pinned or 'none (no report)'} ({path}); every meta.json records the latter, "
+            "and the calibration is missing from the measuring chain (docs/praeregistrierung.md, section 10)")
+    return pinned
 
 
 # ---------------------------------------------------------------------------- identity of products
@@ -1097,22 +1253,48 @@ def _weights_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-DIVERGED_SOURCE = "diverged"  # stands for the weights of a budget source that diverged (no weight file)
+# What stands in the record of budget-source hashes for a source that did not run (it has no weights
+# to pair with): the key its meta.json records it under (``session.NOT_RUN_KEYS``).  Neither is a
+# SHA-256, so no weights ever equal them.
+DIVERGED_SOURCE = "diverged"
+NOT_TRAINED_SOURCE = "not_trained"
+NOT_RUN_SOURCES = {DIVERGED_SOURCE: "diverged", NOT_TRAINED_SOURCE: "not trained"}  # marker -> word of the reason
 
 
-def _source_hashes(sess: Session, seed: int, internal_only: bool = False,
-                   diverged: set[str] | frozenset[str] = frozenset()) -> dict[str, str]:
+def _source_state(sess: Session, seed: int, source: str) -> tuple[str, dict] | None:
+    """``session.arm_not_run`` of a budget source of ``seed`` (an arm of this experiment, or
+    ``"<experiment>:<arm>"`` of another one under the same output root): whether its
+    ``meta.json`` records ``diverged`` or ``not_trained``."""
+    experiment, arm = budget_source(source)
+    paths = sess.paths if experiment is None else RunPaths.make(sess.paths.out_root, experiment)
+    return arm_not_run(paths, seed, arm)
+
+
+def _source_hashes(sess: Session, seed: int, internal_only: bool = False) -> dict[str, str]:
     """:func:`_weights_sha256` of every budget source of the budget arms planned for ``seed``
-    (``internal_only``: only the sources that are arms of this experiment), and
-    ``DIVERGED_SOURCE`` for a source in ``diverged`` (it has no weights to pair with);
-    ``FileNotFoundError`` naming the other sources whose weight file is missing."""
+    (``internal_only``: only the sources that are arms of this experiment); for a source that did
+    not run (:func:`_source_state`) instead the key its ``meta.json`` records it under,
+    ``DIVERGED_SOURCE`` or ``NOT_TRAINED_SOURCE`` (it has no weights to pair with).
+    ``FileNotFoundError`` naming the other sources whose weight file is missing (a source that
+    was never trained: training stops rather than leave its budget arms out)."""
     sources = [s for s in _budget_sources(sess.cfg, seed) if not internal_only or budget_source(s)[0] is None]
+    state = {s: _source_state(sess, seed, s) for s in sources}
     missing = [f"{s} ({_source_weights(sess, seed, s)})" for s in sources
-               if s not in diverged and not _source_weights(sess, seed, s).exists()]
+               if state[s] is None and not _source_weights(sess, seed, s).exists()]
     if missing:
         raise FileNotFoundError(f"seed {seed}: phase 2 needs the trained weights of its budget sources {missing}: train "
                                 "phase 1 first (an external source \"<experiment>:<arm>\": train that experiment first)")
-    return {s: DIVERGED_SOURCE if s in diverged else _weights_sha256(_source_weights(sess, seed, s)) for s in sources}
+    return {s: state[s][0] if state[s] is not None else _weights_sha256(_source_weights(sess, seed, s))
+            for s in sources}
+
+
+def _unrunnable(specs: list[ArmSpec], hashes: dict[str, str]) -> dict[str, str]:
+    """The budget arms among ``specs`` whose budget source did not run (its entry in ``hashes``,
+    :func:`_source_hashes`, is ``DIVERGED_SOURCE`` or ``NOT_TRAINED_SOURCE``), with the reason
+    their ``meta.json`` records: "budget source <source> diverged" / "budget source <source> not
+    trained" (docs/praeregistrierung.md, section 12: such an arm is not trained and has not run)."""
+    return {s.name: f"budget source {s.budget_from} {NOT_RUN_SOURCES[hashes[s.budget_from]]}" for s in specs
+            if s.budget_from is not None and hashes.get(s.budget_from) in NOT_RUN_SOURCES}
 
 
 def _read_checkpoint(path: Path, device: torch.device) -> dict:
@@ -1177,17 +1359,18 @@ def _remove_phase2_products(sess: Session, seed: int) -> list[str]:
 
 def _measure_budgets(sess: Session, seed: int, hashes: dict[str, str], ident: dict) -> dict:
     """Content of ``budgets.json``: the stamp, the run identity ``ident``, ``seed``,
-    ``weights_sha256`` (= ``hashes``), ``n_tokens``, ``matmul_tf32`` (TF32 allowed during the
-    measurement) and per budget source (the keys of ``hashes``) ``{side: {"rate_head": [H],
-    "rate_mean": x}}`` measured on ``pool.stream_val`` with its folded weights."""
-    sources = list(hashes)
+    ``weights_sha256`` (= ``hashes``, also for the sources that did not run), ``n_tokens``,
+    ``matmul_tf32`` (TF32 allowed during the measurement; both None when no source ran) and per
+    budget source that ran (the keys of ``hashes`` with a weights hash) ``{side: {"rate_head":
+    [H], "rate_mean": x}}`` measured on ``pool.stream_val`` with its folded weights."""
+    sources = [name for name, value in hashes.items() if value not in NOT_RUN_SOURCES]
     folded = {}
     for name in sources:
         folded[name] = load_folded(str(_source_weights(sess, seed, name)), sess.device)[0]
         if folded[name].activation != "relu":
             raise ValueError(f"budget source {name} has no firing rates (activation {folded[name].activation})")
-    measured = _stream_val_pass(sess, folded, fidelity=False)
-    first = measured[sources[0]]
+    measured = _stream_val_pass(sess, folded, fidelity=False) if sources else {}
+    first = measured[sources[0]] if sources else {"n_tokens": None, "matmul_tf32": None}
     data: dict[str, Any] = {**sess.stamp(), **ident, "seed": seed, "weights_sha256": hashes,
                             "n_tokens": first["n_tokens"], "matmul_tf32": first["matmul_tf32"]}
     for name in sources:
@@ -1199,12 +1382,16 @@ def _measure_budgets(sess: Session, seed: int, hashes: dict[str, str], ident: di
 def _check_recorded_targets(sess: Session, seed: int, data: dict) -> list[str]:
     """``RuntimeError`` unless every planned budget arm with a meta file was trained against
     the budgets in ``data`` (recorded ``budget.<side>.target`` equal to the float32
-    ``rate_head`` of its source within ``BUDGET_RECHECK_TOL``); returns the names of the arms
+    ``rate_head`` of its source within ``BUDGET_RECHECK_TOL``); an arm that was not trained (its
+    budget source did not run) has no target and is not checked.  Returns the names of the arms
     checked."""
     checked = []
     for spec in sess.cfg.arms_in_phase(2):
         meta_path = sess.paths.arm_meta(seed, spec.name)
         if not sess.cfg.planned(seed, spec.name) or not meta_path.exists():
+            continue
+        state = arm_not_run(sess.paths, seed, spec.name)
+        if state is not None and state[0] == "not_trained":
             continue
         checked.append(spec.name)
         recorded = read_json(meta_path)["budget"]
@@ -1222,8 +1409,10 @@ def _check_recorded_targets(sess: Session, seed: int, data: dict) -> list[str]:
 def _prepare_budgets(sess: Session, seed: int, force: bool, ident: dict
                      ) -> tuple[dict[str, dict[str, torch.Tensor]], dict[str, str]]:
     """Budgets of phase 2 and the weights they belong to: ``(budgets, hashes)`` with
-    ``budgets`` source -> side -> float32 ``[H]`` on the session's device and ``hashes``
-    source -> :func:`_weights_sha256` of its weight file.
+    ``budgets`` source -> side -> float32 ``[H]`` on the session's device (for the sources that
+    ran) and ``hashes`` source -> :func:`_weights_sha256` of its weight file, or the marker of a
+    source that did not run (:func:`_source_hashes`; its budget arms are not trained,
+    :func:`_unrunnable`).
 
     For every budget source of the budget arms planned for ``seed`` (an arm of this experiment,
     or ``"<experiment>:<arm>"`` of another one, :func:`_source_weights`) the budget is the mean
@@ -1232,8 +1421,8 @@ def _prepare_budgets(sess: Session, seed: int, force: bool, ident: dict
     fraction of tokens on which the neuron fires, ``rate_mean`` = mean over all neurons of the
     side (:func:`_measure_budgets`, stored in ``paths.budgets(seed)``).
 
-    Needs a finished phase 1 (done marker) and the weight file of every source; otherwise
-    ``FileNotFoundError`` before anything is touched.  Then:
+    Needs a finished phase 1 (done marker) and the weight file of every source that ran;
+    otherwise ``FileNotFoundError`` before anything is touched.  Then:
 
     * ``force``, or phase-2 products made against other source weights
       (:func:`_stale_phase2`): every phase-2 product is removed, the budgets are measured;
@@ -1264,23 +1453,27 @@ def _prepare_budgets(sess: Session, seed: int, force: bool, ident: dict
         write_json(path, data)
     data = read_json(path)
     budgets = {name: {side: torch.tensor(data[name][side]["rate_head"], dtype=torch.float32, device=sess.device)
-                      for side in SIDES} for name in hashes}
+                      for side in SIDES} for name, value in hashes.items() if value not in NOT_RUN_SOURCES}
     return budgets, hashes
 
 
 # ---------------------------------------------------------------------------- checkpoints
 def _save_checkpoint(sess: Session, seed: int, phase: int, arm_steps: dict[str, int], arms: list[_Arm],
-                     wall_seconds: float, ident: dict, links: dict[str, str] | None) -> None:
-    """``{"step", "arm_steps", "seed", "phase", **ident, "budget_sources_sha256",
+                     wall_seconds: float, ident: dict, links: dict[str, str] | None,
+                     diverged: dict[str, dict]) -> None:
+    """``{"step", "arm_steps", "diverged", "seed", "phase", **ident, "budget_sources_sha256",
     "wall_seconds", "arms": {name: {"model", "opt"}}}`` with ``ident`` the run identity
     (:func:`_run_identity`) -- plain tensors, numbers, strings and None only (readable with
-    ``weights_only``).  ``arm_steps``: the next step of every arm (smaller than the others' for
-    an arm that diverged); ``step``: the smallest of them.  ``budget_sources_sha256`` is the
-    :func:`_source_hashes` phase 2 trains against (None in phase 1)."""
+    ``weights_only``).  ``arm_steps``: the next step of every arm (for an arm that diverged, the
+    step at which it did); ``step``: the smallest of them; ``diverged``: ``{arm: {"step",
+    "error"}}`` of the arms that diverged (never trained again).  ``budget_sources_sha256`` is
+    the :func:`_source_hashes` phase 2 trains against (None in phase 1)."""
     names = [arm.spec.name for arm in arms]
-    if sorted(arm_steps) != sorted(names):
-        raise RuntimeError(f"checkpoint of seed {seed} phase {phase}: steps of {sorted(arm_steps)} for arms {names}")
+    if sorted(arm_steps) != sorted(names) or not set(diverged) <= set(names):
+        raise RuntimeError(f"checkpoint of seed {seed} phase {phase}: steps of {sorted(arm_steps)} and divergences "
+                           f"of {sorted(diverged)} for arms {names}")
     state = {"step": min(arm_steps.values()), "arm_steps": {name: int(arm_steps[name]) for name in names},
+             "diverged": {name: {"step": int(d["step"]), "error": str(d["error"])} for name, d in diverged.items()},
              "seed": seed, "phase": phase, **ident, "budget_sources_sha256": links, "wall_seconds": wall_seconds,
              "arms": {arm.spec.name: {"model": dict(arm.student.state_dict()), "opt": arm.opt.state_dict()}
                       for arm in arms}}
@@ -1288,54 +1481,96 @@ def _save_checkpoint(sess: Session, seed: int, phase: int, arm_steps: dict[str, 
 
 
 def _restore_checkpoint(sess: Session, seed: int, phase: int, arms: list[_Arm], total: int, ident: dict,
-                        links: dict[str, str] | None) -> tuple[dict[str, int], float]:
-    """Load the checkpoint of this phase into the arms; returns ``(arm_steps, wall_seconds)``
-    with ``arm_steps`` the next step of every arm, all 0 (and 0.0) if there is none or it
-    belongs to another config.  ``RuntimeError`` for a checkpoint of the same config and other
-    inputs (another token pool, student format or settings: the fields are named), or one that
-    does not fit seed, phase, arms, step count or budget-source weights (``links``)."""
+                        links: dict[str, str] | None) -> tuple[dict[str, int], float, dict[str, dict]]:
+    """Load the checkpoint of this phase into the arms; returns ``(arm_steps, wall_seconds,
+    diverged)`` with ``arm_steps`` the next step of every arm and ``diverged`` the arms that
+    diverged (``{arm: {"step", "error"}}``, their step in ``arm_steps``) -- all 0, 0.0 and none
+    if there is no checkpoint or it belongs to another config.  ``RuntimeError`` for a
+    checkpoint of the same config and other inputs (another token pool, student format or
+    settings: the fields are named), or one that does not fit seed, phase, arms, step count,
+    divergences or budget-source weights (``links``), and for a checkpoint written before
+    divergences were recorded whose arms stand at different steps: there an arm diverged, and
+    continuing would train it again (docs/praeregistrierung.md, section 12)."""
     names = [arm.spec.name for arm in arms]
     path = sess.paths.train_ckpt(seed, phase)
     if not path.exists():
-        return dict.fromkeys(names, 0), 0.0
+        return dict.fromkeys(names, 0), 0.0, {}
     ckpt = _read_checkpoint(path, sess.device)
     if ckpt.get("config_sha256") != ident["config_sha256"]:
         log(f"seed {seed} phase {phase}: checkpoint of another config ignored, starting at step 0")
-        return dict.fromkeys(names, 0), 0.0
+        return dict.fromkeys(names, 0), 0.0, {}
     fields = _differing(ckpt, ident)
     if fields:
         raise RuntimeError(f"checkpoint {path} was written for other inputs ({', '.join(fields)} differ); "
                            "delete it or rerun with force=True")
-    step, arm_steps = ckpt.get("step"), ckpt.get("arm_steps")
+    step, arm_steps, diverged = ckpt.get("step"), ckpt.get("arm_steps"), ckpt.get("diverged", {})
     steps_fit = (isinstance(arm_steps, dict) and sorted(arm_steps) == sorted(names)
                  and all(isinstance(v, int) and 0 <= v <= total for v in arm_steps.values())
                  and step == min(arm_steps.values()))
+    if steps_fit and "diverged" not in ckpt and len(set(arm_steps.values())) > 1:
+        raise RuntimeError(f"checkpoint {path} was written before divergences were recorded, and its arms stand at "
+                           f"different steps ({arm_steps}): an arm diverged there, and a diverged arm is not trained "
+                           "again (docs/praeregistrierung.md, section 12); rerun with force=True")
+    diverged_fit = steps_fit and isinstance(diverged, dict) and all(
+        name in arm_steps and isinstance(d, dict) and d.get("step") == arm_steps[name]
+        and isinstance(d.get("error"), str) for name, d in diverged.items())
     if (ckpt.get("seed") != seed or ckpt.get("phase") != phase or sorted(ckpt.get("arms", {})) != sorted(names)
-            or not steps_fit or ckpt.get("budget_sources_sha256") != links):
+            or not steps_fit or not diverged_fit or ckpt.get("budget_sources_sha256") != links):
         raise RuntimeError(f"checkpoint {path} does not fit seed {seed}, phase {phase}, arms {names}, "
                            f"{total} steps, budget sources {links}; delete it or rerun with force=True")
     for arm in arms:
         entry = ckpt["arms"][arm.spec.name]
         arm.student.load_state_dict(entry["model"])
         arm.opt.load_state_dict(entry["opt"])
-    return {name: int(arm_steps[name]) for name in names}, float(ckpt["wall_seconds"])
+    return ({name: int(arm_steps[name]) for name in names}, float(ckpt["wall_seconds"]),
+            {name: {"step": int(d["step"]), "error": d["error"]} for name, d in diverged.items()})
 
 
 # ---------------------------------------------------------------------------- one phase
-def _phase_outputs(sess: Session, seed: int, phase: int, specs: list[ArmSpec]) -> list[Path]:
+def _phase_outputs(sess: Session, seed: int, phase: int, specs: list[ArmSpec], not_run: set[str]) -> list[Path]:
     """Files a finished phase must have besides its done marker (``specs``: the arms planned
-    for the seed)."""
+    for the seed; ``not_run``: those of them that did not run, which have no weight file)."""
     paths = sess.paths
-    outputs = [p for s in specs for p in (paths.weights(seed, s.name), paths.arm_meta(seed, s.name))]
+    outputs = [p for s in specs for p in ([] if s.name in not_run else [paths.weights(seed, s.name)])
+               + [paths.arm_meta(seed, s.name)]]
     return outputs + ([paths.budgets(seed)] if phase == 2 and specs else [])
+
+
+def _arm_results(paths: RunPaths, seed: int, name: str) -> list[Path]:
+    """The result files the later stages make from the weights of an arm: evaluation
+    (``eval/<arm>.json|.npz``), decomposition (``decompose/<arm>.json|.npz``) and pair check
+    (``paircheck/<arm>.json``) of the seed."""
+    return [paths.eval_json(seed, name), paths.eval_npz(seed, name), paths.decompose_json(seed, name),
+            paths.decompose_npz(seed, name), paths.paircheck_json(seed, name)]
+
+
+def _remove_not_run(paths: RunPaths, seed: int, name: str) -> list[str]:
+    """Delete the weight file and the results (:func:`_arm_results`) of an arm that did not run,
+    left from an earlier run of it: they are not the result of this training.  Returns the
+    deleted files relative to the seed directory."""
+    removed = []
+    for path in [paths.weights(seed, name), *_arm_results(paths, seed, name)]:
+        if path.exists():
+            path.unlink()
+            removed.append(str(path.relative_to(paths.seed_dir(seed))))
+    return removed
+
+
+def _marked_not_run(done: dict) -> set[str]:
+    """The arms a done marker lists as not run: under ``diverged`` and ``not_trained``."""
+    return {name for key in ("diverged", "not_trained") for name in (done.get(key) or {})}
 
 
 def _phase_complete(sess: Session, seed: int, phase: int, specs: list[ArmSpec]) -> bool:
     """Done marker and every output of the phase exist (``specs``: the arms planned for the
-    seed).  (That they were made from this session's inputs and, in phase 2, against the
-    budget-source weights on disk is established before: :func:`_foreign_products`,
-    :func:`_prepare_budgets`.)"""
-    return sess.paths.train_done(seed, phase).exists() and all(p.exists() for p in _phase_outputs(sess, seed, phase, specs))
+    seed; no weight file for an arm the done marker lists as not run, :func:`_marked_not_run`).
+    (That they were made from this session's inputs and, in phase 2, against the budget-source
+    weights on disk is established before: :func:`_foreign_products`, :func:`_prepare_budgets`.)"""
+    done = sess.paths.train_done(seed, phase)
+    if not done.exists():
+        return False
+    not_run = _marked_not_run(read_json(done))
+    return all(p.exists() for p in _phase_outputs(sess, seed, phase, specs, not_run))
 
 
 def _holds(path: Path, folded: FoldedQK, metadata: dict) -> bool:
@@ -1365,21 +1600,34 @@ def _arm_settings(settings: dict, name: str, blockers: list[str]) -> dict:
             "file": settings["file"], "blockers_accepted": list(blockers)}
 
 
-def _finalize_phase(sess: Session, seed: int, phase: int, arms: list[_Arm], steps: int, wall_seconds: float,
-                    links: dict[str, str] | None, ident: dict, settings: dict, blockers: list[str],
-                    diverged: dict[str, dict]) -> None:
+def _finalize_phase(sess: Session, seed: int, phase: int, specs: list[ArmSpec], arms: list[_Arm], steps: int,
+                    wall_seconds: float, links: dict[str, str] | None, ident: dict, settings: dict,
+                    blockers: list[str], diverged: dict[str, dict], not_trained: dict[str, str],
+                    extra: dict) -> None:
     """Held-out numbers, folded weights, meta files and the done marker of a trained phase.
 
+    ``specs``: the (resolved) arms planned for the seed in this phase, in config order;
+    ``arms``: those that were trained (all but ``not_trained``); ``extra``: entries every
+    ``meta.json`` gets besides (``calibration_sha256`` of the main grid: its pinned calibration,
+    :func:`_pin_calibration`).
     A weight file that already holds exactly these tensors and metadata is left untouched.
     After phase 1, the phase-2 products made against other weights of a budget source of this
-    experiment than the ones just written are removed (:func:`_stale_phase2`).
+    experiment than the ones just written -- or against weights of a source that has just
+    diverged -- are removed (:func:`_stale_phase2`).
 
-    ``diverged`` (``{arm: {"step", "error"}}``, see :class:`TrainingDiverged`): these arms get no
-    held-out pass and no weight file (one left from an earlier run is deleted: it is not the
-    result of this training); their ``meta.json`` records ``diverged`` and the steps they took,
-    with the held-out numbers NaN and ``heldout_rates`` and ``constraint`` null.  The phase
-    then gets no done marker, and a phase-2 product made against the weights of a diverged
-    budget source counts as stale."""
+    ``diverged`` (``{arm: {"step", "error"}}``): these arms get no held-out pass and no weight
+    file (one left from an earlier run is deleted, with the evaluation, decomposition and pair
+    check made from it, :func:`_remove_not_run`: they are not the result of this training); their
+    ``meta.json`` records ``diverged`` and the steps they took, with the held-out numbers NaN and
+    ``heldout_rates`` and ``constraint`` null.  ``not_trained`` (``{arm: reason}``, budget arms
+    whose budget source did not run, :func:`_unrunnable`): the same, with ``not_trained:
+    {"reason"}``, no step, no student (``n_parameters``, ``init`` and ``lr`` null) and the
+    budget-source marker in ``budget.source_weights_sha256``.  ``steps``: the steps of the arms
+    that finished (the phase's step count); when every arm diverged, the most steps one of them
+    took.  The done marker ``{**stamp, seed, phase, arms (every planned arm), steps, tokens_seen
+    (``steps`` times the tokens of a step), wall_seconds, diverged, not_trained ({arm:
+    {"reason"}})}`` is written in every case: the phase is finished, and an arm that did not run
+    is never trained again (docs/praeregistrierung.md, section 12)."""
     _, adapter, pool = _parts(sess)
     cfg, paths = sess.cfg, sess.paths
     tcfg = cfg.train
@@ -1393,7 +1641,10 @@ def _finalize_phase(sess: Session, seed: int, phase: int, arms: list[_Arm], step
         last[record["arm"]] = record
     stamp = {**sess.stamp(), **ident}
     dense_threshold = cfg.eval.dense_primary
-    kept, removed_weights = [], []
+    not_run_numbers = {"heldout_matmul_tf32": None, "heldout_n_tokens": 0, "heldout_pattern_kl": math.nan,
+                       "heldout_output_nmse": math.nan, "heldout_loss": math.nan, "heldout_rates": None,
+                       "constraint": None, "dense_threshold": dense_threshold, "cap_tolerance": CAP_TOLERANCE}
+    kept, removed = [], []
     for arm in arms:
         spec, name = arm.spec, arm.spec.name
         arm_steps = diverged[name]["step"] if name in diverged else steps
@@ -1411,7 +1662,7 @@ def _finalize_phase(sess: Session, seed: int, phase: int, arms: list[_Arm], step
                                 "start": arm.budget_start[side].double().tolist()} for side in SIDES}}
         meta = {
             **stamp, "seed": seed, "arm": name, "phase": phase, "arm_spec": dataclasses.asdict(spec),
-            "settings": _arm_settings(settings, name, blockers),
+            "settings": _arm_settings(settings, name, blockers), **extra,
             "steps": arm_steps, "tokens_seen": tokens_seen, "n_parameters": arm.student.n_parameters(),
             "init": arm.init_diag, "optimizer": tcfg.optimizer,
             "lr": {group["name"]: group["initial_lr"] for group in arm.opt.param_groups},
@@ -1421,13 +1672,9 @@ def _finalize_phase(sess: Session, seed: int, phase: int, arms: list[_Arm], step
             "matmul_tf32": sess.device.type == "cuda",
         }
         if name in diverged:
-            meta.update({"diverged": dict(diverged[name]), "heldout_matmul_tf32": None, "heldout_n_tokens": 0,
-                         "heldout_pattern_kl": math.nan, "heldout_output_nmse": math.nan, "heldout_loss": math.nan,
-                         "heldout_rates": None, "constraint": None, "dense_threshold": dense_threshold,
-                         "cap_tolerance": CAP_TOLERANCE, "last_log": last_record, "wall_seconds": wall_seconds})
-            if paths.weights(seed, name).exists():
-                paths.weights(seed, name).unlink()
-                removed_weights.append(name)
+            meta.update({"diverged": dict(diverged[name]), **not_run_numbers, "last_log": last_record,
+                         "wall_seconds": wall_seconds})
+            removed += _remove_not_run(paths, seed, name)
             write_json(paths.arm_meta(seed, name), meta)
             continue
         h = held[name]
@@ -1453,53 +1700,88 @@ def _finalize_phase(sess: Session, seed: int, phase: int, arms: list[_Arm], step
         else:
             save_folded(str(paths.weights(seed, name)), folded[name], metadata)
         write_json(paths.arm_meta(seed, name), meta)
+    for spec in specs:
+        if spec.name not in not_trained:
+            continue
+        name = spec.name
+        meta = {
+            **stamp, "seed": seed, "arm": name, "phase": phase, "arm_spec": dataclasses.asdict(spec),
+            "settings": _arm_settings(settings, name, blockers), **extra,
+            "steps": 0, "tokens_seen": 0, "n_parameters": None, "init": None, "optimizer": tcfg.optimizer, "lr": None,
+            "sparsity": "budget", "cap_coef": tcfg.cap_coef if spec.cap_coef is None else spec.cap_coef,
+            "budget": {"source": spec.budget_from, "source_weights_sha256": links[spec.budget_from],
+                       "ramp_frac": spec.budget_ramp_frac, "mode": spec.budget_mode},
+            "prefix_autocast": None, "matmul_tf32": None,
+            "not_trained": {"reason": not_trained[name]}, **not_run_numbers, "last_log": None, "wall_seconds": 0.0,
+        }
+        removed += _remove_not_run(paths, seed, name)
+        write_json(paths.arm_meta(seed, name), meta)
     if kept:
         log(f"seed {seed} phase {phase}: weight files of {kept} already held these weights; left untouched")
-    if removed_weights:
-        log(f"seed {seed} phase {phase}: removed the weight files of the diverged arms {removed_weights} "
-            "(left from an earlier run)")
+    if removed:
+        log(f"seed {seed} phase {phase}: removed the weights and results of the arms that did not run, left from an "
+            f"earlier run of them: {removed}")
+    if diverged or not_trained:
+        log(f"seed {seed} phase {phase}: WARNING arms that did not run (docs/praeregistrierung.md, section 12; never "
+            f"trained again): diverged {list(diverged)}, not trained {list(not_trained)}")
     if phase == 1 and any(cfg.planned(seed, s.name) for s in cfg.arms_in_phase(2)):
-        internal = _source_hashes(sess, seed, internal_only=True, diverged=set(diverged))
+        internal = _source_hashes(sess, seed, internal_only=True)
         stale = _stale_phase2(sess, seed, internal, complete=False) if internal else []
         if stale:
             removed = _remove_phase2_products(sess, seed)
             log(f"seed {seed}: phase-1 weights changed ({stale} made against other weights), "
                 f"removed the phase-2 products {removed}")
-    if diverged:
-        return
     write_json(paths.train_done(seed, phase), {
-        **stamp, "seed": seed, "phase": phase, "arms": [arm.spec.name for arm in arms], "steps": steps,
-        "tokens_seen": steps * tcfg.batch_seqs * pool.seq_len, "wall_seconds": wall_seconds})
+        **stamp, "seed": seed, "phase": phase, "arms": [spec.name for spec in specs], "steps": steps,
+        "tokens_seen": steps * tcfg.batch_seqs * pool.seq_len, "wall_seconds": wall_seconds,
+        "diverged": {name: dict(d) for name, d in diverged.items()},
+        "not_trained": {name: {"reason": reason} for name, reason in not_trained.items()}})
 
 
-def _train_phase(sess: Session, seed: int, phase: int, specs: list[ArmSpec], x_calib: torch.Tensor,
-                 basis: Basis, budgets: dict[str, dict[str, torch.Tensor]] | None, links: dict[str, str] | None,
-                 force: bool, stop_after: int | None, ident: dict, settings: dict, blockers: list[str]) -> None:
+def _train_phase(sess: Session, seed: int, phase: int, specs: list[ArmSpec], not_trained: dict[str, str],
+                 shared: tuple[torch.Tensor, Basis] | None, budgets: dict[str, dict[str, torch.Tensor]] | None,
+                 links: dict[str, str] | None, force: bool, stop_after: int | None, ident: dict, settings: dict,
+                 blockers: list[str], extra: dict) -> dict[str, dict]:
     """Train (or finish training) the given (resolved, planned) arms of one phase of one seed;
-    see the module docstring.  ``budgets`` and ``links`` are those of :func:`_prepare_budgets`
-    (phase 2) or None; ``ident`` the run identity (:func:`_run_identity`)."""
+    see the module docstring.  ``specs``: every arm planned for the seed in this phase;
+    ``not_trained``: those of them not to be trained (:func:`_unrunnable`); ``shared``: the
+    calibration inputs and the ICA basis of the seed (None when there is no arm to train);
+    ``budgets`` and ``links`` are those of :func:`_prepare_budgets` (phase 2) or None; ``ident``
+    the run identity (:func:`_run_identity`); ``extra`` what every ``meta.json`` gets besides.
+    Returns the arms that diverged, ``{arm: {"step", "error"}}`` (also those of a checkpoint the
+    phase continued from); they are finalised as not run (:func:`_finalize_phase`), never
+    trained again, and nothing is raised for them."""
     model, adapter, pool = _parts(sess)
     cfg, paths = sess.cfg, sess.paths
     tcfg = cfg.train
     total = total_steps(sess)
     if force:
         paths.train_ckpt(seed, phase).unlink(missing_ok=True)
+    trainable = [s for s in specs if s.name not in not_trained]
+    if not trainable:  # every arm of the phase waits for a budget source that did not run
+        paths.train_done(seed, phase).unlink(missing_ok=True)
+        _finalize_phase(sess, seed, phase, specs, [], 0, 0.0, links, ident, settings, blockers, {}, not_trained, extra)
+        return {}
     was_finished = not force and paths.train_done(seed, phase).exists()
 
-    arms = _build_arms(sess, seed, specs, x_calib, basis, budgets)
-    arm_steps, wall_before = _restore_checkpoint(sess, seed, phase, arms, total, ident, links)
+    arms = _build_arms(sess, seed, trainable, shared[0], shared[1], budgets)
+    arm_steps, wall_before, diverged = _restore_checkpoint(sess, seed, phase, arms, total, ident, links)
     start = min(arm_steps.values())
-    if was_finished and start != total:
-        missing = [str(p.relative_to(paths.seed_dir(seed))) for p in _phase_outputs(sess, seed, phase, specs)
+    unfinished = [name for name, k in arm_steps.items() if k < total and name not in diverged]
+    if was_finished and unfinished:
+        not_run = set(diverged) | set(not_trained)
+        missing = [str(p.relative_to(paths.seed_dir(seed))) for p in _phase_outputs(sess, seed, phase, specs, not_run)
                    if not p.exists()]
         raise RuntimeError(f"seed {seed} phase {phase} is finished (done marker) but {missing} are missing and "
                            f"there is no final checkpoint to finalise them from (checkpoint step {start} of {total}); "
                            "restore the missing files, or rerun with force=True to retrain every arm of the phase")
     paths.train_done(seed, phase).unlink(missing_ok=True)  # not finished until finalised again
     _truncate_log(paths.train_log(seed, phase), arm_steps)
-    behind = {name: k for name, k in arm_steps.items() if k < total}
+    behind = {name: k for name, k in arm_steps.items() if k < total and name not in diverged}
     log(f"seed {seed} phase {phase}: {len(arms)} arms, steps {start}..{total} of {total}"
         + (f" (arms continuing from their own step: {behind})" if len(set(arm_steps.values())) > 1 else "")
+        + (f" (diverged before, not trained again: {list(diverged)})" if diverged else "")
+        + (f" (not trained, their budget source did not run: {list(not_trained)})" if not_trained else "")
         + f", {tcfg.batch_seqs} x {pool.seq_len} tokens per step")
 
     order = pool.order(seed)
@@ -1509,7 +1791,6 @@ def _train_phase(sess: Session, seed: int, phase: int, specs: list[ArmSpec], x_c
     t_loop = t_log = time.perf_counter()
     tokens_since_log = 0
     wall = wall_before
-    diverged: dict[str, dict] = {}
     saved = True  # the checkpoint on disk holds the current state of every arm
     with _tf32_matmul(sess.device):
         for step in range(start, total):
@@ -1522,15 +1803,17 @@ def _train_phase(sess: Session, seed: int, phase: int, specs: list[ArmSpec], x_c
             x = adapter.capture_x(model, ids, autocast)
             v, nat_logp, nat_out = _native_targets(adapter, x)
             do_log = step % tcfg.log_every == 0 or step == total - 1
-            records = []
+            records, newly_diverged = [], False
             for arm in stepping:
                 try:
                     records.append(_arm_step(arm, adapter, tcfg, x, v, nat_logp, nat_out, step, total,
                                              dense_threshold, do_log))
                 except FloatingPointError as err:  # the arm is as it was before this step (_arm_step)
                     diverged[arm.spec.name] = {"step": step, "error": str(err)}
-                    log(f"seed {seed} phase {phase}: WARNING {err}; arm {arm.spec.name} stops with its weights from "
-                        f"before step {step}, the other arms go on")
+                    newly_diverged = True
+                    log(f"seed {seed} phase {phase}: WARNING {err}; arm {arm.spec.name} has diverged: it stops before "
+                        f"step {step}, has not run and is not trained again (docs/praeregistrierung.md, section 12); "
+                        "the other arms go on")
                     continue
                 arm_steps[arm.spec.name] = step + 1
             saved = False
@@ -1543,9 +1826,11 @@ def _train_phase(sess: Session, seed: int, phase: int, specs: list[ArmSpec], x_c
                     record["tokens_per_s"] = tokens_since_log / max(now - t_log, 1e-9)
                 _append_log(paths.train_log(seed, phase), records)
                 t_log, tokens_since_log = now, 0
-            if next_step % tcfg.ckpt_every == 0 or next_step == total:
+            # a divergence is recorded at once: an interruption before the next regular checkpoint must not
+            # train the arm again from an earlier one (docs/praeregistrierung.md, section 12)
+            if newly_diverged or next_step % tcfg.ckpt_every == 0 or next_step == total:
                 wall = wall_before + time.perf_counter() - t_loop
-                _save_checkpoint(sess, seed, phase, arm_steps, arms, wall, ident, links)
+                _save_checkpoint(sess, seed, phase, arm_steps, arms, wall, ident, links, diverged)
                 saved = True
                 loss_values = [record["loss"] for record in records]
                 log(f"seed {seed} phase {phase}: step {next_step}/{total}"
@@ -1557,10 +1842,30 @@ def _train_phase(sess: Session, seed: int, phase: int, specs: list[ArmSpec], x_c
                 raise TrainingInterrupted(f"seed {seed} phase {phase}: stopped after step {next_step}")
     if not saved:  # the loop ended before a checkpoint was due (every arm left has diverged)
         wall = wall_before + time.perf_counter() - t_loop
-        _save_checkpoint(sess, seed, phase, arm_steps, arms, wall, ident, links)
-    _finalize_phase(sess, seed, phase, arms, total, wall, links, ident, settings, blockers, diverged)
-    if diverged:
-        raise TrainingDiverged(seed, phase, diverged)
+        _save_checkpoint(sess, seed, phase, arm_steps, arms, wall, ident, links, diverged)
+    # every arm that did not diverge has taken all ``total`` steps; a diverged arm keeps the steps it took
+    _finalize_phase(sess, seed, phase, specs, arms, max(arm_steps.values()), wall, links, ident, settings, blockers,
+                    diverged, not_trained, extra)
+    return diverged
+
+
+def _mark_empty_phase(sess: Session, seed: int, phase: int, ident: dict) -> None:
+    """The done marker of a phase without arms planned for the seed: ``{**sess.stamp(), **ident,
+    seed, phase, "arms": [], "steps": 0, "tokens_seen": 0, "wall_seconds": 0.0, "diverged": {},
+    "not_trained": {}, "note": "no arms in this phase"}``.  An existing marker that says the same
+    apart from its ``provenance`` is left untouched, so that a rerun which trains nothing writes
+    nothing."""
+    path = sess.paths.train_done(seed, phase)
+    marker = {**sess.stamp(), **ident, "seed": seed, "phase": phase, "arms": [], "steps": 0, "tokens_seen": 0,
+              "wall_seconds": 0.0, "diverged": {}, "not_trained": {}, "note": "no arms in this phase"}
+    try:
+        stored = read_json(path) if path.exists() else None
+    except (OSError, ValueError):
+        stored = None
+    same = isinstance(stored, dict) and ({k: v for k, v in stored.items() if k != "provenance"}
+                                         == {k: v for k, v in marker.items() if k != "provenance"})
+    if not same:
+        write_json(path, marker)
 
 
 # ---------------------------------------------------------------------------- entry points
@@ -1574,19 +1879,33 @@ def run_training(sess: Session, seeds=None, phases=(1, 2), force: bool = False, 
     Before any work: the config and the pool are checked (:func:`_check_inputs`), the settings
     are resolved (:func:`resolve_settings`: with a pilot in the config, a missing or
     inconsistent choice raises ``RuntimeError`` naming the pilot command) and the pilot's gate
-    must be clear unless ``accept_blockers`` (:func:`_accepted_blockers`; a calibration run
-    whose pilot chose no cap setting is refused regardless, :func:`_refuse_failed_calibration`);
+    must be clear, and every arm on the chosen setting of its family, unless ``accept_blockers``
+    (:func:`_accepted_blockers`; a calibration run whose pilot delivered no cap setting at all,
+    neither a chosen nor a nearest one, is refused regardless, :func:`_refuse_failed_calibration`);
     the main grid (``design.calibration``) starts only after its calibration passed unless
     ``accept_calibration`` (:func:`_accepted_calibration`); and every existing
     training product of the requested seeds must have been made from this session's inputs and
     settings (:func:`_foreign_products`; products of phases retrained with ``force`` are
-    exempt), else ``RuntimeError`` naming them.  Everything runs in IEEE float32
-    (``precision.ieee_float32``) except the training steps (:func:`_tf32_matmul`).
+    exempt), else ``RuntimeError`` naming them.  For the main grid, before the first phase
+    this call trains, the fingerprint of the calibration report that existed before the main
+    grid's first training step is taken from its pin (:func:`_pin_calibration`, which records it
+    at that first step: None while there was no report) and written as ``calibration_sha256``
+    into the ``meta.json`` of every arm this call finalises, also of the arms that did not run
+    and when the calibration was accepted as failed or missing -- the same value in every call,
+    whatever the report says by then (docs/praeregistrierung.md, section 10); other configs get
+    no such key.  Everything runs in IEEE float32 (``precision.ieee_float32``) except the
+    training steps (:func:`_tf32_matmul`).
 
-    Returns ``{"seeds", "phases", "trained", "skipped"}``; the entries of the last two are
-    ``"seed<k>/phase<p>"``.  A phase without arms planned for the seed is recorded as done and
-    listed as skipped.  A phase in which arms diverged raises :class:`TrainingDiverged` once its
-    other arms are finalised; later phases and seeds are not started.
+    Returns ``{"seeds", "phases", "trained", "skipped", "diverged", "not_trained"}``; the
+    entries of ``trained`` and ``skipped`` are ``"seed<k>/phase<p>"``.  ``diverged``
+    (``{"<seed>/<arm>": {"step", "error"}}``) and ``not_trained`` (``{"<seed>/<arm>": reason}``)
+    are the arms of the requested seeds and phases that did not run, as the done markers of
+    their phases record them (trained now or before).  A phase without arms planned for the seed
+    is recorded as done and listed as skipped.  An arm that diverges does not stop the training
+    (docs/praeregistrierung.md, section 12): the other arms of its phase are trained to the end,
+    the phase gets its done marker, a budget arm whose budget source did not run is not trained,
+    and the later phases and seeds go on; nothing of this is ever trained again except with
+    ``force``.
 
     ``_stop_after`` (tests only) raises :class:`TrainingInterrupted` as soon as that many steps
     of a phase are done -- after the checkpoint of that step if one is due, like a crash."""
@@ -1616,7 +1935,8 @@ def run_training(sess: Session, seeds=None, phases=(1, 2), force: bool = False, 
         raise RuntimeError(f"{sess.paths.root} holds training products made from other inputs (experiment, config, "
                            f"token pool, student format or pilot settings) than this session's: {listed}. Move them "
                            "away, or retrain the phases they belong to with force=True (--force)")
-    trained, skipped = [], []
+    trained, skipped, diverged, not_trained = [], [], {}, {}
+    extra: dict | None = None  # what every meta.json gets besides: set before the first phase this call trains
     with precision.ieee_float32():
         for seed in seeds:
             shared = None
@@ -1624,23 +1944,29 @@ def run_training(sess: Session, seeds=None, phases=(1, 2), force: bool = False, 
                 tag = f"seed{seed}/phase{phase}"
                 specs = [s for s in resolved if s.phase == phase and cfg.planned(seed, s.name)]
                 if not specs:
-                    write_json(sess.paths.train_done(seed, phase), {
-                        **sess.stamp(), **ident, "seed": seed, "phase": phase, "arms": [], "steps": 0,
-                        "tokens_seen": 0, "wall_seconds": 0.0, "note": "no arms in this phase"})
+                    _mark_empty_phase(sess, seed, phase, ident)
                     skipped.append(tag)
                     continue
                 budgets, links = _prepare_budgets(sess, seed, force, ident) if phase == 2 else (None, None)
+                unrunnable = _unrunnable(specs, links) if links is not None else {}
                 if not force and _phase_complete(sess, seed, phase, specs):
                     skipped.append(tag)
-                    continue
-                if shared is None:
-                    seed_everything(seed)
-                    x_calib = calibration_inputs(sess, seed)
-                    shared = (x_calib, load_or_fit_basis(sess, seed, x_calib))
-                _train_phase(sess, seed, phase, specs, shared[0], shared[1], budgets, links, force, _stop_after,
-                             ident, settings, blockers)
-                trained.append(tag)
-    return {"seeds": seeds, "phases": phases, "trained": trained, "skipped": skipped}
+                else:
+                    if extra is None:
+                        extra = {"calibration_sha256": _pin_calibration(sess)} if cfg.design.calibration else {}
+                    if shared is None and len(unrunnable) < len(specs):
+                        seed_everything(seed)
+                        x_calib = calibration_inputs(sess, seed)
+                        shared = (x_calib, load_or_fit_basis(sess, seed, x_calib))
+                    _train_phase(sess, seed, phase, specs, unrunnable, shared, budgets, links, force, _stop_after,
+                                 ident, settings, blockers, extra)
+                    trained.append(tag)
+                done = read_json(sess.paths.train_done(seed, phase))
+                diverged.update({f"{seed}/{name}": dict(d) for name, d in (done.get("diverged") or {}).items()})
+                not_trained.update({f"{seed}/{name}": d["reason"]
+                                    for name, d in (done.get("not_trained") or {}).items()})
+    return {"seeds": seeds, "phases": phases, "trained": trained, "skipped": skipped, "diverged": diverged,
+            "not_trained": not_trained}
 
 
 def benchmark(sess: Session, steps: int = 20) -> dict:

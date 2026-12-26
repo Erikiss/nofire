@@ -238,7 +238,7 @@ def _direct_links(run, arm):
 def test_run_evaluation_reports_what_it_did(run):
     arms = [a.name for a in run.sess.cfg.arms]
     assert run.summary == {"evaluated": [[0, a] for a in arms], "skipped": [],
-                           "missing_weights": [[1, a] for a in arms], "not_planned": []}
+                           "missing_weights": [[1, a] for a in arms], "not_planned": [], "skipped_not_run": []}
     paths = run.sess.paths
     assert paths.baselines_json.exists() and paths.baselines_npz.exists()
     assert all(paths.eval_json(0, a).exists() and paths.eval_npz(0, a).exists() for a in arms)
@@ -1412,17 +1412,20 @@ def test_second_run_skips_and_force_recomputes(tmp_path, tiny_neox, monkeypatch,
     assert len(seen) > 20 and set(seen) == {(False, False, "highest", ieee, True, False)}
     monkeypatch.setattr(measure, "native_pass", real)
 
-    assert first == {"evaluated": [[0, "A1"], [0, "LIN"]], "skipped": [], "missing_weights": [], "not_planned": []}
+    assert first == {"evaluated": [[0, "A1"], [0, "LIN"]], "skipped": [], "missing_weights": [], "not_planned": [],
+                     "skipped_not_run": []}
     one = identity()
     stored = read_json(paths.eval_json(0, "A1"))
     assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"], [0, "LIN"]], "missing_weights": [],
-                                             "not_planned": []}
+                                             "not_planned": [], "skipped_not_run": []}
     assert identity() == one and evaluate.evaluate_arm(sess, 0, "A1") == stored
     assert evaluate.run_baselines(sess) == read_json(paths.baselines_json)
     assert evaluate.run_evaluation(sess, arms=["LIN"], seeds=[0]) == {"evaluated": [], "skipped": [[0, "LIN"]],
-                                                                    "missing_weights": [], "not_planned": []}
+                                                                    "missing_weights": [], "not_planned": [],
+                                                                    "skipped_not_run": []}
     assert evaluate.run_evaluation(sess, force=True, arms=["LIN"]) == {"evaluated": [[0, "LIN"]], "skipped": [],
-                                                                     "missing_weights": [], "not_planned": []}
+                                                                     "missing_weights": [], "not_planned": [],
+                                                                     "skipped_not_run": []}
     two = identity()
     # force on one arm: the baselines and that arm are written again, the other arm is left alone
     assert [x[:2] != y[:2] for x, y in zip(one, two)] == [True, True, False, False, True, True]
@@ -1457,7 +1460,8 @@ def test_force_baselines_decides_alone_whether_the_baselines_are_recomputed(tmp_
     real = evaluate.run_baselines
     monkeypatch.setattr(evaluate, "run_baselines", lambda s, force=False: forces.append(force) or real(s, force=force))
     both = [[0, "A1"], [0, "LIN"]]
-    assert evaluate.run_evaluation(sess) == {"evaluated": both, "skipped": [], "missing_weights": [], "not_planned": []}
+    assert evaluate.run_evaluation(sess) == {"evaluated": both, "skipped": [], "missing_weights": [], "not_planned": [],
+                                             "skipped_not_run": []}
     base, a1 = read_json(paths.baselines_json), read_json(paths.eval_json(0, "A1"))
     with np.load(paths.baselines_npz) as f:
         links = {k: f[k] for k in evaluate.LINK_LIST_KEYS}
@@ -1474,7 +1478,7 @@ def test_force_baselines_decides_alone_whether_the_baselines_are_recomputed(tmp_
         assert forces == seen, (force, force_baselines)
         assert [x != y for x, y in zip(before, identity())] == written, (force, force_baselines)
         assert summary == {"evaluated": both if computed else [], "skipped": [] if computed else both,
-                           "missing_weights": [], "not_planned": []}
+                           "missing_weights": [], "not_planned": [], "skipped_not_run": []}
         now, again = read_json(paths.baselines_json), read_json(paths.eval_json(0, "A1"))
         assert all(now[k] == base[k] for k in ("links_sha256", "npz_sha256", "native", "noise_floor", "pool"))
         assert all(again[k] == a1[k] for k in ("links_sha256", "fidelity", "rates", "credit", "shards"))
@@ -1506,15 +1510,18 @@ def test_pairs_that_are_not_planned_are_left_out(tmp_path, tiny_neox):
     for seed in (0, 1):
         make_arm_weights(sess, seed, arms[0])  # weights of the unplanned pair (1, A1) exist as well
     assert evaluate.run_evaluation(sess) == {"evaluated": [[0, "A1"]], "skipped": [],
-                                             "missing_weights": [[0, "B"], [1, "B"]], "not_planned": []}
+                                             "missing_weights": [[0, "B"], [1, "B"]], "not_planned": [],
+                                             "skipped_not_run": []}
     assert not sess.paths.eval_json(1, "A1").exists() and not sess.paths.eval_npz(1, "A1").exists()
     assert evaluate.run_evaluation(sess, seeds=[1], arms=["A1"]) == {"evaluated": [], "skipped": [],
-                                                                     "missing_weights": [], "not_planned": [[1, "A1"]]}
+                                                                     "missing_weights": [], "not_planned": [[1, "A1"]],
+                                                                     "skipped_not_run": []}
     assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"]],
-                                             "missing_weights": [[0, "B"], [1, "B"]], "not_planned": []}
+                                             "missing_weights": [[0, "B"], [1, "B"]], "not_planned": [],
+                                             "skipped_not_run": []}
     assert evaluate.run_evaluation(sess, seeds=[1, 0]) == {"evaluated": [], "skipped": [[0, "A1"]],
                                                            "missing_weights": [[1, "B"], [0, "B"]],
-                                                           "not_planned": [[1, "A1"]]}
+                                                           "not_planned": [[1, "A1"]], "skipped_not_run": []}
     assert evaluate.run_evaluation(sess, arms=["B", "A1"])["not_planned"] == [[1, "A1"]]
     assert not sess.paths.eval_json(1, "A1").exists()
 
@@ -1741,10 +1748,10 @@ def test_result_computed_from_other_inputs_is_refused(tmp_path, tiny_neox):
             call()
     assert read_json(sess.paths.baselines_json) == base
     assert evaluate.run_evaluation(sess, force=True) == {"evaluated": [[0, "A1"]], "skipped": [], "missing_weights": [],
-                                                         "not_planned": []}
+                                                         "not_planned": [], "skipped_not_run": []}
     assert read_json(sess.paths.baselines_json)["pool_sha256"] == {"eval_docs": "0" * 64}
     assert evaluate.run_evaluation(sess) == {"evaluated": [], "skipped": [[0, "A1"]], "missing_weights": [],
-                                             "not_planned": []}
+                                             "not_planned": [], "skipped_not_run": []}
 
     sess.cfg.eval.link_min_weight = 0.31  # another config
     with pytest.raises(RuntimeError, match="config_sha256 differ.*force=True"):
@@ -2407,3 +2414,84 @@ def test_ratios_of_signed_sums_are_guarded():
     assert np.array_equal(kept["link_t"], per_link["link_t"][keep]) and out["n_link_records"] == 4
     assert (out["n80_undefined"], out["n_suff_undefined"], out["cancellation_undefined"]) == (2, 2, 2)
     assert out["n80_pos_median"] == 5.0  # of 5, 7, 4: the kept record without n80 is left out
+
+
+# ---------------------------------------------------------------------------- not run, one writer (wave 3b)
+def test_arms_that_did_not_run_are_skipped_named_and_never_fail_the_stage(tmp_path, tiny_neox, capsys):
+    """docs/praeregistrierung.md, sections 4 and 12 (W3b P2.3): a planned pair whose meta.json
+    records that the arm did not run -- its training diverged (``diverged``), or it is a budget
+    arm whose budget source did not run (``not_trained``) -- is skipped with a log line and
+    listed under ``skipped_not_run``, in the order of the seeds and arms; the other pairs are
+    evaluated and the stage does not fail, also with ``force``.  The record decides, not the
+    weights: weights next to such a record (copied in) are not evaluated, and no evaluation file
+    is written for the pair.  A pair the config does not plan stays under ``not_planned``
+    (asked for by name) or unlisted, whatever its meta.json says."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="B", rate_cap=0.2, seeds=[0])]
+    sess = _session(tmp_path, "neox", tiny_neox, arms=arms, seeds=(0, 1))
+    paths = sess.paths
+    for seed in (0, 1):
+        make_arm_weights(sess, seed, arms[0])
+    write_json(paths.arm_meta(1, "A1"), {"diverged": {"step": 7, "error": "loss is not finite"}})
+    write_json(paths.arm_meta(0, "B"), {"not_trained": {"reason": "budget source A1 diverged"}})
+    write_json(paths.arm_meta(1, "B"), {"diverged": {"step": 2, "error": "gradient is not finite"}})  # not planned
+    capsys.readouterr()
+    assert evaluate.run_evaluation(sess) == {"evaluated": [[0, "A1"]], "skipped": [], "missing_weights": [],
+                                             "not_planned": [], "skipped_not_run": [[0, "B"], [1, "A1"]]}
+    out = capsys.readouterr().out
+    assert ("evaluate seed 0 arm B: skipped, it was not trained (budget source A1 diverged); the arm has not run "
+            "(docs/praeregistrierung.md, sections 4 and 12)") in out
+    assert ("evaluate seed 1 arm A1: skipped, its training diverged at step 7 (loss is not finite); the arm has not "
+            "run (docs/praeregistrierung.md, sections 4 and 12)") in out
+    assert "seed 1 arm B" not in out
+    for seed, arm in ((1, "A1"), (0, "B"), (1, "B")):
+        assert not paths.eval_json(seed, arm).exists() and not paths.eval_npz(seed, arm).exists(), (seed, arm)
+    assert evaluate.run_evaluation(sess, force=True) == {"evaluated": [[0, "A1"]], "skipped": [],
+                                                         "missing_weights": [], "not_planned": [],
+                                                         "skipped_not_run": [[0, "B"], [1, "A1"]]}
+    assert evaluate.run_evaluation(sess, seeds=[1], arms=["B", "A1"]) == {
+        "evaluated": [], "skipped": [], "missing_weights": [], "not_planned": [[1, "B"]],
+        "skipped_not_run": [[1, "A1"]]}
+    assert not paths.eval_json(1, "A1").exists()
+
+
+def test_the_baselines_record_the_hash_of_the_bytes_they_wrote(tmp_path, tiny_neox, monkeypatch, capsys):
+    """W3b P2.6: ``run_baselines`` records ``npz_sha256`` of the NPZ bytes this call wrote, not of
+    the file found at the path after the rename.  Another writer (another invocation computing
+    the same baselines, here bytes that differ in one array) renames its NPZ onto the path right
+    after this call's rename: the JSON still records this call's bytes, so it does not vouch for
+    the other writer's file -- and the next call without force sees that the NPZ is not the
+    recorded one and recomputes both (known answer: the hash of the bytes this call wrote, taken
+    from the file it renamed).  Before the fix the JSON recorded the other writer's hash."""
+    import os
+    from pathlib import Path
+
+    sess = _session(tmp_path, "neox", tiny_neox, arms=[ArmSpec(name="A1", rate_cap=0.2)])
+    paths = sess.paths
+    real_replace = os.replace
+    seen: dict = {}
+
+    def replace(src, dst):
+        real_replace(src, dst)
+        if Path(dst) == Path(paths.baselines_npz) and "other" not in seen:
+            seen["mine"] = sha256_file(dst)  # what this call wrote, before anyone else got there
+            with np.load(dst) as f:
+                arrays = {k: f[k] for k in f.files}
+            key = next(k for k, v in arrays.items() if v.dtype.kind == "f" and v.size)
+            arrays[key] = arrays[key] + arrays[key].dtype.type(1e-3)
+            other = Path(f"{dst}.other.npz")
+            np.savez_compressed(other, **arrays)
+            seen["other"] = sha256_file(other)
+            real_replace(other, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    stored = evaluate.run_baselines(sess, force=True)
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert seen["mine"] != seen["other"]
+    assert stored["npz_sha256"] == read_json(paths.baselines_json)["npz_sha256"] == seen["mine"]
+    assert sha256_file(paths.baselines_npz) == seen["other"]
+    assert not list(paths.baselines_npz.parent.glob("*.tmp.npz"))  # no temporary file left behind
+    capsys.readouterr()
+    again = evaluate.run_baselines(sess)
+    assert "is not the file" in capsys.readouterr().out
+    assert again["npz_sha256"] == sha256_file(paths.baselines_npz) == read_json(paths.baselines_json)["npz_sha256"]
+    assert again["npz_sha256"] == seen["mine"]  # the recomputation is the same (deterministic on CPU)

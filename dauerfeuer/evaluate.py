@@ -13,7 +13,9 @@ Entry points
                       credit of neuron pairs on strong links (definitions of the source, see
                       ``dauerfeuer/credit.py``).
 ``run_evaluation``    the baselines (forced with the arms unless ``force_baselines`` says
-                      otherwise), then every planned (seed, arm) whose weights exist.
+                      otherwise), then every planned (seed, arm) whose weights exist; an arm
+                      that did not run (diverged or not trained, ``session.arm_not_run``) is
+                      skipped and listed.
 ``strong_link_list``  the strong links of the primary windows that every arm and the pair check
                       (``dauerfeuer/paircheck.py``) use.
 
@@ -55,13 +57,15 @@ Conventions
 * Result files record their inputs: ``baselines.json`` and the evaluation JSON carry the
   session stamp (experiment, config, token pool, provenance), ``code_sha256`` (``{module:
   SHA-256 of its source file}`` of ``_code_modules``, the format of
-  ``decompose.code_sha256``) and ``npz_sha256`` (SHA-256 of the NPZ written with the JSON); the
-  evaluation JSON also ``weights_sha256`` and, for an arm with ReLU neurons, ``links_sha256``
-  (``links_sha256`` of the strong-link list it used; ``baselines.json`` records the one of its
-  own list).  A stored result stands in for a recomputation only if its NPZ is the one its
-  JSON records and every other input is the one at hand.  An NPZ that is not the recorded one
-  (a run interrupted between the two writes, a file copied in) makes both be recomputed;
-  other inputs raise a ``RuntimeError`` that asks for ``force=True``.
+  ``decompose.code_sha256``) and ``npz_sha256`` (SHA-256 of the NPZ written with the JSON; for
+  the baselines the hash of the bytes this call wrote, taken before the rename that puts them in
+  place: :func:`_save_npz_sha256`); the evaluation JSON also ``weights_sha256`` and, for an arm
+  with ReLU neurons, ``links_sha256`` (``links_sha256`` of the strong-link list it used;
+  ``baselines.json`` records the one of its own list).  A stored result stands in for a
+  recomputation only if its NPZ is the one its JSON records and every other input is the one
+  at hand.  An NPZ that is not the recorded one (a run interrupted between the two writes, a
+  file copied in) makes both be recomputed; other inputs raise a ``RuntimeError`` that asks for
+  ``force=True``.
 * Pair matrices are computed in float64 from the float32 activations, scores and RMSNorm
   denominators of the replacement's own forward pass.  Two checks of their sums, under
   ``credit``, over ALL strong links (before any subsample):
@@ -151,9 +155,12 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import inspect
+import os
 import sys
+import tempfile
 import time
 import types
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -167,7 +174,7 @@ from .adapters.base import Geometry
 from .config import ArmSpec
 from .init_ica import build_student, fit_basis
 from .neurons import FoldedQK, load_folded
-from .session import Session
+from .session import Session, arm_not_run, not_run_text
 from .utils import atomic_save_npz, log, read_json, sha256_file, write_json
 
 # The constants are fixed by the work packages, not tunable.
@@ -710,15 +717,35 @@ def _stored_result(json_path, npz_path, what: str, sess: Session, **inputs: str 
     return stored
 
 
+def _save_npz_sha256(path, **arrays: np.ndarray) -> str:
+    """Write ``arrays`` to ``path`` as ``utils.atomic_save_npz`` does (``np.savez_compressed``
+    into a temporary file of the same directory, then ``os.replace``) and return the SHA-256 of
+    the bytes written, taken from the temporary file before the rename.  The hash of the file
+    at ``path`` after the rename may be another writer's: two invocations that write the same
+    NPZ at the same time would otherwise each record the hash of whichever file landed last."""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dst.parent, prefix=dst.name + ".", suffix=".tmp.npz")
+    os.close(fd)
+    try:
+        np.savez_compressed(tmp, **arrays)
+        digest = sha256_file(tmp)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return digest
+
+
 def run_baselines(sess: Session, force: bool = False) -> dict:
     """Native-model quantities of the experiment (no trained arm); see the module docstring.
 
     Writes ``sess.paths.baselines_npz`` and then ``sess.paths.baselines_json`` (with the
-    SHA-256 of the NPZ in it) and returns the stored JSON content.  Existing outputs are
-    returned unchanged unless ``force`` -- but only if the NPZ is the one the JSON records
-    (otherwise both are recomputed) and they were computed for this session's config and token
-    pool by the code at hand (``code_sha256``); otherwise a ``RuntimeError`` asks for
-    ``force=True``."""
+    SHA-256 of the bytes of the NPZ this call wrote, :func:`_save_npz_sha256`) and returns the
+    stored JSON content.  Existing outputs are returned unchanged unless ``force`` -- but only
+    if the NPZ is the one the JSON records (otherwise both are recomputed) and they were
+    computed for this session's config and token pool by the code at hand (``code_sha256``);
+    otherwise a ``RuntimeError`` asks for ``force=True``."""
     paths = sess.paths
     _check_session(sess)
     inputs = {"code_sha256": _code_sha256(sess)}
@@ -729,9 +756,8 @@ def run_baselines(sess: Session, force: bool = False) -> dict:
     log("baselines: native model on the evaluation documents")
     with precision.measurement_mode():
         result, arrays = _baselines(sess)
-    atomic_save_npz(paths.baselines_npz, **arrays)
-    write_json(paths.baselines_json, {**sess.stamp(), **inputs, "npz_sha256": sha256_file(paths.baselines_npz),
-                                      **result})
+    npz_sha256 = _save_npz_sha256(paths.baselines_npz, **arrays)
+    write_json(paths.baselines_json, {**sess.stamp(), **inputs, "npz_sha256": npz_sha256, **result})
     log(f"baselines done in {result['timing_s']:.1f} s")
     return read_json(paths.baselines_json)
 
@@ -1524,7 +1550,8 @@ def _evaluate_arm(sess: Session, seed: int, arm: str, force: bool) -> tuple[dict
 
 def run_evaluation(sess: Session, seeds=None, arms=None, force: bool = False,
                    force_baselines: bool | None = None) -> dict:
-    """Baselines, then ``evaluate_arm`` for every planned (seed, arm) whose weights exist.
+    """Baselines, then ``evaluate_arm`` for every planned (seed, arm) whose weights exist and
+    that ran.
 
     The baselines are ``run_baselines(sess, force=force_baselines)``; ``force_baselines=None``
     (the default) means "as ``force``", so that a forced evaluation recomputes the baselines
@@ -1538,12 +1565,16 @@ def run_evaluation(sess: Session, seeds=None, arms=None, force: bool = False,
     ``seeds`` / ``arms`` (arm names) default to all of the config; a seed or arm the config does
     not have, and a ``force_baselines`` that is neither None nor a bool, raise ``ValueError``
     before anything runs.  A pair that the config does not plan (``cfg.planned(seed, arm)`` is
-    False: the arm's ``seeds`` leave the seed out) is left out.  Returns ``{"evaluated": [...],
-    "skipped": [...], "missing_weights": [...], "not_planned": [...]}`` with ``[seed, arm]``
-    entries in the order of ``seeds`` and ``arms``: ``skipped`` are the pairs whose stored result
-    was returned (``force`` not set), ``missing_weights`` the planned pairs without a weights file,
-    ``not_planned`` the pairs left out because the config does not plan them -- listed only when
-    ``seeds`` or ``arms`` is given (empty when both take their defaults)."""
+    False: the arm's ``seeds`` leave the seed out) is left out.  A planned pair whose
+    ``meta.json`` records that the arm did not run (``diverged`` or ``not_trained``:
+    ``session.arm_not_run``; docs/praeregistrierung.md, sections 4 and 12) is skipped with a log
+    line and never fails the stage.  Returns ``{"evaluated": [...], "skipped": [...],
+    "missing_weights": [...], "not_planned": [...], "skipped_not_run": [...]}`` with ``[seed,
+    arm]`` entries in the order of ``seeds`` and ``arms``: ``skipped`` are the pairs whose stored
+    result was returned (``force`` not set), ``missing_weights`` the planned pairs without a
+    weights file that did not record not running, ``not_planned`` the pairs left out because the
+    config does not plan them -- listed only when ``seeds`` or ``arms`` is given (empty when both
+    take their defaults) -- and ``skipped_not_run`` the planned pairs that did not run."""
     cfg, paths = sess.cfg, sess.paths
     _require(force_baselines is None or isinstance(force_baselines, bool),
              f"force_baselines must be None (as force) or a bool, got {force_baselines!r}")
@@ -1556,12 +1587,19 @@ def run_evaluation(sess: Session, seeds=None, arms=None, force: bool = False,
     unknown_seeds = [s for s in seeds if s not in cfg.seeds]
     _require(not unknown_seeds, f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
     run_baselines(sess, force=force if force_baselines is None else force_baselines)
-    summary: dict[str, list] = {"evaluated": [], "skipped": [], "missing_weights": [], "not_planned": []}
+    summary: dict[str, list] = {"evaluated": [], "skipped": [], "missing_weights": [], "not_planned": [],
+                                "skipped_not_run": []}
     for seed in seeds:
         for arm in arms:
             if not cfg.planned(seed, arm):
                 if explicit:
                     summary["not_planned"].append([seed, arm])
+                continue
+            state = arm_not_run(paths, seed, arm)
+            if state is not None:
+                log(f"evaluate seed {seed} arm {arm}: skipped, {not_run_text(state)}; the arm has not run "
+                    "(docs/praeregistrierung.md, sections 4 and 12)")
+                summary["skipped_not_run"].append([seed, arm])
                 continue
             if not paths.weights(seed, arm).exists():
                 summary["missing_weights"].append([seed, arm])

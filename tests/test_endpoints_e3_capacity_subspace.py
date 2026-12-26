@@ -944,19 +944,17 @@ def test_tests_of_an_arm_that_counts_as_not_run_cannot_be_computed(name, rank):
         assert np.isnan(table[key]["p"]) and table[key]["reject"] is False, key
     assert res["readability"][rank] == E5_OPEN
     assert all(np.isfinite(table[f"main:R_{m}_r{r}"]["p"]) for m in MEASURES for r in RANKS if r != rank)
-    if name == "e3_refuted_A4r8_two_seeds":
-        # 6, Varianten: the variant "Fenster" reads every path arm and control of the plan and "ist deshalb nur
-        # gelaufen, wenn ... jeder dieser Arme für jeden geplanten Seed KN und KA im primären Fenster hat".
-        # A4r8 lacks seed 2: the variant did not run and has no tests
-        assert res["variants"]["windows"]["ran"] is False and "windows" not in res["tests"], res["variants"]["windows"]
-    else:
-        # the same in the variant "Fenster", whose family keeps its 38 planned tests (a known failure of the
-        # arm leaves it running: "Ein Arm, der den Deckel verfehlt oder nicht austrainiert ist, zählt dort wie
-        # in der Hauptanalyse für seinen Rang als nicht gelaufen; die Variante ist trotzdem gelaufen.")
-        windows = res["tests"]["windows"]
-        assert res["family_sizes"]["windows"] == 38
-        for key in [f"windows_shifted:{t}_{m}_r{rank}" for t in ("R", "D", "d") for m in MEASURES]:
-            assert np.isnan(windows[key]["p"]), key
+    # the same in the variant "Fenster", whose family keeps its 38 planned tests.  The arm does not count for
+    # its rank in the main analysis, so the variant ran without it (6, Varianten, wave 3b R.6: "Sie ist nur
+    # gelaufen, wenn die nie gekürzten unter ihnen im Plan stehen und jeder Arm, der in der Hauptanalyse für
+    # seinen Rang zählt, auch die verschobenen Fenster hat; ein Arm ohne Ergebnis, ohne bekannte Deckel-Prüfung
+    # oder ohne bekanntes Trainingsziel zählt hier wie dort für seinen Rang als nicht gelaufen."); before wave 3b
+    # A4r8 without seed 2 kept the variant from running
+    assert res["variants"]["windows"]["ran"] is True, res["variants"]["windows"]
+    windows = res["tests"]["windows"]
+    assert res["family_sizes"]["windows"] == 38
+    for key in [f"windows_shifted:{t}_{m}_r{rank}" for t in ("R", "D", "d") for m in MEASURES]:
+        assert np.isnan(windows[key]["p"]) and windows[key]["reject"] is False, key
 
 
 def test_e3_refuted_when_the_objective_is_higher_without_the_seed_criterion():
@@ -1476,7 +1474,7 @@ def test_the_block_is_compared_with_a_neighbour_draw_over_the_heads_it_covers(na
     assert f_all == pytest.approx(0.95, abs=0.01)
     assert (f_all > f_nb) is not above and (f_same > f_nb) is above
     res = result(name)
-    got = res["subspace"]["neighbors"]["0-1"][3]
+    got = res["subspace"]["neighbors"]["0-1"]["draws"][3]
     assert got["nb"] == pytest.approx(f_nb, rel=1e-12) and got["block"] == pytest.approx(f_same, rel=1e-12)
     assert res["subspace"]["block_above_neighbors"] is above
     assert (res["conditions"]["same_subspace"] == PASS) if above else (res["conditions"]["same_subspace"] in OPEN)
@@ -1492,14 +1490,72 @@ def test_a_neighbour_value_in_the_layer_form_is_unknown():
     b["subspace"]["neighbors"]["0-1"][3] = b["subspace"]["neighbors"]["0-1"][3]["nb"]
     assert set(b["subspace"]["neighbors"]["0-1"][3]) == {"xy", "xx", "yy"}
     res = endpoints.analyse(b, reps=REPS, reps_median=REPS_MEDIAN)
-    assert res["subspace"]["neighbors"]["0-1"][3] is None
-    assert all(v is not None for i, v in enumerate(res["subspace"]["neighbors"]["0-1"]) if i != 3)
+    assert res["subspace"]["neighbors"]["0-1"]["draws"][3] is None
+    assert all(v is not None for i, v in enumerate(res["subspace"]["neighbors"]["0-1"]["draws"]) if i != 3)
+    # the size ratio is a median over every draw of the pair (R.9): one unknown draw leaves it unknown
+    assert res["subspace"]["neighbors"]["0-1"]["size_ratio"] == {"xx": None, "yy": None}
     assert ("subspace[neighbors][0-1][3]: not {'nb': sums, 'block': sums} over the heads covered in the draw "
             "(unknown)") in res["input_problems"]
     assert res["subspace"]["block_above_neighbors"] is False
     assert res["conditions"]["same_subspace"] in OPEN and res["verdict"] == UNDECIDED
     yes = result("yes")
     assert yes["subspace"]["block_above_neighbors"] is True and yes["verdict"] == JA
+
+
+def _sized_draw(f: float, xx: float, yy: float, f_block: float, xx_block: float, yy_block: float) -> dict:
+    """A neighbour value of F over the heads of its draw whose sums are constant over the N_SUB documents: the
+    neighbours with F ``f`` and ⟨x,x⟩, ⟨y,y⟩ per document ``xx``, ``yy``, the block likewise."""
+    def side(fv, a, b):
+        return {"xy": np.full(N_SUB, fv * np.sqrt(a * b)), "xx": np.full(N_SUB, float(a)), "yy": np.full(N_SUB, float(b))}
+    return {"nb": side(f, xx, yy), "block": side(f_block, xx_block, yy_block)}
+
+
+def _sized_neighbors(scale: float = 1.0):
+    """Mutation: the ten draws of the pair 0-1 are :func:`_sized_draw` with F 0.20 against F 0.95 of the block
+    and Σ⟨x,x⟩(nb) / Σ⟨x,x⟩(block) = ``scale`` · 0.1 · (j + 1), Σ⟨y,y⟩(nb) / Σ⟨y,y⟩(block) = ``scale`` · 0.15 · (j + 1)
+    for the draw j: the medians over the ten draws are ``scale`` · 0.55 and ``scale`` · 0.825.  F does not depend
+    on ``scale`` (⟨x,y⟩ grows with the square root of ⟨x,x⟩ · ⟨y,y⟩)."""
+    def apply(bundle: dict) -> None:
+        bundle["subspace"]["neighbors"]["0-1"] = [
+            _sized_draw(0.20, scale * 0.1 * (j + 1) * 3.0, scale * 0.15 * (j + 1) * 2.0, 0.95, 3.0, 2.0)
+            for j in range(10)]
+    return apply
+
+
+def test_the_size_of_the_neighbours_next_to_the_block_is_the_median_ratio_of_their_sums_and_only_described():
+    # wave 3b R.9 (section 6, "Nachbarn"): next to F, how large the neighbours' contribution is against the
+    # block's over the same heads: per draw Σ⟨x,x⟩(nb) / Σ⟨x,x⟩(block) and Σ⟨y,y⟩(nb) / Σ⟨y,y⟩(block), the median
+    # over the pair's draws.  Planted for the pair 0-1: the ratios 0.1 .. 1.0 (median 0.55) and 0.15 .. 1.5
+    # (median 0.825).  The other pairs keep the factory's draws, whose ratio is recomputed from the bundle.
+    b = make_bundle(mutate=_sized_neighbors())
+    res = endpoints.analyse(copy.deepcopy(b), reps=REPS, reps_median=REPS_MEDIAN)
+    got = res["subspace"]["neighbors"]["0-1"]["size_ratio"]
+    assert got["xx"] == pytest.approx(0.55, rel=1e-12) and got["yy"] == pytest.approx(0.825, rel=1e-12), got
+    for pair in ("0-2", "1-2"):
+        draws = b["subspace"]["neighbors"][pair]
+        want = {k: float(np.median([np.sum(d["nb"][k]) / np.sum(d["block"][k]) for d in draws])) for k in ("xx", "yy")}
+        assert res["subspace"]["neighbors"][pair]["size_ratio"] == pytest.approx(want, rel=1e-12), pair
+    # descriptive only: neighbours 100 times as large (F unchanged) change the ratio and nothing else
+    big = endpoints.analyse(make_bundle(mutate=_sized_neighbors(100.0)), reps=REPS, reps_median=REPS_MEDIAN)
+    assert big["subspace"]["neighbors"]["0-1"]["size_ratio"] == pytest.approx({"xx": 55.0, "yy": 82.5}, rel=1e-12)
+    for d_big, d in zip(big["subspace"]["neighbors"]["0-1"]["draws"], res["subspace"]["neighbors"]["0-1"]["draws"]):
+        assert d_big == pytest.approx(d, rel=1e-12) and d["nb"] == pytest.approx(0.20, rel=1e-12), (d_big, d)
+    for key in ("conditions", "verdict", "reasons", "notes", "caveats_not_checked", "contradictions"):
+        assert big[key] == res[key], key
+    assert res["subspace"]["block_above_neighbors"] is True and res["verdict"] == JA, res["verdict"]
+
+
+@pytest.mark.parametrize("draws, want", [
+    (None, {"xx": None, "yy": None}),
+    ([], {"xx": None, "yy": None}),
+    ([_sized_draw(0.2, 1.0, 1.0, 0.9, 2.0, 4.0), None], {"xx": None, "yy": None}),
+    ([_sized_draw(0.2, 1.0, 1.0, 0.9, 2.0, 4.0), _sized_draw(0.2, 3.0, 2.0, 0.9, 2.0, 4.0)], {"xx": 1.0, "yy": 0.375}),
+    ([_sized_draw(0.2, 1.0, 1.0, 0.9, 0.0, 4.0)], {"xx": None, "yy": 0.25}),
+], ids=["no_draws", "empty", "one_draw_unknown", "two_draws", "block_without_xx"])
+def test_the_size_ratio_is_unknown_unless_every_draw_is_known_with_a_positive_block_sum(draws, want):
+    # the median of two ratios is their mean: xx (0.5 + 1.5) / 2 = 1.0, yy (0.25 + 0.5) / 2 = 0.375; a draw
+    # without a value, or a block whose sum is not positive, leaves that ratio unknown (no partial median)
+    assert endpoints._size_ratio(draws) == pytest.approx(want), draws
 
 
 def test_the_neighbour_values_of_f_with_a_seed_whose_links_differ_have_no_value():
@@ -1514,8 +1570,8 @@ def test_the_neighbour_values_of_f_with_a_seed_whose_links_differ_have_no_value(
     res = endpoints.analyse(b, reps=REPS, reps_median=REPS_MEDIAN)
     yes = result("yes")
     for pair in ("0-1", "1-2"):
-        assert res["subspace"]["neighbors"][pair] == [None] * 10
-        assert all(v is not None for v in yes["subspace"]["neighbors"][pair])
+        assert res["subspace"]["neighbors"][pair] == {"draws": [None] * 10, "size_ratio": {"xx": None, "yy": None}}
+        assert all(v is not None for v in yes["subspace"]["neighbors"][pair]["draws"])
     assert res["subspace"]["neighbors"]["0-2"] == yes["subspace"]["neighbors"]["0-2"]
     assert res["subspace"]["block"] == yes["subspace"]["block"]
     assert {p: v["value"] for p, v in res["subspace"]["block_full"].items()} == \
@@ -1544,9 +1600,9 @@ def test_the_seed_whose_links_differ_is_found_by_its_name_not_by_its_position():
     res = endpoints.analyse(make_bundle(seeds=(3, 5, 7), mutate=flag_seed_5), reps=REPS, reps_median=REPS_MEDIAN)
     assert sorted(res["subspace"]["neighbors"]) == sorted(base["subspace"]["neighbors"]) == ["3-5", "3-7", "5-7"]
     for pair in ("3-5", "5-7"):
-        assert res["subspace"]["neighbors"][pair] == [None] * 10
-        assert all(v is not None for v in base["subspace"]["neighbors"][pair])
-    assert all(v is not None for v in res["subspace"]["neighbors"]["3-7"])
+        assert res["subspace"]["neighbors"][pair] == {"draws": [None] * 10, "size_ratio": {"xx": None, "yy": None}}
+        assert all(v is not None for v in base["subspace"]["neighbors"][pair]["draws"])
+    assert all(v is not None for v in res["subspace"]["neighbors"]["3-7"]["draws"])
     assert res["subspace"]["neighbors"]["3-7"] == base["subspace"]["neighbors"]["3-7"]
     assert res["subspace"]["block"] == base["subspace"]["block"]
     assert res["subspace"]["block_above_neighbors"] is False and base["subspace"]["block_above_neighbors"] is True

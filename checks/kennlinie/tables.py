@@ -19,6 +19,11 @@ Two analyses change the rule after the fact and are exact on the stored rows:
 
 The seed criterion "nur Vorzeichen und gepaarter t-Test" and the 3-of-5-seed analysis come from
 the simulation itself (``run.py --seeds 5``).
+
+The alternative "Sperre nur bei L_m < 0 in jedem Seed" of section 13 (``negative_gap_lock:
+jeder_seed``) is counted on the stored rows of the experiments in which the lock kept the main
+analysis from a Nein (counterfactual ``cf.lock``): :func:`lock_needs_every_seed` reads from the
+stored per-seed values whether the alternative lifts that lock (Table 8).
 """
 from __future__ import annotations
 
@@ -131,6 +136,28 @@ def is_wrong(world: str, v: str, rests_on) -> bool:
     if world in NEIN_RIGHT + ("A2",):
         return v == "ja" or (world == "A1" and v == "nein" and list(rests_on) != ["E2"])
     return v in WRONG.get(world, ())
+
+
+def lock_needs_every_seed(r: dict) -> bool:
+    """Does the alternative of section 13, row "Sperre „L_m < 0 belegt“" (``negative_gap_lock:
+    jeder_seed``: "Die Sperre greift nur, wenn L_m < 0 zusätzlich in jedem Seed als Punktschätzung
+    gilt") lift the lock of the main analysis of row ``r``?  True iff no measure with "L_m < 0
+    belegt" (``neg``) has L_m < 0 in every seed.
+
+    Read from the stored per-seed relative gaps ``l`` (``run.py``: l_m(σ) = L_m(σ) / KL_m(A1)(σ),
+    the per-seed values of the test l_m, rounded to four places): l_m(σ) has the sign of L_m(σ),
+    the per-seed value of the test L_m that ``endpoints.Family.shown`` compares with 0, because
+    the per-seed mean of KL_m(A1) is positive.  A negative value that rounds to zero is stored as
+    -0.0 and keeps its sign (``math.copysign``).  Raises ValueError if a measure of ``neg`` has no
+    stored per-seed values or an unknown one (None): its sign cannot be read then."""
+    for m in r["neg"]:
+        values = (r.get("l") or {}).get(m)
+        if not values or any(v is None for v in values):
+            raise ValueError(f"row {r.get('w')} τ {r.get('t')} {r.get('sh')} idx {r.get('i')}: no per-seed l_{m} "
+                             f"of a measure with L_{m} < 0 belegt: {values}")
+        if all(math.copysign(1.0, v) < 0 for v in values):
+            return False
+    return True
 
 
 # --------------------------------------------------------------------------- formatting
@@ -372,32 +399,77 @@ def t_n3(cells: dict) -> str:
                  rows, "llrrrlrr")
 
 
+def _lock_prevents_no(r: dict) -> bool:
+    """The lock "L_m < 0 belegt" kept the main analysis from a Nein (counterfactual ``cf.lock``)."""
+    return r["v"] != "nein" and r["cf"]["lock"] == "nein"
+
+
+def lock_counts(cells: dict) -> dict:
+    """Per world (3-seed cells): ``(x, y)``, y the experiments in which the lock kept the main
+    analysis from a Nein (``cf.lock`` "nein", the verdict not), x those of them in which the
+    alternative "Sperre nur bei L_m < 0 in jedem Seed" lifts that lock (:func:`lock_needs_every_seed`)."""
+    out = {}
+    for w in WORLD_ORDER:
+        rs = [r for t in TAUS for sh in SHARED for r in cells.get((w, t, sh, 3), [])]
+        if rs:
+            locked = [r for r in rs if _lock_prevents_no(r)]
+            out[w] = (sum(lock_needs_every_seed(r) for r in locked), len(locked))
+    return out
+
+
+def lock_sentence(counts: dict) -> str:
+    """The count of :func:`lock_counts` in words: the worlds in which a Nein is right
+    (:data:`NEIN_RIGHT`; there the alternative gives back right Neins) and the other worlds (H1, H2,
+    A2, A3, A4).  The lock only keeps E2 from "widerlegt", so a Nein it prevented rests on E2, and
+    the gap of those worlds is real (in A3 in two of the three seeds; in A2 only a Nein through
+    Kapazität is right): there it gives back wrong Neins, "falschen Nein" (the text of Table 8: "In
+    den Welten H, A2, A3 und A4 wäre das Nein falsch").  Without any 3-seed experiment (``counts``
+    empty, e.g. a file of 5-seed rows) it says so instead of ending in ": .", as it did before."""
+    def part(worlds: list[str], what: str) -> str:
+        x, y = sum(counts[w][0] for w in worlds), sum(counts[w][1] for w in worlds)
+        each = ", ".join(f"{w} {counts[w][0]} von {counts[w][1]}" for w in worlds if counts[w][1])
+        return f"{x} der {y} verhinderten {what} zurück ({each})" if y else "verhinderte die Sperre kein Nein"
+    out = "Sperre nur bei L_m < 0 in jedem Seed (Abschnitt 13, `negative_gap_lock: jeder_seed`): "
+    if not counts:
+        return out + "keine 3-Seed-Experimente."
+    right = [w for w in WORLD_ORDER if w in counts and w in NEIN_RIGHT]
+    other = [w for w in WORLD_ORDER if w in counts and w not in NEIN_RIGHT]
+    if right:
+        out += f"in den Welten, in denen ein Nein richtig ist ({', '.join(right)}), {part(right, 'richtigen Nein')}"
+    if other:
+        out += (("; in den übrigen Welten" if right else "in den Welten") + f" ({', '.join(other)}) "
+                + part(other, "falschen Nein"))
+    return out + "."
+
+
 def t_withdrawn(cells: dict) -> str:
     rows = []
+    locks = lock_counts(cells)
     for w in WORLD_ORDER:
-        lock = train = rstar = n = 0
+        train = train_yes = rstar = n = 0
         per = []
         for t in TAUS:
             for sh in SHARED:
                 rs = cells.get((w, t, sh, 3), [])
                 if not rs:
                     continue
+                a = sum(_lock_prevents_no(r) for r in rs)
+                b = sum(r["v"] != "nein" and r["cf"]["train"] == "nein" for r in rs)
                 if w in NEIN_RIGHT:
-                    a = sum(r["v"] != "nein" and r["cf"]["lock"] == "nein" for r in rs)
-                    b = sum(r["v"] != "nein" and r["cf"]["train"] == "nein" for r in rs)
                     per.append(a + b)
-                    lock, train = lock + a, train + b
-                else:
-                    a = sum(r["v"] != "nein" and r["cf"]["lock"] == "nein" for r in rs)
-                    b = sum(r["v"] != "nein" and r["cf"]["train"] == "nein" for r in rs)
-                    lock, train = lock + a, train + b
+                train += b
+                train_yes += sum(r["v"] != "ja" and r["cf"]["train"] == "ja" for r in rs)
                 rstar += sum(r["v"] != "ja" and r["cf"]["rstar"] == "ja" for r in rs)
                 n += len(rs)
         if not n:
             continue
-        rows.append([w, n, lock, train, (max(per) if per else "–"), rstar, pct(rstar, n, 2)])
-    out = table(["Welt", "n", "Sperre „L_m < 0 belegt“ verhindert ein Nein", "„nicht austrainiert“ verhindert ein Nein",
-                 "höchstens je Zelle (beide)", "unbekanntes r* verhindert ein Ja", "dasselbe in %"], rows, "lrrrrrr")
+        back, lock = locks[w]
+        rows.append([w, n, lock, back, train, (max(per) if per else "–"), train_yes, rstar, pct(rstar, n, 2)])
+    out = table(["Welt", "n", "Sperre „L_m < 0 belegt“ verhindert ein Nein",
+                 "davon zurück, wenn L_m < 0 in jedem Seed gelten muss", "„nicht austrainiert“ verhindert ein Nein",
+                 "höchstens je Zelle (Sperre und nicht austrainiert)", "„nicht austrainiert“ verhindert ein Ja",
+                 "unbekanntes r* verhindert ein Ja", "dasselbe in %"], rows, "lrrrrrrrr")
+    out += "\n\n" + lock_sentence(locks)
     per_cell = []
     for w in NEIN_RIGHT:
         row, n = [w], set()
@@ -419,10 +491,14 @@ def t_withdrawn(cells: dict) -> str:
         for t in TAUS:
             for sh in SHARED:
                 rs = cells.get((w, t, sh, 3), [])
-                lk = [r["i"] for r in rs if r["v"] != "nein" and r["cf"]["lock"] == "nein"]
+                lk = [r["i"] for r in rs if _lock_prevents_no(r)]
+                lk_back = [r["i"] for r in rs if _lock_prevents_no(r) and lock_needs_every_seed(r)]
                 tr = [r["i"] for r in rs if r["v"] != "nein" and r["cf"]["train"] == "nein"]
+                tr_yes = [r["i"] for r in rs if r["v"] != "ja" and r["cf"]["train"] == "ja"]
                 rk = [r["i"] for r in rs if r["v"] != "ja" and r["cf"]["rstar"] == "ja"]
-                for what, ids in (("Sperre", lk), ("nicht austrainiert", tr), ("r* unbekannt", rk)):
+                for what, ids in (("Sperre", lk), ("Sperre, zurück mit „L_m < 0 in jedem Seed“", lk_back),
+                                  ("nicht austrainiert", tr), ("nicht austrainiert, Ja", tr_yes),
+                                  ("r* unbekannt", rk)):
                     if ids:
                         lines.append(f"- {w}, τ = {tau_s(t)}, gem. Anteil {sh_s(sh)}, {what}: idx "
                                      + ", ".join(str(i) for i in sorted(ids)) + f" (von {len(rs)})")
@@ -585,9 +661,15 @@ def build(paths: list[str], step: int = 9) -> str:
         "Gezählt sind die Experimente, in denen das Urteil kein Nein ist, mit der Voraussetzung aber Nein wäre "
         "(Sperre: E2 widerlegt bis auf „für kein Maß ist L_m < 0 belegt“; nicht austrainiert: A2 gilt als "
         "austrainiert, also gelten die Widerlegungen von E1, E2, E4 und des Teils „Block“ von Unterraum, die nur "
-        "daran scheitern, Abschnitt 4), und die, in denen es kein Ja ist, mit bekanntem r* (dem "
-        "kleinsten tragenden Rang) aber Ja wäre. In den Welten H, A2, A3 und A4 wäre das Nein falsch; "
-        "die Spalte „höchstens je Zelle“ gilt nur für die Welten, in denen ein Nein richtig ist.",
+        "daran scheitern, Abschnitt 4), und die, in denen es kein Ja ist, mit der Voraussetzung aber Ja wäre "
+        "(nicht austrainiert: seit dem Regelcode von Welle 3b ist mit einem nicht austrainierten A2 auch E3 und "
+        "Kapazität nicht erfüllt und r* unbekannt, Abschnitt 4, und die Gegenprobe hebt auch das auf; r*: mit "
+        "bekanntem r*, dem kleinsten tragenden Rang, wo ein kleinerer Rang weder auswertbar noch gekürzt ist). "
+        "„Davon zurück“: die Experimente der Spalte davor, in denen kein Maß mit „L_m < 0 belegt“ in jedem Seed "
+        "L_m < 0 hat (aus den gespeicherten l_m je Seed, die das Vorzeichen von L_m tragen). Dort hebt die "
+        "Alternative aus Abschnitt 13 die Sperre der Hauptanalyse auf, und es gilt das Nein der Gegenprobe; die "
+        "Varianten stehen dabei, wie sie mit der Vorgabe gerechnet sind. In den Welten H, A2, A3 und A4 wäre das "
+        "Nein falsch; die Spalte „höchstens je Zelle“ gilt nur für die Welten, in denen ein Nein richtig ist.",
         "",
         t_withdrawn(cells),
         "",
