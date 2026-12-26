@@ -892,6 +892,21 @@ def _nb_half_of_dense_credit_without_comparison(spec):
     spec["neighbors"]["uncovered_share"][:] = 0.50
 
 
+def links_differ_in(*seeds):
+    """Mutation: ``links_differ`` True for the seeds at these positions of the budget arm, False for the others: the
+    strong links of their evaluation are not those of baselines.json, so their neighbour control is not used."""
+    def mutate(bundle):
+        differ = np.zeros(len(bundle["seeds"]), dtype=bool)
+        differ[list(seeds)] = True
+        bundle["neighbors"]["links_differ"] = differ
+    return mutate
+
+
+@scenario("nb_links_differ_in_seed_1")
+def _nb_links_differ_in_seed_1(spec):
+    return links_differ_in(1)
+
+
 C_INDEX = STAGES.index("r2") - 1                 # c = 2 of the baseline: its column in the stages none .. r8
 
 
@@ -2125,9 +2140,11 @@ def test_the_noise_threshold_of_a_draw_is_over_all_query_heads(removal, counts):
     # D^nb_h(nichts) / Hq, not the mean over its covered heads.  Planted: four heads, every draw covers three and
     # raises the KA of each by `removal` times the threshold (of the fourth by 100 times, which is not the draw's).
     # So it raises the layer's KA by 3 x 1.2 / 4 = 0.9 times the threshold (no draw counts) or by 3 x 1.4 / 4 = 1.05
-    # times (every draw counts).  The neighbours keep 80 %, the dense blocks 5 %: none is at most as large.
+    # times (every draw counts).  The neighbours keep 80 %, the dense blocks 5 %: none is at most as large.  The
+    # dense blocks raise the KA of every head by 2 times the threshold, over the three covered heads by 3 x 2 / 4 =
+    # 1.5 times: above the threshold that their removal must pass as well.
     nb = specificity(per_head([True, True, True, False], [removal] * 3 + [100.0], [0.8 * removal] * 3 + [80.0],
-                              [1.0] * 4, [0.05] * 4))
+                              [2.0] * 4, [0.1] * 4))
     assert [p["counting"] for p in nb["per_seed"]] == [N_DRAWS if counts else 0] * 3
     if counts:
         assert nb["n_counting"] == 3 * N_DRAWS and nb["testable"] is True and nb["specific"] is True
@@ -2156,13 +2173,245 @@ def test_a_draw_whose_heads_hold_no_dense_damage_does_not_count(dense_none):
 def test_a_draw_counts_only_where_the_dense_damage_of_its_heads_is_known(nan_head, stage, counts):
     # An unknown dense damage (NaN) in a head the draw covers leaves rho_D,j unknown: the draw does not count
     # (section 4: "Ein unbekannter Wert zählt nie für ein Bestehen oder ein Widerlegen").  One in a head the draw
-    # does not cover is not read.  Every draw covers heads 0 and 1.
-    dense_none, dense_c = [1.0] * 4, [0.05] * 4
+    # does not cover is not read.  Every draw covers heads 0 and 1; the dense blocks raise the KA of each head by 4
+    # times the threshold (over the two covered heads by 2 x 4 / 4 = 2 times, above the threshold) and keep 5 %.
+    dense_none, dense_c = [4.0] * 4, [0.2] * 4
     (dense_c if stage == "c" else dense_none)[nan_head] = np.nan
     nb = specificity(per_head([True, True, False, False], [4.0, 4.0, 0.0, 0.0], [3.2, 3.2, 0.0, 0.0], dense_none,
                               dense_c))
     assert nb["n_counting"] == (3 * N_DRAWS if counts else 0)
     assert nb["testable"] is counts and nb["specific"] is (True if counts else None)
+
+
+@pytest.mark.parametrize("factor, counts", [(0.5, False), (1.0, False), (2.0, True)])
+def test_a_draw_counts_only_if_removing_the_dense_blocks_in_its_heads_passes_the_noise_floor(factor, counts):
+    # Section 6, "Nachbarn": "Auch das Entfernen der dichten Blöcke muss die Attention-KL in diesen Heads um mehr
+    # als 0,1 % von KA(A2) erhöhen, gemessen wie bei der Ziehung; bei einem kleineren Schaden wäre ihr Restschaden
+    # ein Verhältnis aus Rauschen."  Measured as for the draw: sum_{h in V_j} D_h(nichts) / Hq against the same
+    # floor (0.1 % of KA(A2), mean over seeds and documents), strictly greater.  Every draw covers heads 0 and 1 of
+    # four and raises their KA by 8 times the floor each (4 times over the layer) and keeps 80 % at c = 2; the dense
+    # blocks raise the KA of every head by 2 x factor times the floor and keep 5 %, so that their removal raises
+    # the layer's KA over the covered heads by 2 x (2 x factor) / 4 = factor times the floor: 0.5 and exactly 1.0
+    # (not more) leave no draw counting, 2.0 leaves every draw counting (none at most as large: specific).
+    dense = [2.0 * factor] * 4
+    b = endpoints.prepare(build(default_spec(), per_head([True, True, False, False], [8.0, 8.0, 0.0, 0.0],
+                                                         [6.4, 6.4, 0.0, 0.0], dense, [0.05 * x for x in dense])))
+    floor = 1e-3 * b["arms"]["A2"]["kl"]["primary"]["KA"].mean()
+    nb = b["neighbors"]
+    assert (nb["ka_dense_head"][:, 0, :2].sum(axis=-1) / 4 == factor * floor).all()      # exactly the planted factor
+    assert (nb["ka_damage_head"][:, :, 0, :2].sum(axis=-1) / 4 == 4.0 * floor).all()
+    res = endpoints.neighbor_specificity(b, b["blocks"]["A2"]["primary"], [2, 2, 2])
+    assert [p["counting"] for p in res["per_seed"]] == [N_DRAWS if counts else 0] * 3
+    if counts:
+        assert res["testable"] is True and res["specific"] is True and res["pooled_share"] == 0.0
+        assert [p["rho_dense_mean"] for p in res["per_seed"]] == pytest.approx([0.05] * 3, rel=1e-12)
+    else:
+        assert res["testable"] is False and res["specific"] is None
+        assert res["reason"] == "fewer than half of the planned draws count"
+
+
+@pytest.mark.parametrize("side, covered_heads, counts", [
+    ("draw", [6.0, -3.0], False), ("draw", [8.0, -2.0], True),
+    ("dense", [6.0, -3.0], False), ("dense", [8.0, -2.0], True),
+], ids=["draw_net_below", "draw_net_above", "dense_net_below", "dense_net_above"])
+def test_both_removals_are_summed_with_their_sign_over_the_covered_heads(side, covered_heads, counts):
+    # Section 6, "Nachbarn": "Gemessen wird beides als Summe der Änderungen der Attention-KL je Head über die
+    # gedeckten Heads, mit Vorzeichen, geteilt durch die Zahl aller Heads der Schicht."  Every draw covers heads 0
+    # and 1 of four.  On the side named, their KA changes by the two planted multiples of the floor (0.1 % of
+    # KA(A2)), the other side raises each by 8 times the floor (4 times over the layer); the draws keep 80 % at c = 2,
+    # the dense blocks 5 %.  With the sign, 6 and -3 raise the layer's KA by 3 / 4 = 0.75 times the floor, not more
+    # than the floor (without the sign 6 / 4 = 1.5 times would pass), so no draw counts; 8 and -2 raise it by
+    # 6 / 4 = 1.5 times, and every draw counts (none at most as large: specific).
+    other = [8.0, 8.0, 0.0, 0.0]
+    planted = [*covered_heads, 0.0, 0.0]
+    nb_none, dense_none = (planted, other) if side == "draw" else (other, planted)
+    res = specificity(per_head([True, True, False, False], nb_none, [0.8 * x for x in nb_none], dense_none,
+                               [0.05 * x for x in dense_none]))
+    assert [p["counting"] for p in res["per_seed"]] == [N_DRAWS if counts else 0] * 3
+    if counts:
+        assert res["testable"] is True and res["specific"] is True and res["pooled_share"] == 0.0
+    else:
+        assert res["testable"] is False and res["reason"] == "fewer than half of the planned draws count"
+
+
+def test_a_draw_needs_a_positive_dense_damage_in_its_heads_also_below_a_negative_floor():
+    # rho_D,j = sum_V D_h(c) / sum_V D_h(nichts) is a residual ratio only with a positive denominator.  The floor is
+    # 0.1 % of KA(A2), a KL, so "removing the dense blocks raises the KL by more than the floor" implies it; the rule
+    # code keeps the positive denominator as a condition of its own, so that a bundle whose intact KA(A2) is
+    # negative (not a KL, floor below 0) cannot let a draw count on a ratio of two negative sums.  Planted: every
+    # draw covers heads 0 and 1 and raises their KA by 4 times |floor|; the dense blocks lower the KA of the two
+    # heads by 1 x |floor| in sum (1 and -2) and by 0.05 x that at c = 2, so that their ratio is a positive 5 %;
+    # the intact KA of the block negated.  No draw counts.
+    dense = [1.0, -2.0, 1.0, 2.0]
+    b = endpoints.prepare(build(default_spec(), per_head([True, True, False, False], [4.0, 4.0, 0.0, 0.0],
+                                                         [3.2, 3.2, 0.0, 0.0], dense, [0.05 * x for x in dense])))
+    blk = b["blocks"]["A2"]["primary"]
+    ka = blk["kl_stage"]["KA"].copy()
+    ka[:, 0] = -ka[:, 0]
+    negative = {**blk, "kl_stage": {**blk["kl_stage"], "KA": ka}}
+    assert endpoints.NOISE_REL * ka[:, 0].mean() < 0
+    res = endpoints.neighbor_specificity(b, negative, [2, 2, 2])
+    assert [p["counting"] for p in res["per_seed"]] == [0, 0, 0] and res["testable"] is False
+    assert res["reason"] == "fewer than half of the planned draws count"
+    assert endpoints.neighbor_specificity(b, blk, [2, 2, 2])["n_counting"] == 0        # the positive floor: neither
+
+
+def dense_removal_per_seed(factors):
+    """Mutation: per-head arrays for four query heads, each covered in every draw.  Every draw raises the KA of every
+    head by 4 times the noise floor of the draws (0.1 % of KA(A2)) and keeps 80 % of it at c = 2; the dense blocks
+    raise the KA of every head of seed s by ``factors[s]`` times the floor and keep 5 % of it."""
+    def mutate(bundle):
+        per_head([True] * 4, [4.0] * 4, [3.2] * 4, [1.0] * 4, [0.05] * 4)(bundle)
+        bundle["neighbors"]["ka_dense_head"] *= np.asarray(factors, dtype=np.float64)[:, None, None]
+    return mutate
+
+
+def test_the_noise_floor_of_the_dense_side_can_leave_the_specificity_not_testable():
+    # A planted case in which the floor of the dense side moves E4 from "specific" to "not testable".  Every draw
+    # raises the attention KL by 4 times the floor and keeps 80 % at c = 2; the dense blocks keep 5 %.  Removing
+    # the dense blocks raises the KL by 2 times the floor in every seed (first) or, in the seeds 0 and 1, by half
+    # of it (second).  First: all 120 draws count, none is at most as large: specific.  Second: the draws of the
+    # seeds 0 and 1 pass the floor by their own damage, and the dense blocks' residual in their heads is known and
+    # positive (the rule before wave 2c let them count), but the dense side does not pass the floor ("bei einem
+    # kleineren Schaden wäre ihr Restschaden ein Verhältnis aus Rauschen"): only the 40 draws of seed 2 count.
+    # "Zählt über die Seeds mit Block weniger als die Hälfte der geplanten Ziehungen ..., ist die Spezifität nicht
+    # prüfbar": 40 < 60.
+    specific = specificity(dense_removal_per_seed((2.0, 2.0, 2.0)))
+    assert specific["n_counting"] == 3 * N_DRAWS and specific["testable"] is True and specific["specific"] is True
+    b = endpoints.prepare(build(default_spec(), dense_removal_per_seed((0.5, 0.5, 2.0))))
+    floor = 1e-3 * b["arms"]["A2"]["kl"]["primary"]["KA"].mean()
+    nb = b["neighbors"]
+    assert (nb["ka_damage_head"][:, :, 0].sum(axis=-1) / 4 == 4.0 * floor).all()        # every draw passes the floor
+    assert (nb["ka_dense_head"][:, 0].sum(axis=-1) / 4 == [0.5 * floor, 0.5 * floor, 2.0 * floor]).all()
+    assert np.isfinite(nb["ka_dense_head"]).all() and (nb["ka_dense_head"][:, [0, C_INDEX]] > 0).all()
+    res = endpoints.neighbor_specificity(b, b["blocks"]["A2"]["primary"], [2, 2, 2])
+    assert [p["counting"] for p in res["per_seed"]] == [0, 0, N_DRAWS] and res["n_counting"] == N_DRAWS
+    assert res["n_draws"] == 3 * N_DRAWS and res["testable"] is False and res["specific"] is None
+    assert res["reason"] == "fewer than half of the planned draws count"
+
+
+# --------------------------------------------------------------------------- E4, neighbours: links of the evaluation
+# Section 6, "Nachbarn": the neighbour sets of a seed are drawn to match the credit of the dense blocks on its strong
+# links.  A seed whose evaluation has other strong links than baselines.json (neighbors["links_differ"]) has no
+# usable neighbour control: every neighbour quantity of it is unknown.  "Fehlt eine dieser Angaben für einen Seed mit
+# Block, ist die Spezifität nicht prüfbar."
+def test_e4_specificity_is_not_testable_when_the_links_of_a_seed_with_a_block_differ():
+    # The baseline with the links of seed 1 not those of baselines.json: its neighbour arrays hold finite values,
+    # but they are not used (prepare makes them unknown), so the specificity is not testable for that reason, E4
+    # is not met and the verdict is no "Ja".  Seeds 0 and 2 keep their draws.
+    b = endpoints.prepare(bundle("nb_links_differ_in_seed_1"))
+    nb = b["neighbors"]
+    base = endpoints.prepare(bundle("baseline"))["neighbors"]
+    assert nb["links_differ"].tolist() == [False, True, False]
+    for key in endpoints.LINK_BASED_NEIGHBOR_ARRAYS:
+        assert np.isnan(nb[key][1]).all() and np.isfinite(base[key][1]).all()
+        np.testing.assert_array_equal(nb[key][[0, 2]], base[key][[0, 2]])
+    for key in ("covered", "ka_dense_head"):
+        np.testing.assert_array_equal(nb[key], base[key])
+    assert ("neighbors: the strong links of the evaluation of the seeds [1] are not those of baselines.json "
+            "(links_differ); their neighbour control is not used: every neighbour quantity of these seeds and every "
+            "neighbour value of F with them is unknown") in b[endpoints.PREPARED]["problems"]
+    res = endpoints.neighbor_specificity(b, b["blocks"]["A2"]["primary"], [2, 2, 2])
+    assert res["testable"] is False and res["specific"] is None and res["links_differ"] == [False, True, False]
+    assert res["reason"] == ("the neighbour control of a seed with a dense block is not used: the strong links of its "
+                             "evaluation are not those of baselines.json")
+    assert [p["counting"] for p in res["per_seed"]] == [N_DRAWS, 0, N_DRAWS]
+    in_analysis = few("nb_links_differ_in_seed_1")["neighbors"]
+    for key in ("specific", "testable", "reason", "links_differ", "n_counting", "n_draws"):
+        assert in_analysis[key] == res[key], key
+    assert state("nb_links_differ_in_seed_1", E4) in OPEN and result("nb_links_differ_in_seed_1")["verdict"] != JA
+    assert state("baseline", E4) == PASS and result("baseline")["verdict"] == JA
+
+
+def test_e4_specificity_does_not_read_the_neighbour_control_of_a_seed_without_block():
+    # Only the seeds with a dense block take part: seed 2 without dense neuron and with links that differ leaves
+    # the specificity testable on the draws of the seeds 0 and 1, as without the difference.
+    def mutate(bundle):
+        _damage_share_unknown_in(2)(bundle)
+        links_differ_in(2)(bundle)
+    spec = default_spec()
+    drop_dense(spec, 2)
+    b = endpoints.prepare(build(spec, mutate))
+    assert [p for p in b[endpoints.PREPARED]["problems"] if "neighbors" in p] == [
+        "neighbors: the strong links of the evaluation of the seeds [2] are not those of baselines.json "
+        "(links_differ); their neighbour control is not used: every neighbour quantity of these seeds and every "
+        "neighbour value of F with them is unknown"]
+    nb = endpoints.neighbor_specificity(b, b["blocks"]["A2"]["primary"], [2, 2, None])
+    assert nb["testable"] is True and nb["specific"] is True and nb["links_differ"] == [False, False, True]
+    assert nb["n_counting"] == nb["n_draws"] == 2 * N_DRAWS
+    without = specificity(_damage_share_unknown_in(2), spec_change=lambda spec: drop_dense(spec, 2), c=(2, 2, None))
+    for key in ("specific", "testable", "reason", "per_seed", "n_draws", "n_draws_stored", "n_counting",
+                "pooled_share", "worst_seed_share"):
+        assert nb[key] == without[key], key
+    assert without["links_differ"] == [False, False, False]
+    assert nb["uncovered_share"][:2] == without["uncovered_share"][:2] == [0.0, 0.0]
+    assert np.isnan(nb["uncovered_share"][2]) and without["uncovered_share"][2] == 0.0      # seed 2: not used
+
+
+# The neighbour arrays that rest on the strong links of a seed's evaluation (its draws are matched to the credit of
+# the dense blocks on these links; the shares without comparison set are shares of that credit and of the damage
+# measured with these draws), named here and not read from the rule code: a key that the rule code leaves out of
+# its list then shows.
+LINK_BASED = ("ka_damage", "ka_damage_head", "uncovered_share", "uncovered_damage_share")
+
+
+def _shares_without_comparison_set(bundle):
+    """Mutation: finite shares without comparison set that differ by seed: 0.1, 0.2, 0.3 of the dense credit and
+    0.05, 0.15, 0.25 of the damage S_KA(nichts)."""
+    bundle["neighbors"]["uncovered_share"] = np.array([0.1, 0.2, 0.3])
+    bundle["neighbors"]["uncovered_damage_share"] = np.array([0.05, 0.15, 0.25])
+
+
+@pytest.mark.parametrize("seed", [1, 2], ids=["seed_with_block", "seed_without_block"])
+def test_every_link_based_neighbour_quantity_of_a_seed_whose_links_differ_is_unknown(seed):
+    # Review of wave 2c (RA-T2): every neighbour array of the seed whose links differ holds finite values, its shares
+    # without comparison set among them (seed 1: 0.2 of the dense credit and 0.15 of the damage; seed 2: 0.3 and
+    # 0.25).  prepare makes every link-based one of them unknown, in a seed with a dense block (seed 1) as in one
+    # without (seed 2, no dense neuron), and leaves everything else as in the same bundle without the difference:
+    # the other seeds, which heads a draw covers and the dense blocks' damage (not link-based).  With seed 1 the
+    # specificity is not testable for that reason; with seed 2 the seeds 0 and 1 decide it as without the
+    # difference, and the result shows the shares of seed 2 as unknown, not as the values of its evaluation.
+    def spec_of_seed():
+        spec = default_spec()
+        if seed == 2:
+            drop_dense(spec, 2)
+        return spec
+
+    def flag(bundle):
+        _shares_without_comparison_set(bundle)
+        links_differ_in(seed)(bundle)
+
+    c = [2, 2, 2] if seed == 1 else [2, 2, None]
+    b = endpoints.prepare(build(spec_of_seed(), flag))
+    base = endpoints.prepare(build(spec_of_seed(), _shares_without_comparison_set))
+    nb, nb_base = b["neighbors"], base["neighbors"]
+    assert nb["links_differ"].tolist() == [s == seed for s in range(3)]
+    assert nb_base["links_differ"].tolist() == [False] * 3
+    assert nb_base["uncovered_share"].tolist() == [0.1, 0.2, 0.3]
+    assert nb_base["uncovered_damage_share"].tolist() == [0.05, 0.15, 0.25]
+    others = [s for s in range(3) if s != seed]
+    for key in LINK_BASED:
+        assert np.isfinite(nb_base[key]).all(), key
+        assert np.isnan(nb[key][seed]).all(), key
+        np.testing.assert_array_equal(nb[key][others], nb_base[key][others], err_msg=key)
+    for key in ("covered", "ka_dense_head"):
+        np.testing.assert_array_equal(nb[key], nb_base[key], err_msg=key)
+    res = endpoints.neighbor_specificity(b, b["blocks"]["A2"]["primary"], c)
+    without = endpoints.neighbor_specificity(base, base["blocks"]["A2"]["primary"], c)
+    assert without["testable"] is True and without["specific"] is True
+    assert without["uncovered_share"] == [0.1, 0.2, 0.3] and without["uncovered_damage_share"] == [0.05, 0.15, 0.25]
+    if seed == 1:
+        assert res["testable"] is False and res["specific"] is None
+        assert res["reason"] == ("the neighbour control of a seed with a dense block is not used: the strong links of "
+                                 "its evaluation are not those of baselines.json")
+        assert [p["counting"] for p in res["per_seed"]] == [N_DRAWS, 0, N_DRAWS]
+        assert "uncovered_share" not in res and "uncovered_damage_share" not in res
+    else:
+        for key in ("specific", "testable", "reason", "per_seed", "n_draws", "n_draws_stored", "n_counting",
+                    "pooled_share", "worst_seed_share"):
+            assert res[key] == without[key], key
+        assert res["uncovered_share"][:2] == [0.1, 0.2] and np.isnan(res["uncovered_share"][2])
+        assert res["uncovered_damage_share"][:2] == [0.05, 0.15] and np.isnan(res["uncovered_damage_share"][2])
 
 
 @pytest.mark.parametrize("excess, at_most", [(0.0, True), (2.0 ** -4, False)], ids=["equal", "above"])

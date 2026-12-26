@@ -11,7 +11,9 @@ order idx 0, 1, 2, ... with all cells of one idx together, so a run that stops e
 leaves every cell with about the same number of experiments.
 
 The analysis is the package's own ``analyse`` (``reps=4000``, ``reps_median=500``, ``boot_seed=0``),
-unchanged; which package is imported decides which rule code runs.  ``--expect-package DIR`` makes
+unchanged; which package is imported decides which rule code runs.  An analysis whose
+``input_problems`` is not empty (``sim.py`` does not write the form that rule code reads) makes
+the experiment an error row instead of a row with a verdict.  ``--expect-package DIR`` makes
 every process check that ``dauerfeuer`` comes from ``DIR``.  The first row of every invocation
 (``_meta``) records the package path and the SHA-256 of ``endpoints.py``, ``verdict.py``,
 ``stats.py`` and ``gates.py``; every row carries ``cv``, the first 12 hex digits of the SHA-256 of
@@ -44,6 +46,12 @@ the package files are not touched.
 Output: gzip, one JSON object per line, possibly several gzip members (one per invocation, with a
 sync flush every ``FLUSH_ROWS`` rows).  A member cut off by a killed run is repaired on the next
 start (its complete rows are kept).  Row fields are listed in README.md.
+
+Exit status: 0 when every experiment this invocation ran has a row with a verdict (also when
+``--seconds`` stopped it early: the same command continues); 5 when at least one ended in an error
+row (stderr names how many and the first error; the next start retries it); 2 when another
+process writes to the same file; 3 when the file holds rows of another rule code; 4 when
+``--recompute-cf`` found a row that did not come out the same.
 """
 from __future__ import annotations
 
@@ -290,15 +298,26 @@ def _sign_and_t(orig):
 
 def analyse(bundle: dict, criterion: str = "pre") -> dict:
     """The package's analysis; ``criterion='st'``: with the seed criterion "nur Vorzeichen und
-    gepaarter t-Test" (monkeypatch of ``stats.seed_criterion`` for this call only)."""
+    gepaarter t-Test" (monkeypatch of ``stats.seed_criterion`` for this call only).
+
+    Raises ValueError if the rule code names an input problem (``input_problems`` of its result):
+    every simulated bundle is complete by construction, so a problem means that ``sim.py`` does
+    not write the form this rule code reads.  The rule code sets such an input aside as unknown and
+    goes on, so the verdict would change without an error; here the experiment becomes an error
+    row instead (recorded, counted and retried on the next start)."""
     orig = stats.seed_criterion
     if criterion == "st":
         stats.seed_criterion = _sign_and_t(orig)
     try:
         with threadpool_limits(limits=1, user_api="blas"):
-            return ep.analyse(bundle, reps=REPS, reps_median=REPS_MEDIAN, boot_seed=BOOT_SEED)
+            res = ep.analyse(bundle, reps=REPS, reps_median=REPS_MEDIAN, boot_seed=BOOT_SEED)
     finally:
         stats.seed_criterion = orig
+    problems = res["input_problems"]
+    if problems:
+        raise ValueError(f"the rule code names {len(problems)} input problems in the simulated bundle (sim.py does not "
+                         f"write the form it reads); the first: {problems[0]}")
+    return res
 
 
 def experiment(key: tuple) -> dict:
@@ -409,7 +428,9 @@ def recompute_cf(a, rows: list[dict], selection: set, cv: dict) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def parser() -> argparse.ArgumentParser:
+    """The command line of :func:`main`.  ``compare.py`` reads the ``argv`` that the ``_meta`` rows
+    record with it, to know which experiments an invocation asked for (:func:`selection`)."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True, help="output file (.jsonl.gz), appended to")
     ap.add_argument("--worlds", default=",".join(sim.WORLD_ORDER))
@@ -426,17 +447,31 @@ def main(argv=None) -> int:
     ap.add_argument("--recompute-cf", action="store_true",
                     help="re-run the stored 3-seed rows of the selection with A2 not trained out and replace "
                          "their counterfactuals (cf); every other field must come out the same")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def selection(a: argparse.Namespace) -> list[tuple]:
+    """The experiments an invocation with the parsed arguments ``a`` asks for, in the order in which
+    it runs them: idx ``start`` .. ``start + n - 1``, for each idx every world, tau and shared part;
+    keys (world, tau, shared, idx, seeds) as :func:`row_key` makes them from a row."""
+    worlds = a.worlds.split(",")
+    taus = [float(x) for x in a.taus.split(",")]
+    shared = [float(x) for x in a.shared.split(",")]
+    return [(w, t, sh, i, a.seeds) for i in range(a.start, a.start + a.n) for w in worlds for t in taus
+            for sh in shared]
+
+
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else [str(x) for x in argv]   # recorded in the _meta row
+    ap = parser()
+    a = ap.parse_args(args)
     warnings.filterwarnings("ignore", category=RuntimeWarning)
 
     cv = _import_package(a.expect_package)
     _CV["cv"] = cv["cv"]
-    worlds = a.worlds.split(",")
-    unknown = [w for w in worlds if w not in sim.WORLDS]
+    unknown = [w for w in a.worlds.split(",") if w not in sim.WORLDS]
     if unknown:
         ap.error(f"unknown worlds {unknown}")
-    taus = [float(x) for x in a.taus.split(",")]
-    shared = [float(x) for x in a.shared.split(",")]
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     # one writer per output file; the lock lives in the temporary directory, not next to the results
@@ -457,23 +492,23 @@ def main(argv=None) -> int:
         print(f"{a.out} holds rows of another rule code (cv {', '.join(other)}; now {cv['cv']}): "
               "write to a new file", file=sys.stderr)
         return 3
-    selection = [(w, t, sh, i, a.seeds) for i in range(a.start, a.start + a.n) for w in worlds for t in taus
-                 for sh in shared]
+    asked = selection(a)
     if a.recompute_cf:
         if a.seeds != 3:
             ap.error("--recompute-cf: only 3-seed rows carry counterfactuals")
-        return recompute_cf(a, rows, {(w, float(t), float(sh), i, S) for w, t, sh, i, S in selection}, cv)
+        return recompute_cf(a, rows, {(w, float(t), float(sh), i, S) for w, t, sh, i, S in asked}, cv)
     done_keys = {row_key(r) for r in rows if "_meta" not in r and "error" not in r}
-    todo = [k for k in selection if (k[0], float(k[1]), float(k[2]), k[3], k[4]) not in done_keys]
+    todo = [k for k in asked if (k[0], float(k[1]), float(k[2]), k[3], k[4]) not in done_keys]
     print(f"rule code {cv['cv']} from {cv['package']}; {len(todo)} experiments to run, "
           f"{len(done_keys)} rows already in {a.out}", flush=True)
 
-    meta = {"_meta": {"event": "start", "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "argv": sys.argv[1:],
+    meta = {"_meta": {"event": "start", "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "argv": args,
                       **cv, "harness": harness(), "reps": REPS, "reps_median": REPS_MEDIAN, "boot_seed": BOOT_SEED,
                       "procs": a.procs, "todo": len(todo), "python": platform.python_version(),
                       "numpy": np.__version__}}
     t0 = time.time()
     n_done = n_err = 0
+    first_error = None
     stopped = False
     with gzip.open(a.out, "at", encoding="utf-8") as fh:
         fh.write(json.dumps(meta, separators=(",", ":")) + "\n")
@@ -484,7 +519,10 @@ def main(argv=None) -> int:
                 for row in pool.imap_unordered(experiment, todo, chunksize=1):
                     fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
                     n_done += 1
-                    n_err += "error" in row
+                    if "error" in row:
+                        n_err += 1
+                        if first_error is None:
+                            first_error = f"{row_key(row)}: {row['error'][:300]}"
                     pending += 1
                     if pending >= FLUSH_ROWS or time.time() - last > FLUSH_SECONDS:
                         fh.flush()             # GzipFile: sync flush, complete rows readable
@@ -501,6 +539,10 @@ def main(argv=None) -> int:
                          "stopped_by_budget": stopped, "procs": a.procs}}
         fh.write(json.dumps(end, separators=(",", ":")) + "\n")
     print(f"finished: {n_done} experiments ({n_err} errors) in {time.time() - t0:.0f} s", flush=True)
+    if n_err:
+        print(f"{n_err} of {n_done} experiments ended in an error row (retried on the next start); the first: "
+              f"{first_error}", file=sys.stderr, flush=True)
+        return 5
     return 0
 
 

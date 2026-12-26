@@ -56,17 +56,23 @@ dauerfeuer status       --config configs/pythia410m_core.yaml --out OUT
 `run-all` trainiert, misst, zerlegt und vergleicht; jeder Schritt überspringt, was schon fertig
 ist. `report` braucht keine GPU und kein Modell: Es liest nur die Ergebnisdateien und schreibt
 `OUT/runs/<experiment>/report/` (`bericht.md`, `summary.json`); `report --seeds 0,1,2` wertet nur
-diese Seeds aus, wenn die Config weitere plant (die gestaffelte Option der Präregistrierung,
-Abschnitt 13); nennt `--seeds` alle Seeds der Config, ist es der vollständige Bericht. Nennt ein
+diese Seeds aus, wenn die Config weitere plant: ein Zwischenstand einer Teilmenge der Seeds, kein
+Befund (er steht in einem eigenen Verzeichnis); nennt `--seeds` alle Seeds der Config, ist es der
+vollständige Bericht. Nennt ein
 Befehl mit `--seeds` oder `--arms` Paare aus Seed und Arm, die die Config nicht plant, überspringt
 er sie und meldet „nicht geplant und übersprungen: …“ (mit `--gpus` im Log des Seeds); ohne diese
-Optionen arbeitet er auf dem, was die Config plant, und meldet nichts.
+Optionen arbeitet er auf dem, was die Config plant, und meldet nichts. `--seeds` und `--arms` nennen
+Seeds und Arme der Config, durch Kommas getrennt, jeden einmal; eine leere Liste, ein leerer oder
+doppelter Eintrag oder einer, den die Config nicht hat, beendet den Befehl vor jeder Arbeit mit einer
+Meldung. Optionen werden ausgeschrieben (`--gpus`, nicht `--gpu`).
 
-Mehrere GPUs: `run-seeds --gpus 0,1,...` startet bei mehr als einem Seed je Seed einen Prozess
-auf einer GPU der Liste (mit einem Seed rechnet der Befehl selbst, auf `--device`). Vorher
-rechnet ein Prozess auf der ersten GPU der Liste einmal die nativen Baselines
-(`evaluate --baselines-only`), bei `run-all` nach den Seeds auch den Unterraumvergleich; der
-aufrufende Prozess selbst belegt keine GPU. Die Ausgaben dieser Prozesse stehen in
+Mehrere GPUs: `run-seeds --gpus 0,1,...` startet je Seed einen Prozess auf einer GPU der Liste,
+höchstens einen je GPU zugleich; ein einzelner Seed läuft ebenso, auf der ersten GPU der Liste
+(`--device` gilt mit `--gpus` nicht). Vorher rechnet ein Prozess auf der ersten GPU der Liste
+einmal die nativen Baselines (`evaluate --baselines-only`), bei `run-all` nach den Seeds auch den
+Unterraumvergleich; der aufrufende Prozess selbst belegt keine GPU. Mit `--force` rechnet allein
+dieser Prozess die Baselines neu; die Prozesse der Seeds prüfen sie nur, damit jede Auswertung
+dieselben starken Links liest. Die Ausgaben dieser Prozesse stehen in
 `OUT/runs/<experiment>/logs/`. Der Unterraumvergleich (`compare`) hält je Dokument für jede
 Entität (Arm und Seed, deren dichter Teil verglichen wird) eine float32-Karte von etwa 62 MiB
 (T = 1 024, 16 Köpfe) und für F Karten in float64; für die drei Seeds des Hauptrasters

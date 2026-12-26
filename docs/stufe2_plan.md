@@ -41,7 +41,10 @@ Arm 4, auch über Head-Grenzen hinweg?
 4. Vergleich mit der ersten Stufe im Funktionsraum, mit demselben Maß wie dort: Kosinus der
    zentrierten Logit-Karten, die (a) die dichten VPD-Komponenten, (b) der Block aus Arm 2 und (c) der
    Pfad aus Arm 4 auf denselben Dokumenten beitragen, pro Head. Dazu der Lese-Unterraum über kanonische
-   Korrelationen.
+   Korrelationen. Zusätzlich über Heads hinweg, wie es der Auftrag verlangt: für jede dichte
+   VPD-Komponente die kanonischen Korrelationen ihrer Leserichtung mit der Vereinigung der
+   Lese-Unterräume der Blöcke (und Pfade) aller Heads, die sie berührt (unter der Kovarianz des
+   Schichteingangs), und der Kosinus der über diese Heads verketteten zentrierten Logit-Karten.
 5. Vergleichsbasis: die Rang-r-Regression der ersten Stufe. VPD zählt als besser, wenn seine r
    dichtesten Komponenten bei gleichem r mehr vom Schaden auffangen, den das Entfernen des dichten
    Anteils anrichtet, als die Regression, und zwar über die Seed-Streuung hinaus.

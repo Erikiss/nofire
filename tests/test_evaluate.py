@@ -1437,6 +1437,64 @@ def test_second_run_skips_and_force_recomputes(tmp_path, tiny_neox, monkeypatch,
         evaluate.run_evaluation(sess, arms=["A9"])
 
 
+def test_force_baselines_decides_alone_whether_the_baselines_are_recomputed(tmp_path, tiny_neox, monkeypatch):
+    """``run_evaluation(force_baselines=...)``: None (the default) forces the baselines exactly
+    when ``force`` does; False with ``force=True`` recomputes the arms and leaves the stored
+    baselines as they are (checked, not written: baselines of other code still raise and stay);
+    True with ``force=False`` recomputes the baselines and leaves the arms' stored results, which
+    stand because the recomputed list of strong links is the same.  Known answers: which files
+    are written again (inode and mtime), the forces ``run_baselines`` sees (the run's own call,
+    then the strong-link list of the ReLU arm), the summaries, and the stored numbers."""
+    arms = [ArmSpec(name="A1", rate_cap=0.2), ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None)]
+    sess = _session(tmp_path, "neox", tiny_neox, arms=arms)
+    for spec in arms:
+        make_arm_weights(sess, 0, spec)
+    paths = sess.paths
+    files = [paths.baselines_json, paths.baselines_npz, paths.eval_json(0, "A1"), paths.eval_npz(0, "A1"),
+             paths.eval_json(0, "LIN"), paths.eval_npz(0, "LIN")]
+    identity = lambda: [(f.stat().st_ino, f.stat().st_mtime_ns) for f in files]  # noqa: E731
+    forces = []
+    real = evaluate.run_baselines
+    monkeypatch.setattr(evaluate, "run_baselines", lambda s, force=False: forces.append(force) or real(s, force=force))
+    both = [[0, "A1"], [0, "LIN"]]
+    assert evaluate.run_evaluation(sess) == {"evaluated": both, "skipped": [], "missing_weights": [], "not_planned": []}
+    base, a1 = read_json(paths.baselines_json), read_json(paths.eval_json(0, "A1"))
+    with np.load(paths.baselines_npz) as f:
+        links = {k: f[k] for k in evaluate.LINK_LIST_KEYS}
+    # (force, force_baselines) -> forces seen, files written again (baselines JSON and NPZ, A1, LIN), summary
+    for force, force_baselines, seen, written, computed in (
+            (True, False, [False, False], [False, False, True, True, True, True], True),
+            (False, True, [True, False], [True, True, False, False, False, False], False),
+            (True, None, [True, False], [True] * 6, True),
+            (False, None, [False, False], [False] * 6, False),
+            (False, False, [False, False], [False] * 6, False),
+            (True, True, [True, False], [True] * 6, True)):
+        before, forces[:] = identity(), []
+        summary = evaluate.run_evaluation(sess, force=force, force_baselines=force_baselines)
+        assert forces == seen, (force, force_baselines)
+        assert [x != y for x, y in zip(before, identity())] == written, (force, force_baselines)
+        assert summary == {"evaluated": both if computed else [], "skipped": [] if computed else both,
+                           "missing_weights": [], "not_planned": []}
+        now, again = read_json(paths.baselines_json), read_json(paths.eval_json(0, "A1"))
+        assert all(now[k] == base[k] for k in ("links_sha256", "npz_sha256", "native", "noise_floor", "pool"))
+        assert all(again[k] == a1[k] for k in ("links_sha256", "fidelity", "rates", "credit", "shards"))
+    with np.load(paths.baselines_npz) as f:
+        assert all(np.array_equal(f[k], v) for k, v in links.items())
+    for bad in ("no", 0, 1):  # neither None nor a bool: refused before anything runs
+        before, forces[:] = identity(), []
+        with pytest.raises(ValueError, match=re.escape(f"force_baselines must be None (as force) or a bool, got "
+                                                       f"{bad!r}")):
+            evaluate.run_evaluation(sess, force=True, force_baselines=bad)
+        assert forces == [] and identity() == before
+    assert "dauerfeuer.credit" in base["code_sha256"]  # a module the baselines are computed with, changed
+    stale = {**base, "code_sha256": {**base["code_sha256"], "dauerfeuer.credit": "0" * 64}}
+    write_json(paths.baselines_json, stale)
+    before = identity()
+    with pytest.raises(RuntimeError, match=r"the baselines in .*\(code_sha256 differ\); rerun with force=True"):
+        evaluate.run_evaluation(sess, force=True, force_baselines=False)
+    assert identity() == before and read_json(paths.baselines_json) == stale
+
+
 def test_pairs_that_are_not_planned_are_left_out(tmp_path, tiny_neox):
     """``cfg.planned(seed, arm)`` (contract 1.1), from the config itself: an arm whose ``seeds``
     leave a seed out is not evaluated for that seed, even where its weights exist and even when

@@ -26,6 +26,7 @@ import pytest
 import yaml
 
 import test_collect as TC
+import test_endpoints_robust as R
 import test_endpoints_rule_variants_gates as T
 from dauerfeuer import collect, endpoints, gates, report, verdict
 from dauerfeuer.config import DesignCfg, PilotCfg
@@ -180,6 +181,15 @@ def test_the_wording_of_the_rule_code_is_shown_in_german():
         "weniger als die Hälfte der geplanten Ziehungen zählt"
     assert report.rule_text("A2dense does not hold budget parity") == \
         "A2dense hält die Budget-Parität nicht ein: die Variante gilt als gelaufen, ohne zu widersprechen"
+    # wave 2c: why the neighbour control of a seed is not used
+    assert report.rule_text("the neighbour control of a seed with a dense block is not used: the strong links of its "
+                            "evaluation are not those of baselines.json") == \
+        ("die Nachbarkontrolle eines Seeds mit dichtem Block wird nicht verwendet: die starken Links seiner Auswertung "
+         "sind nicht die von baselines.json")
+    assert report.rule_text("whether the neighbour control of every seed with a dense block may be used is unknown "
+                            "(links_differ is not in the planned form)") == \
+        ("ob die Nachbarkontrolle jedes Seeds mit dichtem Block verwendet werden darf, ist unbekannt (links_differ hat "
+         "nicht die geplante Form)")
     # the items of the completeness check, as the rule code writes them
     bundle = {"design": {"cap": "A1", "budget": "A2", "n_seeds": 3}, "seeds": [0, 1],
               "arms": {"A2": {"seeds": [0], "kl": {"primary": {m: np.zeros((1, 2)) for m in collect.MEASURES}}}}}
@@ -322,6 +332,114 @@ def test_the_share_of_the_neighbour_draws_is_named_by_what_it_counts(yes_world):
     rows = table_of(text, "Seed", "gezählte Ziehungen", "mit Restschaden ρ_KA höchstens so groß wie der der dichten "
                     "Blöcke", "Anteil", "ρ_D der dichten Blöcke (Mittel über die gezählten Ziehungen)")
     assert [r[:4] for r in rows] == [[str(s), str(T.N_DRAWS), "0", "0"] for s in (0, 1, 2)]
+
+
+def test_the_report_says_which_neighbour_draws_count(yes_world):
+    """Section 6, "Nachbarn" (wave 2c): a draw counts when its removal raises the attention KL by
+    more than 0.1 % of KA(A2), the removal of the dense blocks in the same heads as well (measured
+    as for the draw), and both residuals at c(σ) are known.  The report says so next to the counts;
+    in the planted "Ja" no seed's neighbour control is set aside."""
+    text = section(yes_world.text, 6)
+    assert ("Eine Ziehung zählt, wenn ihr Entfernen die Attention-KL um mehr als 0,1 % von KA(A2) erhöht (Mittel über "
+            "Seeds und Dokumente), wenn auch das Entfernen der dichten Blöcke in denselben Heads die Attention-KL um "
+            "mehr als 0,1 % von KA(A2) erhöht, gemessen wie bei der Ziehung (bei einem kleineren Schaden wäre ihr "
+            "Restschaden ein Verhältnis aus Rauschen), und wenn der Restschaden der Ziehung und der der dichten Blöcke "
+            "bei c(σ) bekannt sind.") in text
+    # section 6, as the lead made it precise: both removals are signed sums over the draw's covered heads over Hq
+    assert ("bei c(σ) bekannt sind. Gemessen wird beides als Summe der Änderungen der Attention-KL je Head über die "
+            "gedeckten Heads der Ziehung, mit Vorzeichen, geteilt durch die Zahl aller Heads der Schicht.") in text
+    assert yes_world.summary["analysis"]["main"]["few_components"]["neighbors"]["links_differ"] == [False] * 3
+    assert "Nachbarkontrolle" not in yes_world.text
+
+
+def test_the_neighbour_control_of_a_budget_run_with_other_strong_links_is_named_as_not_used(tmp_path):
+    """Wave 2c: A2 seed 1 evaluated on other strong links than baselines.json, in the planted "Ja"
+    world.  Section 6 gives the German reason why the specificity is not testable and names the
+    seed whose neighbour control is not used; section 5 shows the neighbour values of F of the
+    pairs with seed 1 without value ("–"), those of 0-2 with theirs; the table of F names its
+    neighbour records as not used and why; section 11 names collect's problem (with the neighbour
+    control) and the rule code's."""
+    cfg = TC.syn_cfg(n_docs=200)
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 4000, 500
+    syn = TC.Synthetic(tmp_path, cfg, TC.planted_truth(n_docs=200)).write()
+    TC.record(syn, syn.paths.eval_json(1, "A2"), links_sha256="d" * 64)
+    out = report.run_report(cfg, tmp_path)
+    text = (Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8")
+    nb = read(Path(out["report_dir"]) / "summary.json")["analysis"]["main"]["few_components"]["neighbors"]
+    assert nb["links_differ"] == [False, True, False] and nb["testable"] is False
+    six = section(text, 6)
+    assert ("prüfbar: nein, Grund: die Nachbarkontrolle eines Seeds mit dichtem Block wird nicht verwendet: die starken "
+            "Links seiner Auswertung sind nicht die von baselines.json;") in six
+    assert ("Nicht verwendet ist die Nachbarkontrolle der Seeds [1]: die starken Links ihrer Auswertung sind nicht die "
+            "von baselines.json, und ihre Nachbarziehungen sind passend zum Kredit dieser Links gezogen. Ihre "
+            "Nachbarziehungen, Anteile ohne Vergleichsmenge und Nachbarwerte von F gelten als unbekannt.") in six
+    rows = table_of(section(text, 5), "Vergleich", "Paar", "F", "Intervall")
+    for pair in ("0-1", "1-2"):
+        for label in ("Nachbarn", "Block, dieselben Heads"):
+            assert row(rows, f"`neighbors` ({label})", pair)[2] == "[" + "; ".join(["–"] * 10) + "]"
+    assert "–" not in row(rows, "`neighbors` (Nachbarn)", "0-2")[2]
+    f_rows = table_of(section(text, 9), "Vergleich", "Rang", "Ziehung", "a", "b", "F", "F früh", "F spät", "verwendet")
+    nb_rows = [r for r in f_rows if r[0] == "`neighbors`"]
+    assert len(nb_rows) == 30
+    for r in nb_rows:
+        with_1 = "`A2` 1" in (r[3], r[4])
+        assert r[8] == ("nein: " + collect.NB_LINKS_REASON if with_1 else "ja"), r
+    assert sum(r[8] != "ja" for r in nb_rows) == 20
+    missing = section(text, 11)
+    assert ("- A2, Seed 1: die Auswertung wurde auf anderen starken Links gerechnet als baselines.json (links_sha256)"
+            + TC.NB_LINKS_TAIL) in missing
+    assert ("- neighbors: the strong links of the evaluation of the seeds [1] are not those of baselines.json "
+            "(links_differ); their neighbour control is not used: every neighbour quantity of these seeds and every "
+            "neighbour value of F with them is unknown") in missing
+
+
+def test_the_neighbour_section_names_each_seed_by_the_rule_result_not_by_the_listing_of_the_bundle():
+    """Review of wave 2c (RA-R1): the per-seed lists of the rule code's neighbour result are in the
+    order of the bundle's seeds whatever order the results of the budget arm list theirs in (prepare
+    puts every arm into the bundle's order), and the result names them (``seeds``,
+    ``per_seed[i]["seed"]``).  A2 lists its seeds as 2, 0, 1, its neighbour arrays differ by seed and
+    seed 1 is evaluated on other strong links than baselines.json: section 6 names seed 1 as not
+    used and gives each seed its own counts, the text of the same bundle in the bundle's order."""
+    plant = R._per_seed_neighbours([False, True, False])
+    listed_raw = T.make_bundle(mutate=R._all(plant, R._list_seeds_as("A2", [2, 0, 1])))
+    assert listed_raw["arms"]["A2"]["seeds"] == [2, 0, 1]
+    assert listed_raw["neighbors"]["links_differ"].tolist() == [False, False, True]
+    canonical, listed = T.analyse(T.make_bundle(mutate=plant)), T.analyse(listed_raw)
+    col = {"tables": {"neighbors": {}}}
+    text = "\n".join(report._neighbors(listed, col))
+    assert text == "\n".join(report._neighbors(canonical, col))
+    assert ("Nicht verwendet ist die Nachbarkontrolle der Seeds [1]: die starken Links ihrer Auswertung sind nicht die "
+            "von baselines.json") in text
+    assert "Anteil ohne Vergleichsmenge je Seed [0; 1; 2]: " in text
+    nb = canonical["main"]["few_components"]["neighbors"]
+    assert nb["seeds"] == [0, 1, 2] and [p["seed"] for p in nb["per_seed"]] == [0, 1, 2]
+    counts = table_of(text, "Seed", "gezählte Ziehungen")
+    assert [r[:2] for r in counts] == [[str(p["seed"]), str(p["counting"])] for p in nb["per_seed"]]
+    assert [r[1] for r in counts] == [str(T.N_DRAWS), "0", str(T.N_DRAWS)]
+
+
+def test_the_neighbour_section_of_seeds_that_are_not_positions_says_which_seed_is_not_used(tmp_path):
+    """Review of wave 2c (RA-R1, RA-R2): the planted "Ja" world with the seeds 3, 5 and 7, A2 seed 5
+    evaluated on other strong links than baselines.json.  Section 6 names seed 5 as the seed whose
+    neighbour control is not used, gives each seed its row of counted draws (seed 5: none) and names
+    the per-seed lists by their seeds; the table of the decomposition's summary shows the shares of
+    seed 5 as read and marks them as not used, and why, those of 3 and 7 as used."""
+    cfg = TC.syn_cfg(n_docs=200, seeds=(3, 5, 7))
+    cfg.eval.bootstrap_reps, cfg.eval.bootstrap_reps_median = 4000, 500
+    syn = TC.Synthetic(tmp_path, cfg, TC.planted_truth(n_docs=200, seeds=(3, 5, 7)), swap_pairs=("3-7",)).write()
+    TC.record(syn, syn.paths.eval_json(5, "A2"), links_sha256="d" * 64)
+    out = report.run_report(cfg, tmp_path)
+    six = section((Path(out["report_dir"]) / "bericht.md").read_text(encoding="utf-8"), 6)
+    assert ("Nicht verwendet ist die Nachbarkontrolle der Seeds [5]: die starken Links ihrer Auswertung sind nicht die "
+            "von baselines.json") in six
+    assert "Anteil ohne Vergleichsmenge je Seed [3; 5; 7]: " in six
+    counts = table_of(six, "Seed", "gezählte Ziehungen")
+    assert [r[:2] for r in counts] == [["3", str(T.N_DRAWS)], ["5", "0"], ["7", str(T.N_DRAWS)]]
+    shares = table_of(six, "Seed", "`n_draws`", "`target_ratio`", "`uncovered_share`", "`uncovered_damage_share`")
+    assert [[r[0], r[3], r[4], r[-1]] for r in shares] == [
+        ["3", "0", "0", "ja"], ["5", "0,01", "0,03", "nein: " + collect.NB_LINKS_REASON], ["7", "0,02", "0,05", "ja"]]
+    assert ("„verwendet“: ob die Nachbarziehungen und Anteile des Seeds in die Regel eingehen, sonst warum "
+            "nicht):") in six
 
 
 def test_naming_every_seed_of_the_config_is_the_full_report(yes_world):

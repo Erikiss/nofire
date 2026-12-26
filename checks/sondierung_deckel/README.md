@@ -1,12 +1,15 @@
 # Sondierung: Hält der Deckel, und verstummen die Query-Neuronen?
 
-Zwei kurze CPU-Läufe auf dem echten Modell (Pythia-410m, Schicht 8, Seed 0). Sie haben zwei
+Vier kurze CPU-Läufe auf dem echten Modell (Pythia-410m, Seed 0; Läufe 1 und 2 in Schicht 8,
+Läufe 3 und 4 in Schicht 10, der gewählten Schicht). Die Läufe 1 und 2 haben zwei
 Entscheidungen begründet: den Straight-Through-Gradienten über die Voraktivierung und die
-zentrierte Eingabe der Query-Neuronen (`docs/entscheidungen.md`, Abschnitt 2). Sie sind keine
-Ergebnisse des Experiments: kurze Läufe, ein Seed, kleine Batches, wenige zurückgehaltene
-Sequenzen.
+zentrierte Eingabe der Query-Neuronen (`docs/entscheidungen.md`, Abschnitt 2). Lauf 3 prüft,
+ob ein Budget-Arm mit zentrierter Eingabe sein Dauerfeuer in der Länge des Piloten ausbildet,
+Lauf 4, ob die Key-Seite von A1 den Deckel mit dem neuen Träger hält. Keiner ist ein Ergebnis
+des Experiments: kurze Läufe, ein Seed (Seed 0 ist ein Seed des Hauptrasters, der Pilot
+benutzt Seed 100), 2 Sequenzen je Schritt statt 16, wenige zurückgehaltene Sequenzen.
 
-## Aufbau (beide Läufe)
+## Aufbau (Läufe 1 und 2)
 
 - Konfiguration `configs/pythia410m_core.yaml`, Schicht 8 statt der Schicht aus der Konfiguration.
 - Eingaben der Schicht für 64 zufällig gewählte Trainingssequenzen zu 1 024 Tokens werden

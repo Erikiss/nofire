@@ -87,10 +87,42 @@ A4    the 5 % cap costs nothing (A2c5 = A1c5), H1 otherwise           ne (rule 4
 
 ``WRONG`` lists the verdicts that are wrong by construction.
 
+Format of the bundle (module docstring of ``dauerfeuer/endpoints.py``)
+-----------------------------------------------------------------------
+The numbers are drawn in the layer form that the rule code of commit ``2e1c46b`` read: one
+neighbour damage per draw for the whole layer, one F value per neighbour draw.  Since wave 2b the
+rule reads the neighbour control per query head.  ``make_bundle`` adds the inputs of that form
+at its end, derived from the layer form without a random number, as
+``tests/test_endpoints_rule_variants_gates.add_head_keys`` derives them (:func:`_per_head_form`):
+
+* ``neighbors`` (worlds with dense neurons): ``ka_damage_head`` [S, 40, 6, N_HEADS] =
+  ``ka_damage`` in each of ``N_HEADS`` = 2 equal query heads; ``covered`` [S, 40, N_HEADS] = True
+  (every head is covered in every draw); ``ka_dense_head`` [S, 6, N_HEADS] = per seed and stage
+  none .. r8 the mean over the documents of KA(stage) - KA(intact) of A2's primary block, in each
+  head; ``uncovered_damage_share`` [S] = 0 (as ``uncovered_share`` = 0: every block has its
+  comparison sets).  With two equal heads a sum over the heads divided by 2 is the layer value
+  bit for bit, so the per-head rule computes the numbers of the layer form: removal and residual
+  of a draw are those of ``ka_damage``, and the dense blocks' residual over the covered heads is
+  the ratio of the block's mean damages.
+* ``subspace["neighbors"][pair]``: each of the 10 entries is ``{"nb": the neighbour sums of the
+  layer form, "block": the sums of the pair's block}``, F of the neighbours and of the block over
+  the heads covered in that draw in both seeds, which are all heads.  This is the one entry of
+  the layer form whose place changes: its sums move under ``"nb"``.
+* ``design``: ``kind`` "main_grid" (every world simulates the main grid of sections 5 to 7),
+  ``planned`` = every arm for every seed (nothing is cut, section 12), and the planned sizes
+  ``n_docs`` = D, ``n_docs_subspace`` = 48, ``n_draws`` = 40 and ``n_nb_f`` = 10, as
+  ``collect.design_of`` writes them for the main grid; the first three seeds of a 5-seed
+  experiment (``slice_seeds``) carry the plan of their seeds and ``full_plan``, as a seed subset.
+
+Every other entry is the layer form's, unchanged; the rule code of ``2e1c46b`` does not read the
+neighbour entries of F in this form (its results come from ``sim.py`` before wave 2c).
+
 Random draws: ``bundle_for`` seeds a ``numpy`` generator with
 ``SeedSequence([20261225, WORLD_ORDER.index(world), round(1000 tau), round(10 shared), idx, S])``.
 The order of the draws in ``make_bundle`` must not change: experiments with the same key are
-then the same bundles as in earlier runs and can be compared in pairs.
+then the same bundles as in earlier runs and can be compared in pairs.  The inputs of the
+per-head form draw nothing, so the stream and every number of the layer form are those of
+``sim.py`` before wave 2c.
 
 Nothing here writes a file or imports the package.
 """
@@ -122,6 +154,13 @@ DEF_MULT = {"primary": (1.0, 1.0, 1.0, (40, 30)), "thr10": (1.25, 1.3, 1.5, (70,
             "win1024": (1.0, 1.0, 1.0, (40, 30)), "stream": (1.0, 1.0, 1.0, (40, 30))}
 SEED_LOGSD_BLOCK = 0.25   # seed-to-seed log-sd of the removal damage and of each residual share
 SEED_LOGSD_DC = 0.20      # seed-to-seed log-sd of the credit share
+# planned sizes of the main grid (configs/pythia410m_core.yaml; the defaults of dauerfeuer.endpoints)
+N_DRAWS = 40              # neighbour draws per seed (eval.neighbor_sets)
+N_DOCS_SUBSPACE = 48      # documents of F (eval.block_docs)
+N_NB_F = 10               # neighbour values of F per seed pair (the first 10 draws)
+# query heads of the per-head neighbour arrays (module docstring, "Format"): two equal heads, so
+# that a sum over the heads divided by 2 is the layer value bit for bit
+N_HEADS = 2
 
 KEY_BASE = 20261225
 SG = (0.5, 0.75, 1.0)              # log-sd of the shared document factor
@@ -207,9 +246,10 @@ def _corr_pair(rng, shape, rho):
 
 def make_bundle(rng: np.random.Generator, world: dict, tau: float, shared: float, sg: float, su: float,
                 S: int = 3, D: int = 200, n_links: int = 600) -> dict:
-    """One simulated experiment.  tau: arm-specific sd of the seed effect (units of KL(A1)); the seed
-    effect common to all arms of a seed has sd shared * tau; sg: log-sd of the shared document factor;
-    su: log-sd of the arm-specific document noise (KA)."""
+    """One simulated experiment, in the format of the rule code after wave 2b (module docstring,
+    "Format").  tau: arm-specific sd of the seed effect (units of KL(A1)); the seed effect common to
+    all arms of a seed has sd shared * tau; sg: log-sd of the shared document factor; su: log-sd of
+    the arm-specific document noise (KA)."""
     w = world
     seeds = list(range(S))
     gap = float(w["gap"])
@@ -266,7 +306,9 @@ def make_bundle(rng: np.random.Generator, world: dict, tau: float, shared: float
             arms[a]["kl"]["shifted"][m] = BASE[m] * mu_sh[m][a][:, None] * g_sh[None, :] * n2
             arms[a]["kl"]["late"][m] = 0.98 * prim * np.exp(0.02 * rng.standard_normal((S, D)) - 0.0002)
     design = {"cap": "A1", "budget": "A2", "budget_dense_start": "A2dense", "linear": "LIN", "alt_cap": "A1c5",
-              "alt_budget": "A2c5", "path": path, "capacity": ctrl}
+              "alt_budget": "A2c5", "path": path, "capacity": ctrl,
+              "kind": "main_grid", "planned": {a: list(seeds) for a in names}, "n_docs": D,
+              "n_docs_subspace": N_DOCS_SUBSPACE, "n_draws": N_DRAWS, "n_nb_f": N_NB_F}
 
     # ---- dense blocks of the budget arms
     nl = np.maximum(np.round(rng.lognormal(math.log(100.0), 0.6, D)), 5.0)   # strong links per document
@@ -313,14 +355,14 @@ def make_bundle(rng: np.random.Generator, world: dict, tau: float, shared: float
     if w["dense"]:
         blk = blocks["A2"]["primary"]["kl_stage"]["KA"]
         s_none_ka = (blk[:, 1] - blk[:, 0]).mean(axis=1)
-        nb_none = 0.3 * s_none_ka[:, None] * rng.lognormal(0.0, 0.4, (S, 40))
+        nb_none = 0.3 * s_none_ka[:, None] * rng.lognormal(0.0, 0.4, (S, N_DRAWS))
         shares = np.array([0.95, 0.90, 0.86, 0.81, 0.76])
-        nb_rho = np.minimum(shares[None, None, :] * rng.lognormal(0.0, 0.15, (S, 40, 5)), 1.05)
+        nb_rho = np.minimum(shares[None, None, :] * rng.lognormal(0.0, 0.15, (S, N_DRAWS, 5)), 1.05)
         bundle["neighbors"] = {"ka_damage": np.concatenate([nb_none[:, :, None], nb_none[:, :, None] * nb_rho], axis=2),
                                "uncovered_share": np.zeros(S)}
 
     # ---- function across seeds: per-document sums on 48 documents
-    def sums(f: float, n: int = 48, sd_doc: float = 0.2) -> dict:
+    def sums(f: float, n: int = N_DOCS_SUBSPACE, sd_doc: float = 0.2) -> dict:
         xx = rng.lognormal(0.0, 0.5, n)
         yy = xx * rng.lognormal(0.0, 0.1, n)
         fd = np.clip(f + sd_doc * rng.standard_normal(n), -1.0, 1.0)
@@ -336,7 +378,7 @@ def make_bundle(rng: np.random.Generator, world: dict, tau: float, shared: float
            "block_vs_path": {r: {s: sums(near(w["f_bvp"], 0.03)) for s in seeds} for r in RANKS}}
     if w["dense"]:
         sub["block"] = {p: sums(near(w["f_block"], 0.03)) for p in pairs}
-        sub["neighbors"] = {p: [sums(near(w["f_nb"], 0.10)) for _ in range(10)] for p in pairs}
+        sub["neighbors"] = {p: [sums(near(w["f_nb"], 0.10)) for _ in range(N_NB_F)] for p in pairs}
     bundle["subspace"] = sub
 
     # ---- links for E5 (outside the decision rule; its ten tests sit in the main Holm family).
@@ -369,7 +411,36 @@ def make_bundle(rng: np.random.Generator, world: dict, tau: float, shared: float
         "calibration": {"passed": True, "outside_factor3": False}}
     # the smoothed gap of the training objective at 75 % and at the end: 0.09 / 0.10 = 0.9, no caveat
     bundle["training_gap"] = {"gap_75": 0.10, "gap_end": 0.09}
+    _per_head_form(bundle)
     return bundle
+
+
+def _per_head_form(bundle: dict) -> None:
+    """Add, in place and without a random number, the inputs of the per-query-head neighbour rule
+    (wave 2b) to a bundle of ``make_bundle`` in the layer form: the logic of
+    ``tests/test_endpoints_rule_variants_gates.add_head_keys`` (module docstring, "Format").
+
+    ``neighbors`` (only in a world with dense neurons) gets ``ka_damage_head``
+    [S, n_draws, 6, N_HEADS] (``ka_damage`` repeated over the heads), ``covered``
+    [S, n_draws, N_HEADS] (all True), ``ka_dense_head`` [S, 6, N_HEADS] (per seed and stage
+    STAGES[1:] the mean over the documents of KA(stage) - KA(intact) of the budget arm's primary
+    block, repeated over the heads) and ``uncovered_damage_share`` [S] (zeros); every neighbour
+    value of F, ``subspace["neighbors"][pair][i]``, becomes ``{"nb": the layer form's sums,
+    "block": subspace["block"][pair]}``."""
+    nb = bundle.get("neighbors")
+    if nb is not None:
+        dmg = nb["ka_damage"]                                          # [S, n_draws, 6]
+        nb["ka_damage_head"] = np.repeat(dmg[..., None], N_HEADS, axis=-1)
+        nb["covered"] = np.ones((*dmg.shape[:2], N_HEADS), dtype=bool)
+        ka = bundle["blocks"][bundle["design"]["budget"]]["primary"]["kl_stage"]["KA"]   # [S, 7, D]
+        damage = ka[:, 1:len(STAGES)] - ka[:, :1]                      # [S, 6, D]: as endpoints._damage
+        per_seed = np.array([[float(damage[i, k].mean()) for k in range(len(STAGES) - 1)]
+                             for i in range(ka.shape[0])])
+        nb["ka_dense_head"] = np.repeat(per_seed[..., None], N_HEADS, axis=-1)
+        nb["uncovered_damage_share"] = np.zeros(len(nb["uncovered_share"]))
+    sub = bundle["subspace"]
+    sub["neighbors"] = {p: [{"nb": v, "block": sub["block"][p]} for v in values]
+                        for p, values in sub["neighbors"].items()}
 
 
 def slice_seeds(b: dict, k: int) -> dict:
@@ -378,10 +449,19 @@ def slice_seeds(b: dict, k: int) -> dict:
     Every per-seed array keeps its first ``k`` rows, seed pairs and per-seed entries of the other
     seeds are dropped.  Because every draw of ``make_bundle`` is independent across seeds (or a
     pair of seeds), the slice has the distribution of a 3-seed bundle; the failed seed of world A3
-    is the third seed and stays in it."""
+    is the third seed and stays in it.  The design is that of a seed subset of the whole
+    experiment as ``collect.design_of`` writes it (section 13, the seeds that ran first are
+    evaluated before the others): ``planned`` holds every arm with its planned seeds among the kept
+    ones (an arm left without one is not planned), and, if seeds were dropped, ``full_plan`` holds
+    the seeds and the plan of the whole experiment."""
     out = copy.deepcopy(b)
     keep = list(b["seeds"])[:k]
     out["seeds"] = keep
+    design = out["design"]
+    planned = {a: [s for s in got if s in keep] for a, got in b["design"]["planned"].items()}
+    design["planned"] = {a: got for a, got in planned.items() if got}
+    if keep != list(b["seeds"]) and "full_plan" not in design:   # a slice of a slice keeps the whole plan
+        design["full_plan"] = {"seeds": list(b["seeds"]), "planned": copy.deepcopy(b["design"]["planned"])}
     for a in out["arms"].values():
         a["seeds"] = keep
         a["objective"] = np.asarray(a["objective"])[:k]
@@ -393,9 +473,8 @@ def slice_seeds(b: dict, k: int) -> dict:
             d["n_dense"] = np.asarray(d["n_dense"])[:k]
             d["dc_num"] = np.asarray(d["dc_num"])[:k]
             d["kl_stage"] = {m: np.asarray(x)[:k] for m, x in d["kl_stage"].items()}
-    if "neighbors" in out:
-        out["neighbors"] = {"ka_damage": np.asarray(out["neighbors"]["ka_damage"])[:k],
-                            "uncovered_share": np.asarray(out["neighbors"]["uncovered_share"])[:k]}
+    if "neighbors" in out:            # every neighbour array has the seeds on axis 0
+        out["neighbors"] = {key: np.asarray(x)[:k] for key, x in out["neighbors"].items()}
 
     def pair_ok(p: str) -> bool:
         x, y = (int(v) for v in p.split("-"))

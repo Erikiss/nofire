@@ -12,7 +12,8 @@ Entry points
 ``evaluate_arm``      one trained replacement: fidelity, firing rates, shard clusters and the
                       credit of neuron pairs on strong links (definitions of the source, see
                       ``dauerfeuer/credit.py``).
-``run_evaluation``    the baselines, then every planned (seed, arm) whose weights exist.
+``run_evaluation``    the baselines (forced with the arms unless ``force_baselines`` says
+                      otherwise), then every planned (seed, arm) whose weights exist.
 ``strong_link_list``  the strong links of the primary windows that every arm and the pair check
                       (``dauerfeuer/paircheck.py``) use.
 
@@ -1521,19 +1522,31 @@ def _evaluate_arm(sess: Session, seed: int, arm: str, force: bool) -> tuple[dict
     return read_json(json_path), True
 
 
-def run_evaluation(sess: Session, seeds=None, arms=None, force: bool = False) -> dict:
+def run_evaluation(sess: Session, seeds=None, arms=None, force: bool = False,
+                   force_baselines: bool | None = None) -> dict:
     """Baselines, then ``evaluate_arm`` for every planned (seed, arm) whose weights exist.
 
+    The baselines are ``run_baselines(sess, force=force_baselines)``; ``force_baselines=None``
+    (the default) means "as ``force``", so that a forced evaluation recomputes the baselines
+    together with the arms.  ``force_baselines=False`` with ``force=True`` recomputes the arms
+    and only checks the stored baselines (``run_baselines`` without force: returned if they belong
+    to this session and code, recomputed if their NPZ is not the recorded one, ``RuntimeError``
+    if they were computed from other inputs) -- what a process of one seed does after the
+    baselines process of a fan-out over GPUs has recomputed them, so that the baselines have one
+    writer (``dauerfeuer/cli.py``, ``--baselines-from-fan-out``).
+
     ``seeds`` / ``arms`` (arm names) default to all of the config; a seed or arm the config does
-    not have raises ``ValueError`` before anything runs.  A pair that the config does not plan
-    (``cfg.planned(seed, arm)`` is False: the arm's ``seeds`` leave the seed out) is left out.
-    Returns ``{"evaluated": [...], "skipped": [...], "missing_weights": [...], "not_planned":
-    [...]}`` with ``[seed, arm]`` entries in the order of ``seeds`` and ``arms``: ``skipped`` are
-    the pairs whose stored result was returned (``force`` not set), ``missing_weights`` the
-    planned pairs without a weights file, ``not_planned`` the pairs left out because the config
-    does not plan them -- listed only when ``seeds`` or ``arms`` is given (empty when both take
-    their defaults)."""
+    not have, and a ``force_baselines`` that is neither None nor a bool, raise ``ValueError``
+    before anything runs.  A pair that the config does not plan (``cfg.planned(seed, arm)`` is
+    False: the arm's ``seeds`` leave the seed out) is left out.  Returns ``{"evaluated": [...],
+    "skipped": [...], "missing_weights": [...], "not_planned": [...]}`` with ``[seed, arm]``
+    entries in the order of ``seeds`` and ``arms``: ``skipped`` are the pairs whose stored result
+    was returned (``force`` not set), ``missing_weights`` the planned pairs without a weights file,
+    ``not_planned`` the pairs left out because the config does not plan them -- listed only when
+    ``seeds`` or ``arms`` is given (empty when both take their defaults)."""
     cfg, paths = sess.cfg, sess.paths
+    _require(force_baselines is None or isinstance(force_baselines, bool),
+             f"force_baselines must be None (as force) or a bool, got {force_baselines!r}")
     explicit = seeds is not None or arms is not None
     seeds = list(cfg.seeds) if seeds is None else list(seeds)
     known = [a.name for a in cfg.arms]
@@ -1542,7 +1555,7 @@ def run_evaluation(sess: Session, seeds=None, arms=None, force: bool = False) ->
     _require(not unknown, f"unknown arms {unknown} (the config has {known})")
     unknown_seeds = [s for s in seeds if s not in cfg.seeds]
     _require(not unknown_seeds, f"seeds {unknown_seeds} are not in the config (config seeds: {list(cfg.seeds)})")
-    run_baselines(sess, force=force)
+    run_baselines(sess, force=force if force_baselines is None else force_baselines)
     summary: dict[str, list] = {"evaluated": [], "skipped": [], "missing_weights": [], "not_planned": []}
     for seed in seeds:
         for arm in arms:

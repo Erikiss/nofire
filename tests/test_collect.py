@@ -1525,7 +1525,8 @@ def test_the_self_check_carries_the_stamp_of_the_session(tmp_path, change, reaso
 def test_strong_links_of_another_evaluation_are_not_used(tmp_path):
     """The strong links of every ReLU evaluation must be those of baselines.json
     (``links_sha256``): otherwise the run's dense credit, its denominator of DC and its link
-    records are not used (NaN, absent); its other numbers are."""
+    records are not used (NaN, absent), for a run of the budget arm also its neighbour control
+    (wave 2c); its other numbers are."""
     syn = write_world(tmp_path)
     record(syn, syn.paths.eval_json(1, "A3"), links_sha256="d" * 64)
     record(syn, syn.paths.eval_json(2, "A2"), links_sha256=None)
@@ -1539,10 +1540,152 @@ def test_strong_links_of_another_evaluation_are_not_used(tmp_path):
         assert np.isnan(blk["dc_den"][2]).all() and np.isfinite(blk["dc_den"][:2]).all()
     side = res["tables"]["arms"]["A3"]["per_seed"][1]["credit_side"]["q"]
     assert math.isnan(side["dense_credit_positive_mass"])
+    assert b["neighbors"]["links_differ"].tolist() == [False, False, True]
+    assert np.isnan(b["neighbors"]["ka_damage"][2]).all() and np.isfinite(b["neighbors"]["ka_damage"][:2]).all()
     tail = "; dichter Kredit, Nenner von DC und Link-Datensätze dieses Laufs werden nicht verwendet."
     assert ("A3, Seed 1: die Auswertung wurde auf anderen starken Links gerechnet als baselines.json (links_sha256)"
             + tail) in res["problems"]
-    assert "A2, Seed 2: die Auswertung hält ihre starken Links nicht fest (links_sha256)" + tail in res["problems"]
+    assert ("A2, Seed 2: die Auswertung hält ihre starken Links nicht fest (links_sha256)" + NB_LINKS_TAIL
+            in res["problems"])
+
+
+# the problem of a run of the budget arm whose strong links are not those of baselines.json (wave 2c)
+NB_LINKS_TAIL = ("; dichter Kredit, Nenner von DC, Link-Datensätze und Nachbarkontrolle (Nachbarziehungen, Anteile "
+                 "ohne Vergleichsmenge, Nachbarwerte von F) dieses Laufs werden nicht verwendet.")
+
+
+def assert_bitwise(got, want, where: str = "bundle") -> None:
+    """``got`` is ``want`` exactly: the same keys in the same order, the same lengths, arrays of the
+    same dtype and shape with the same values (NaN where ``want`` has NaN), the same scalars."""
+    if isinstance(want, dict):
+        assert isinstance(got, dict) and list(got) == list(want), f"{where}: keys {list(got)} != {list(want)}"
+        for k in want:
+            assert_bitwise(got[k], want[k], f"{where}[{k!r}]")
+    elif isinstance(want, (list, tuple)):
+        assert type(got) is type(want) and len(got) == len(want), f"{where}: {got!r} != {want!r}"
+        for i, (g, w) in enumerate(zip(got, want)):
+            assert_bitwise(g, w, f"{where}[{i}]")
+    elif isinstance(want, np.ndarray):
+        assert isinstance(got, np.ndarray) and (got.dtype, got.shape) == (want.dtype, want.shape), where
+        assert np.array_equal(got, want, equal_nan=want.dtype.kind == "f"), where
+    elif isinstance(want, float) and math.isnan(want):
+        assert isinstance(got, float) and math.isnan(got), f"{where}: {got!r} != nan"
+    else:
+        assert type(got) is type(want) and got == want, f"{where}: {got!r} != {want!r}"
+
+
+def test_a_budget_run_with_other_strong_links_loses_its_neighbour_control(tmp_path, _blas):
+    """Wave 2c: the neighbour sets of a run of the budget arm were drawn to match the credit of its
+    strong links, so with links that are not those of baselines.json its neighbour control is not
+    used either.  Planted: the clear "Ja" world, A2 seed 1 evaluated on other strong links.  Every
+    neighbour quantity of seed 1 enters the bundle as unknown (NaN; ``links_differ`` marks it), every
+    neighbour value of F with seed 1 has no value (None), its records of F are named as not used;
+    the dense blocks' own quantities stay; everything else is the bundle without the difference,
+    bitwise (the denominator of DC of seed 1 was dropped before wave 2c already).  Through the rule:
+    E4 is not testable for that reason, the neighbour values of F of the pairs 0-1 and 1-2 have no
+    value, those of 0-2 and the draws of seeds 0 and 2 are those without the difference.  Without
+    the difference the analysis is that of the bundle without ``links_differ`` (the form before
+    wave 2c), bitwise."""
+    cfg = syn_cfg(n_docs=200)
+    syn = Synthetic(tmp_path, cfg, T.make_bundle()).write()
+    base = collect.collect(cfg, tmp_path)
+    record(syn, syn.paths.eval_json(1, "A2"), links_sha256="d" * 64)
+    res = collect.collect(cfg, tmp_path)
+    assert base["problems"] == []
+    assert res["problems"] == ["A2, Seed 1: die Auswertung wurde auf anderen starken Links gerechnet als baselines.json "
+                               "(links_sha256)" + NB_LINKS_TAIL]
+    b, b0 = res["bundle"], base["bundle"]
+    assert b0["neighbors"]["links_differ"].dtype == np.bool_ and b0["neighbors"]["links_differ"].tolist() == [False] * 3
+    assert b["neighbors"]["links_differ"].tolist() == [False, True, False]
+    for key in ("ka_damage", "ka_damage_head", "uncovered_share", "uncovered_damage_share"):
+        assert np.isnan(b["neighbors"][key][1]).all() and np.isfinite(b0["neighbors"][key][1]).all(), key
+    want = {**b0, "blocks": {a: {name: dict(blk) for name, blk in defs.items()} for a, defs in b0["blocks"].items()},
+            "neighbors": dict(b0["neighbors"]), "subspace": {**b0["subspace"], "neighbors": dict(b0["subspace"]["neighbors"])}}
+    for blk in want["blocks"]["A2"].values():
+        blk["dc_den"] = blk["dc_den"].copy()
+        blk["dc_den"][1] = np.nan
+    for key in ("ka_damage", "ka_damage_head", "uncovered_share", "uncovered_damage_share"):
+        want["neighbors"][key] = want["neighbors"][key].copy()
+        want["neighbors"][key][1] = np.nan
+    want["neighbors"]["links_differ"] = np.array([False, True, False])
+    for pair in ("0-1", "1-2"):
+        want["subspace"]["neighbors"][pair] = [None] * 10
+    assert_bitwise(b, want)
+    for e, e0 in zip(res["tables"]["subspace"], base["tables"]["subspace"]):
+        hit = e["kind"] == "neighbors" and 1 in (e["seed_a"], e["seed_b"])
+        assert (e["used"], e["reason"]) == ((False, collect.NB_LINKS_REASON) if hit else (e0["used"], e0["reason"]))
+    assert sum(e["kind"] == "neighbors" and not e["used"] for e in res["tables"]["subspace"]) == 20
+    # through the rule
+    out, out0 = (endpoints.analyse(x, reps=4000, reps_median=500) for x in (b, b0))
+    assert out0["verdict"] == T.JA and out0["input_problems"] == []
+    nb, nb0 = out["main"]["few_components"]["neighbors"], out0["main"]["few_components"]["neighbors"]
+    assert nb["testable"] is False and nb["specific"] is None and nb0["specific"] is True
+    assert nb["reason"] == ("the neighbour control of a seed with a dense block is not used: the strong links of its "
+                            "evaluation are not those of baselines.json")
+    assert nb["links_differ"] == [False, True, False] and nb0["links_differ"] == [False] * 3
+    assert [p["counting"] for p in nb["per_seed"]] == [nb0["per_seed"][0]["counting"], 0, nb0["per_seed"][2]["counting"]]
+    assert nb["per_seed"][0] == nb0["per_seed"][0] and nb["per_seed"][2] == nb0["per_seed"][2]
+    sub, sub0 = out["subspace"]["neighbors"], out0["subspace"]["neighbors"]
+    assert sub["0-1"] == sub["1-2"] == [None] * 10 and sub["0-2"] == sub0["0-2"]
+    assert all(v is not None for p in ("0-1", "1-2") for v in sub0[p])
+    assert out["subspace"]["block_above_neighbors"] is False and out0["subspace"]["block_above_neighbors"] is True
+    assert out["conditions"]["few_components"] in (T.UNCLEAR, T.NA) and out["verdict"] == T.UNDECIDED
+    legacy = {**b0, "neighbors": {k: v for k, v in b0["neighbors"].items() if k != "links_differ"}}
+    assert_bitwise(endpoints.analyse(legacy, reps=4000, reps_median=500), out0, "analysis")
+
+
+@pytest.mark.parametrize("arm", ["A2dense", "A2c5", "A1"])
+def test_other_strong_links_of_a_run_of_another_role_leave_the_neighbour_control(tmp_path, arm):
+    """Only the run of the budget arm has the neighbour control the rule reads: a run of another
+    role (also A2dense and A2c5, whose decompositions draw neighbour sets too) evaluated on other
+    strong links loses its dense credit, denominator of DC and link records as before, and the
+    neighbour control and the neighbour values of F stay those without the difference, bitwise."""
+    syn = write_world(tmp_path)
+    base = collect.collect(syn.cfg, tmp_path)
+    record(syn, syn.paths.eval_json(1, arm), links_sha256="d" * 64)
+    res = collect.collect(syn.cfg, tmp_path)
+    assert res["problems"] == [f"{arm}, Seed 1: die Auswertung wurde auf anderen starken Links gerechnet als "
+                               "baselines.json (links_sha256); dichter Kredit, Nenner von DC und Link-Datensätze dieses "
+                               "Laufs werden nicht verwendet."]
+    assert_bitwise(res["bundle"]["neighbors"], base["bundle"]["neighbors"], "neighbors")
+    assert_bitwise(res["bundle"]["subspace"], base["bundle"]["subspace"], "subspace")
+    assert_bitwise(res["tables"]["subspace"], base["tables"]["subspace"], "tables.subspace")
+    assert res["bundle"]["neighbors"]["links_differ"].tolist() == [False] * 3
+    assert_bitwise(res["tables"]["neighbors"], base["tables"]["neighbors"], "tables.neighbors")
+
+
+def test_the_neighbour_summary_of_each_budget_seed_says_whether_the_rule_uses_it(tmp_path):
+    """Review of wave 2c (RA-R2): the table of the decomposition's neighbour summary shows, per seed
+    of the budget arm, the numbers as read and whether that seed's neighbour control enters the
+    bundle with its values (``used``) and why not (``reason``).  Planted: the clear "Ja" world (every
+    seed used); A2 seed 1 evaluated on other strong links (seed 1 not used, ``NB_LINKS_REASON``, its
+    summary still the decomposition's: 0.01 of the dense credit and 0.03 of the damage without
+    comparison set); in addition the decomposition of A2 seed 2 without its neighbour draws, so that
+    the bundle holds no neighbour control (seeds 0 and 2 not used, ``NB_ABSENT_REASON``; seed 1
+    keeps its own reason)."""
+    def summary(tab):
+        return {s: {k: v for k, v in row.items() if k not in ("used", "reason")} for s, row in tab.items()}
+
+    syn = write_world(tmp_path)
+    tab0 = collect.collect(syn.cfg, tmp_path)["tables"]["neighbors"]
+    assert {s: (row["used"], row["reason"]) for s, row in tab0.items()} == {s: (True, None) for s in (0, 1, 2)}
+    record(syn, syn.paths.eval_json(1, "A2"), links_sha256="d" * 64)
+    tab = collect.collect(syn.cfg, tmp_path)["tables"]["neighbors"]
+    assert {s: (row["used"], row["reason"]) for s, row in tab.items()} == {
+        0: (True, None), 1: (False, collect.NB_LINKS_REASON), 2: (True, None)}
+    assert summary(tab) == summary(tab0)
+    assert (tab[1]["uncovered_share"], tab[1]["uncovered_damage_share"]) == (0.01, 0.03)
+
+    def no_draws(arrays):
+        del arrays["nb_kl_attn_doc_head"]
+    record(syn, syn.paths.decompose_json(2, "A2"),
+           npz_sha256=rewrite_npz(syn, syn.paths.decompose_npz(2, "A2"), no_draws))
+    res = collect.collect(syn.cfg, tmp_path)
+    assert res["bundle"]["neighbors"] is None
+    assert "A2: die Nachbarkontrolle fehlt in mindestens einem Seed; sie fehlt im Bündel." in res["problems"]
+    assert {s: (row["used"], row["reason"]) for s, row in res["tables"]["neighbors"].items()} == {
+        0: (False, collect.NB_ABSENT_REASON), 1: (False, collect.NB_LINKS_REASON), 2: (False, collect.NB_ABSENT_REASON)}
+    assert summary(res["tables"]["neighbors"]) == summary(tab0)
 
 
 def test_results_computed_with_other_code_are_named_not_excluded(tmp_path):

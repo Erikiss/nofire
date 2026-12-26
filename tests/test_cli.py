@@ -241,19 +241,26 @@ def _fake_fan_out(monkeypatch, events: list) -> None:
 def test_the_baselines_are_written_once_before_the_seeds_fan_out(cfg_file, tmp_path, monkeypatch, argv, baselines):
     """Before evaluate, paircheck or run-seeds fan out over GPUs, the native baselines are computed
     (or checked) once (``baselines_before_fan_out``, forced only by a forced ``evaluate`` or
-    ``run-seeds``); training and decomposition do not read them.  With one seed there is no
-    fan-out: the command runs in this process, on ``--device``, and starts no other process."""
+    ``run-seeds``); training and decomposition do not read them.  With one seed and ``--gpus``
+    the command is a fan-out of one, on the first GPU of ``--gpus`` (the baselines likewise;
+    ``--device`` does not apply), and the calling process opens no session.  Without ``--gpus``
+    the command runs in this process, on ``--device``, and starts no other process."""
     events: list = []
     _fake_fan_out(monkeypatch, events)
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: pytest.fail("the calling process opened a session"))
     cli.main([argv[0], "--config", str(cfg_file), "--out", str(tmp_path / "out"), "--gpus", "0,1", *argv[1:]])
     processes = [("process", argv[0], str(seed), gpu) for seed, gpu in ((0, "0"), (1, "1"), (2, "0"))]
     assert events == ([baselines] if baselines else []) + processes
     del events[:]
+    cli.main([argv[0], "--config", str(cfg_file), "--out", str(tmp_path / "out"), "--gpus", "3,5", "--seeds", "1",
+              "--device", "cpu", *argv[1:]])
+    assert events == ([baselines] if baselines else []) + [("process", argv[0], "1", "3")]
+    del events[:]
     devices = []
     monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: devices.append(args.device) or "session")
     monkeypatch.setattr(cli, "run_stage", lambda stage, sess, cfg, args: events.append((stage, args.seeds)) or {})
-    cli.main([argv[0], "--config", str(cfg_file), "--out", str(tmp_path / "out"), "--gpus", "0,1", "--seeds", "1",
-              "--device", "cpu", *argv[1:]])
+    cli.main([argv[0], "--config", str(cfg_file), "--out", str(tmp_path / "out"), "--seeds", "1", "--device", "cpu",
+              *argv[1:]])
     stages = list(cli.SEED_STAGES) if argv[0] == "run-seeds" else [argv[0]]
     assert events == [(stage, "1") for stage in stages] and devices == ["cpu"]
 
@@ -352,8 +359,9 @@ def test_run_all_over_gpus_uses_no_gpu_in_the_calling_process(cfg_file, tmp_path
     ``--gpus``), the seeds by one process each on GPUs 2, 3, 2, the comparison by one process on
     GPU 2 after the seeds, the report (no model, no GPU) here; this process opens no session.
     The process of a seed is marked ``--seed-from-fan-out`` when the command named no
-    ``--seeds``; the options that define the experiment, ``--force`` and ``--seeds`` reach the
-    baselines and comparison processes as given."""
+    ``--seeds``, and ``--baselines-from-fan-out`` when the command is forced (the baselines
+    process alone forces the baselines); the options that define the experiment, ``--force`` and
+    ``--seeds`` reach the baselines and comparison processes as given."""
     from dauerfeuer import report
 
     started, reports = [], []
@@ -395,7 +403,7 @@ def test_run_all_over_gpus_uses_no_gpu_in_the_calling_process(cfg_file, tmp_path
               data_root, "--revision", "step2000", "--accept-pilot-blockers"])
     experiment = ["--config", config, "--out", out, "--data-root", data_root, "--revision", "step2000"]
     seed = ["run-seeds", "--config", config, "--out", out, "--force", "--data-root", data_root, "--revision",
-            "step2000", "--accept-pilot-blockers", "--seeds"]
+            "step2000", "--accept-pilot-blockers", "--baselines-from-fan-out", "--seeds"]
     assert started == [(["evaluate", *experiment, "--force", "--baselines-only", "--device", "cuda"], "2"),
                        ([*seed, "2", "--device", "cuda"], "2"), ([*seed, "1", "--device", "cuda"], "3"),
                        (["compare", *experiment, "--force", "--seeds", "2,1", "--device", "cuda"], "2")]
@@ -488,14 +496,14 @@ def test_pairs_the_config_does_not_plan_are_named_when_the_command_named_them(cf
     named the pairs it asks for (``--seeds`` as the user gave it, or ``--arms``); a command that
     names neither, and the process of one seed of a fan-out of such a command
     (``--seed-from-fan-out``), gets none; nor does an empty list or no list."""
-    left_out = {"decomposed": [[0, "A2"]], "not_planned": [[1, "A1c5"], [2, "A2c5"]]}
+    left_out = {"decomposed": [[0, "A2"]], "not_planned": [[1, "A1"], [2, "A2"]]}
     monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: "session")
     monkeypatch.setattr(cli, "run_stage", lambda stage, sess, cfg, args: dict(left_out))
     out = str(tmp_path / "out")
-    line = "nicht geplant und übersprungen: Seed 1, Arm A1c5; Seed 2, Arm A2c5\n"
-    for options, named in (([], False), (["--seeds", "1,2"], True), (["--arms", "A1c5,A2c5"], True),
+    line = "nicht geplant und übersprungen: Seed 1, Arm A1; Seed 2, Arm A2\n"
+    for options, named in (([], False), (["--seeds", "1,2"], True), (["--arms", "A1,A2"], True),
                            (["--seed-from-fan-out", "--seeds", "1"], False),
-                           (["--seed-from-fan-out", "--seeds", "1", "--arms", "A1c5"], True)):
+                           (["--seed-from-fan-out", "--seeds", "1", "--arms", "A1"], True)):
         for command in ("decompose", "compare"):
             cli.main([command, "--config", str(cfg_file), "--out", out, *options])
             text = capsys.readouterr().out
@@ -568,3 +576,556 @@ def test_a_cut_arm_is_skipped_silently_unless_the_command_named_it(tmp_path, mon
     assert german_lines(["run-seeds", "--seed-from-fan-out", "--seeds", "1"]) == []
     # evaluate, decompose and the pair check each name the pair the command asked for
     assert german_lines(["run-seeds", "--arms", "A1c5"]) == ["nicht geplant und übersprungen: Seed 1, Arm A1c5"] * 3
+
+
+# ---------------------------------------------------------------------------- wave 2c
+def _record_processes(monkeypatch, started: list) -> None:
+    """``Popen`` that records every process (command line after ``python -m dauerfeuer.cli``,
+    ``CUDA_VISIBLE_DEVICES``) and exits 0; the calling process may not open a session."""
+
+    class FakeProc:
+        def __init__(self, cmd, env, stdout, stderr):
+            assert cmd[:3] == [cli.sys.executable, "-m", "dauerfeuer.cli"]
+            started.append((cmd[3:], env["CUDA_VISIBLE_DEVICES"]))
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: pytest.fail("the calling process opened a session"))
+
+
+# (command, options) -> what the processes are: the GPUs of the seeds' processes, whether the baselines
+# process runs (and is forced), whether the seeds' processes carry --baselines-from-fan-out
+FAN_OUTS = [
+    # command, options, seeds and their GPUs, baselines process (None: none; else forced?), marker on the seeds
+    ("evaluate", [], [("0", "0"), ("1", "1"), ("2", "0")], False, False),
+    ("evaluate", ["--force"], [("0", "0"), ("1", "1"), ("2", "0")], True, True),
+    ("evaluate", ["--force", "--seeds", "1"], [("1", "0")], True, True),
+    ("run-seeds", [], [("0", "0"), ("1", "1"), ("2", "0")], False, False),
+    ("run-seeds", ["--force"], [("0", "0"), ("1", "1"), ("2", "0")], True, True),
+    ("run-seeds", ["--force", "--seeds", "2"], [("2", "0")], True, True),
+    ("run-all", [], [("0", "0"), ("1", "1"), ("2", "0")], False, False),
+    ("run-all", ["--force"], [("0", "0"), ("1", "1"), ("2", "0")], True, True),
+    ("run-all", ["--force", "--seeds", "1"], [("1", "0")], True, True),
+    ("paircheck", ["--force"], [("0", "0"), ("1", "1"), ("2", "0")], False, False),  # never forces them
+    ("paircheck", ["--force", "--seeds", "1"], [("1", "0")], False, False),
+    ("train", ["--force"], [("0", "0"), ("1", "1"), ("2", "0")], None, False),  # does not read them
+    ("decompose", ["--force", "--seeds", "1"], [("1", "0")], None, False),
+]
+
+
+@pytest.mark.parametrize("command, options, seeds, baselines, marked", FAN_OUTS)
+def test_the_command_lines_of_a_fan_out(cfg_file, tmp_path, monkeypatch, command, options, seeds, baselines, marked):
+    """The exact command line of every process of a fan-out over ``--gpus 0,1``.  The baselines
+    process (``evaluate``, ``paircheck``, ``run-seeds``, ``run-all``) runs first, on GPU 0, with
+    ``--force`` only for a forced ``evaluate``, ``run-seeds`` or ``run-all``; the processes of the
+    seeds of exactly these three commands then carry ``--baselines-from-fan-out`` (they do not
+    force the baselines again); without ``--force`` the lines are those of the code before this
+    marker existed.  A single seed is a fan-out of one on GPU 0.  The comparison of ``run-all``
+    runs after the seeds, on GPU 0, unmarked.  Every line of a seed parses to that seed, on
+    ``cuda``, without ``--gpus`` (so that no process of a seed fans out again).  The marker given
+    by hand to ``evaluate`` or ``run-seeds`` itself changes no line (it is removed, then set by
+    the rule above)."""
+    from dauerfeuer import report
+
+    started: list = []
+    _record_processes(monkeypatch, started)
+    monkeypatch.setattr(cli, "stage_prepare_data", lambda cfg, args: {})
+    monkeypatch.setattr(report, "run_report", lambda cfg, out, **kw: {})
+    config, out = str(cfg_file), str(tmp_path / "out")
+    cli.main([command, "--config", config, "--out", out, "--gpus", "0,1", *options])
+    experiment = ["--config", config, "--out", out]
+    force = ["--force"] if "--force" in options else []
+    named = "--seeds" in options
+    expected = []
+    if baselines is not None:
+        expected.append((["evaluate", *experiment, *(force if baselines else []), "--baselines-only", "--device",
+                          "cuda"], "0"))
+    child = "run-seeds" if command == "run-all" else command
+    markers = ([] if named else ["--seed-from-fan-out"]) + (["--baselines-from-fan-out"] if marked else [])
+    for seed, gpu in seeds:
+        expected.append(([child, *experiment, *force, *markers, "--seeds", seed, "--device", "cuda"], gpu))
+    if command == "run-all":
+        given = ["--seeds", options[options.index("--seeds") + 1]] if named else []
+        expected.append((["compare", *experiment, *force, *given, "--device", "cuda"], "0"))
+    assert started == expected
+    for line, _ in started:
+        parsed = cli.build_parser().parse_args(line)
+        assert parsed.gpus is None and parsed.device == "cuda"
+        if "--baselines-only" not in line and parsed.command != "compare":
+            assert parsed.seeds in {seed for seed, _ in seeds}
+            assert getattr(parsed, "baselines_from_fan_out", False) is marked
+    if command in ("evaluate", "run-seeds"):
+        del started[:]
+        cli.main([command, "--config", config, "--out", out, "--gpus", "0,1", "--baselines-from-fan-out", *options])
+        assert started == expected
+
+
+def _run_every_process_here(monkeypatch, sess, started: list, calls: list, writes: list) -> None:
+    """``Popen`` that runs the command line of every process the calling process starts through
+    ``cli.main``, in this interpreter, one after the other, on the tiny session ``sess`` (opened
+    only inside such a process, on ``--device cuda``).  Training, the comparison and the report are
+    replaced by stubs; evaluation, decomposition and the pair check are real.  Records every process
+    (command line, ``CUDA_VISIBLE_DEVICES``), every call of ``evaluate.run_baselines`` (process,
+    force) and every write of a baselines file (process, file name).  A process started inside
+    another one (a fan-out that never ends) fails the test."""
+    from pathlib import Path
+
+    from dauerfeuer import evaluate, report, subspace, train
+
+    inside: list[str] = []
+
+    def label() -> str:
+        return inside[-1] if inside else "calling process"
+
+    def child_session(cfg, args, **kw):
+        assert inside, "the calling process opened a session"
+        assert args.device == "cuda" and cfg.name == sess.cfg.name
+        return sess
+
+    class FakeProc:
+        def __init__(self, cmd, env, stdout, stderr):
+            assert cmd[:3] == [cli.sys.executable, "-m", "dauerfeuer.cli"]
+            assert not inside, f"{cmd[3:]} started inside the process {inside[-1]}"
+            line = cmd[3:]
+            started.append((line, env["CUDA_VISIBLE_DEVICES"]))
+            inside.append("baselines" if "--baselines-only" in line else "compare" if line[0] == "compare"
+                          else f"seed {line[line.index('--seeds') + 1]}")
+            try:
+                cli.main(line)
+            finally:
+                inside.pop()
+
+        def poll(self):
+            return 0
+
+    real_baselines, real_write, real_save = evaluate.run_baselines, evaluate.write_json, evaluate.atomic_save_npz
+    baseline_files = {Path(sess.paths.baselines_json), Path(sess.paths.baselines_npz)}
+
+    def spy_baselines(s, force=False):
+        calls.append((label(), force))
+        return real_baselines(s, force=force)
+
+    def spy_write(path, obj):
+        if Path(path) in baseline_files:
+            writes.append((label(), Path(path).name))
+        return real_write(path, obj)
+
+    def spy_save(path, **arrays):
+        if Path(path) in baseline_files:
+            writes.append((label(), Path(path).name))
+        return real_save(path, **arrays)
+
+    monkeypatch.setattr(evaluate, "run_baselines", spy_baselines)
+    monkeypatch.setattr(evaluate, "write_json", spy_write)
+    monkeypatch.setattr(evaluate, "atomic_save_npz", spy_save)
+    monkeypatch.setattr(cli, "_session", child_session)
+    monkeypatch.setattr(cli.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli, "stage_prepare_data", lambda cfg, args: {})
+    monkeypatch.setattr(train, "run_training", lambda s, **kw: {"trained": [], "skipped": []})
+    monkeypatch.setattr(subspace, "run_comparison", lambda s, seeds=None, force=False: {"compared": []})
+    monkeypatch.setattr(report, "run_report", lambda cfg, out, **kw: {})
+
+
+def _fan_out_session(tmp_path, tiny_neox):
+    """A tiny session (arm A1, seeds 0 and 1) with weights and complete evaluations of both seeds,
+    and its config file."""
+    from conftest import make_arm_weights, make_session, tiny_cfg
+    from dauerfeuer import evaluate
+    from dauerfeuer.config import ArmSpec
+
+    spec = ArmSpec(name="A1", rate_cap=0.2)
+    sess = make_session(tmp_path / "out", cfg=tiny_cfg(name="fan", arms=[spec], seeds=(0, 1)), model=tiny_neox)
+    for seed in (0, 1):
+        make_arm_weights(sess, seed, spec)
+    evaluate.run_evaluation(sess)
+    return sess, str(_tiny_config_file(tmp_path, sess.cfg))
+
+
+@pytest.mark.parametrize("command", ["evaluate", "run-seeds", "run-all"])
+def test_a_forced_fan_out_has_one_writer_of_the_baselines(command, tmp_path, tiny_neox, monkeypatch):
+    """``<command> --force --gpus``, every process run for real in this interpreter: the baselines
+    process alone calls ``run_baselines(force=True)`` and writes the baselines, once (NPZ, then
+    JSON); every process of a seed carries ``--baselines-from-fan-out``, calls ``run_baselines``
+    only without force, and still recomputes its arm (the evaluation files of its seed are written
+    again, the other seed's not).  Two seeds on GPUs 0 and 1; one seed (``--seeds 1``) on GPU 3, the
+    first of ``--gpus 3,4``.  Without ``--force`` nobody writes the baselines."""
+    sess, config = _fan_out_session(tmp_path, tiny_neox)
+    paths = sess.paths
+    started, calls, writes = [], [], []
+    _run_every_process_here(monkeypatch, sess, started, calls, writes)
+    out = str(tmp_path / "out")
+
+    def identity(seed):
+        return tuple((f.stat().st_ino, f.stat().st_mtime_ns) for f in (paths.eval_json(seed, "A1"),
+                                                                       paths.eval_npz(seed, "A1")))
+
+    for gpus, seeds in (("0,1", []), ("3,4", ["--seeds", "1"])):
+        before = {seed: identity(seed) for seed in (0, 1)}
+        del started[:], calls[:], writes[:]
+        cli.main([command, "--config", config, "--out", out, "--gpus", gpus, "--force", *seeds])
+        assert [c for c in calls if c[1] is not False] == [("baselines", True)]  # the only forced call
+        assert {who for who, force in calls if force is False} == ({"seed 0", "seed 1"} if not seeds else {"seed 1"})
+        assert writes == [("baselines", "baselines.npz"), ("baselines", "baselines.json")]
+        lines = [line for line, _ in started if "--baselines-only" not in line and line[0] != "compare"]
+        assert len(lines) == (1 if seeds else 2) and all("--baselines-from-fan-out" in line for line in lines)
+        assert [gpu for line, gpu in started if "--baselines-only" in line] == [gpus[0]]
+        assert [gpu for line, gpu in started if line in lines] == (["3"] if seeds else ["0", "1"])
+        for seed in (0, 1):  # --force still recomputes the arm of every seed of the fan-out
+            assert (identity(seed) != before[seed]) is (not seeds or seed == 1), (gpus, seed)
+    del started[:], calls[:], writes[:]
+    cli.main([command, "--config", config, "--out", out, "--gpus", "0,1"])
+    assert writes == [] and calls and all(force is False for _, force in calls)
+    assert not any("--baselines-from-fan-out" in line for line, _ in started)
+
+
+def test_the_marker_passed_by_hand_does_no_harm(tmp_path, tiny_neox, monkeypatch, capsys):
+    """``--baselines-from-fan-out`` given by hand: ``evaluate --force`` then recomputes the arms
+    and only checks the stored baselines -- which still have to belong to this session and code:
+    baselines of other code stop it (``RuntimeError`` asking for ``force=True``), nothing is
+    written.  ``evaluate --baselines-only`` refuses the marker; the commands whose processes never
+    carry it (all but ``evaluate`` and ``run-seeds``) do not take it."""
+    from dauerfeuer.utils import read_json, write_json
+
+    sess, config = _fan_out_session(tmp_path, tiny_neox)
+    paths = sess.paths
+    out = str(tmp_path / "out")
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: sess)
+    files = [paths.baselines_json, paths.baselines_npz, paths.eval_json(0, "A1"), paths.eval_json(1, "A1")]
+    before = [(f.stat().st_ino, f.stat().st_mtime_ns) for f in files]
+    cli.main(["evaluate", "--config", config, "--out", out, "--force", "--baselines-from-fan-out"])
+    after = [(f.stat().st_ino, f.stat().st_mtime_ns) for f in files]
+    assert [x != y for x, y in zip(before, after)] == [False, False, True, True]
+    assert "only checked here (--baselines-from-fan-out)" in capsys.readouterr().out
+    stale = read_json(paths.baselines_json)
+    assert "dauerfeuer.measure" in stale["code_sha256"]  # a module the baselines are computed with, changed
+    stale["code_sha256"] = {**stale["code_sha256"], "dauerfeuer.measure": "0" * 64}
+    write_json(paths.baselines_json, stale)
+    before = [(f.stat().st_ino, f.stat().st_mtime_ns) for f in files]
+    with pytest.raises(RuntimeError, match=r"the baselines in .*\(code_sha256 differ\); rerun with force=True"):
+        cli.main(["evaluate", "--config", config, "--out", out, "--force", "--baselines-from-fan-out"])
+    assert [(f.stat().st_ino, f.stat().st_mtime_ns) for f in files] == before
+    with pytest.raises(SystemExit, match=r"evaluate --baselines-only: --baselines-from-fan-out does not apply"):
+        cli.main(["evaluate", "--config", config, "--out", out, "--baselines-only", "--baselines-from-fan-out"])
+    for command in ("prepare-data", "characterize", "bench", "pilot", "train", "decompose", "paircheck", "compare",
+                    "report", "run-all", "status"):
+        with pytest.raises(SystemExit) as err:
+            cli.main([command, "--config", config, "--out", out, "--baselines-from-fan-out"])
+        assert err.value.code == 2, command  # argparse: unrecognized argument
+    assert read_json(paths.baselines_json) == stale
+
+
+def test_options_are_matched_by_their_full_names_only(cfg_file, tmp_path, monkeypatch, capsys):
+    """An abbreviated option stops the command before any work (argparse, exit code 2):
+    ``fan_out`` removes ``--gpus``, ``--seeds`` and ``--device`` from the options of the process
+    of a seed by their full names, so an abbreviated ``--gpus`` (``--gpu``, ``--g``) would reach
+    that process, which would fan out again (one seed is a fan-out of one).  The full names, also
+    as ``--name=value``, work, and no process of a seed sees ``--gpus``."""
+    started: list = []
+    _record_processes(monkeypatch, started)
+    out = tmp_path / "out"
+    for command, option in (("train", ["--gpu", "0,1"]), ("run-seeds", ["--g", "0,1"]), ("evaluate", ["--gp=0,1"]),
+                            ("decompose", ["--dev", "cpu"]), ("evaluate", ["--arm", "A1"]), ("train", ["--forc"]),
+                            ("run-all", ["--accept-pilot", "--gpus", "0"]), ("status", ["--revis", "step2000"])):
+        with pytest.raises(SystemExit) as err:
+            cli.main([command, "--config", str(cfg_file), "--out", str(out), *option])
+        assert err.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err, (command, option)
+    assert started == [] and not out.exists()
+    cli.main(["train", "--config", str(cfg_file), "--out", str(out), "--gpus=0,1", "--seeds=2,0", "--device=cpu"])
+    assert [(line[-4:], gpu) for line, gpu in started] == [(["--seeds", "2", "--device", "cuda"], "0"),
+                                                           (["--seeds", "0", "--device", "cuda"], "1")]
+    assert all(not any(t.startswith(("--gpus", "--seeds=", "--device=")) for t in line) for line, _ in started)
+
+
+# --arms value -> the message it stops with (config arms A1, A2)
+BAD_ARMS = {
+    "": r"^--arms '' names no arm: name at least one arm of the config \(\['A1', 'A2'\]\), or leave --arms out "
+        r"\(every stage then takes its own arms\)$",
+    " , ": r"^--arms ' , ' names no arm",
+    ",": r"^--arms ',' names no arm",
+    "A1,,A2": r"^--arms 'A1,,A2' has an empty entry: give arms of the config \(\['A1', 'A2'\]\), separated by commas$",
+    "A1,": r"^--arms 'A1,' has an empty entry",
+    "A1,A1": r"^--arms 'A1,A1': the arms \['A1'\] are given more than once$",
+    "A2, A1 ,A2,A1": r"^--arms 'A2, A1 ,A2,A1': the arms \['A2', 'A1'\] are given more than once$",
+    "A1,XX": r"^--arms 'A1,XX': the arms \['XX'\] are not in the config \(config arms: \['A1', 'A2'\]\)$",
+    "XX,a1,XX": r"^--arms 'XX,a1,XX': the arms \['XX', 'a1'\] are not in the config",
+}
+
+
+def test_arms_must_come_from_the_config(cfg_file, tmp_path):
+    """``--arms``: arms of the config, stripped, in the order given; an empty list, an empty entry,
+    an arm the config does not have and an arm given twice stop with a message -- as strictly as
+    ``--seeds``.  Only a missing ``--arms`` means "every stage takes its own arms" (None)."""
+    args = _args(cfg_file, tmp_path, "--arms", "A2,A1")
+    cfg = cli.resolve_config(args)
+    assert cli._arms(cfg, args) == ["A2", "A1"]
+    assert cli._arms(cfg, _args(cfg_file, tmp_path, "--arms", " A1 , A2 ")) == ["A1", "A2"]
+    assert cli._arms(cfg, _args(cfg_file, tmp_path, "--arms", "A2")) == ["A2"]
+    assert cli._arms(cfg, _args(cfg_file, tmp_path)) is None
+    for given, message in BAD_ARMS.items():
+        with pytest.raises(SystemExit, match=message):
+            cli._arms(cfg, _args(cfg_file, tmp_path, "--arms", given))
+
+
+@pytest.mark.parametrize("given", list(BAD_ARMS))
+def test_every_command_checks_arms_before_any_work(cfg_file, tmp_path, monkeypatch, given):
+    """Every command (each takes ``--arms``), also with ``--gpus`` and ``evaluate --baselines-only``,
+    stops on a bad ``--arms`` with its message before any work: no session, no token pool, no
+    process, no report, no pilot, nothing written.  The pilot, which takes no arms, says so."""
+    from dauerfeuer import pilot, report
+
+    def no_work(*args, **kwargs):
+        pytest.fail("work started before --arms was checked")
+
+    for target, name in ((cli, "_session"), (cli, "stage_prepare_data"), (cli.subprocess, "Popen"),
+                         (cli, "stage_status"), (report, "run_report"), (pilot, "run_pilot")):
+        monkeypatch.setattr(target, name, no_work)
+    out = tmp_path / "out"
+    commands = [[c] for c in ("prepare-data", "characterize", "bench", "train", "evaluate", "decompose", "paircheck",
+                              "compare", "report", "run-seeds", "run-all", "status")]
+    commands += [["evaluate", "--baselines-only"], ["evaluate", "--gpus", "0,1"], ["run-all", "--gpus", "1"],
+                 ["decompose", "--gpus", "0", "--seeds", "1"]]
+    for command in commands:
+        with pytest.raises(SystemExit, match=BAD_ARMS[given]):
+            cli.main([*command, "--config", str(cfg_file), "--out", str(out), "--arms", given])
+    with pytest.raises(SystemExit, match=r"^pilot: --arms do not apply"):
+        cli.main(["pilot", "--config", str(cfg_file), "--out", str(out), "--arms", given])
+    assert not out.exists()
+
+
+def test_the_stages_get_the_arms_as_named(cfg_file, tmp_path, monkeypatch):
+    """``--arms " A2 , A1 "`` reaches evaluation, decomposition and pair check as ``["A2", "A1"]``
+    (stripped, in the order given), alone and in ``run-seeds``; training takes no arms; and the
+    command counts as naming its pairs (``_pairs_named``)."""
+    from dauerfeuer import decompose, evaluate, paircheck, train
+
+    got = []
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: "session")
+    monkeypatch.setattr(evaluate, "run_evaluation", lambda s, **kw: got.append(("evaluate", kw["arms"])) or {})
+    monkeypatch.setattr(decompose, "run_decomposition", lambda s, **kw: got.append(("decompose", kw["arms"])) or {})
+    monkeypatch.setattr(paircheck, "run_paircheck", lambda s, **kw: got.append(("paircheck", kw["arms"])) or {})
+    monkeypatch.setattr(train, "run_training", lambda s, **kw: got.append(("train", "arms" in kw)) or {})
+    argv = ["--config", str(cfg_file), "--out", str(tmp_path / "out"), "--arms", " A2 , A1 "]
+    for command in ("evaluate", "decompose", "paircheck"):
+        cli.main([command, *argv])
+    cli.main(["run-seeds", *argv])
+    named = [("evaluate", ["A2", "A1"]), ("decompose", ["A2", "A1"]), ("paircheck", ["A2", "A1"])]
+    assert got == [*named, ("train", False), *named]
+    assert cli._pairs_named(_args(cfg_file, tmp_path, "--arms", "A1", command="decompose")) is True
+    assert cli._pairs_named(_args(cfg_file, tmp_path, command="decompose")) is False
+
+
+# ---------------------------------------------------------------------------- review of wave 2c
+POOL = "<pool>"  # a directory of the test
+
+# Options of a command that fans out over --gpus, in spellings that a copy of argv token by token can break: an
+# empty value as a token of its own (also right before a flag) and as --name=, repeated options (the last one
+# counts), the hidden markers given by hand.  Every command of a fan-out takes these.
+SPELLINGS = [
+    ["--gpus", "0,1", "--device", "", "--force"],
+    ["--device=", "--force", "--seeds", "1", "--gpus=3"],
+    ["--revision", "", "--force", "--gpus", "0,1"],
+    ["--data-root", "", "--seeds", "2", "--force", "--gpus", "5"],
+    ["--revision", "", "--data-root", "", "--device", "", "--arms", "A2", "--gpus", "0,1"],
+    ["--gpus=0,1", "--revision", "step2000", "--data-root", POOL, "--device", "cpu", "--force"],
+    ["--gpus", "7", "--seeds", "0", "--seeds", "2,0", "--force", "--force", "--gpus", "0,1"],
+    ["--seed-from-fan-out", "--gpus", "0,1"],
+    ["--seed-from-fan-out", "--seeds", "1,2", "--force", "--gpus", "0,1"],
+]
+# options that only some of these commands take
+OWN_SPELLINGS = {
+    "train": [["--phases", "", "--force", "--gpus", "0,1"],
+              ["--phases=", "--accept-pilot-blockers", "--gpus", "0,1", "--seeds", "1"],
+              ["--gpus", "0,1", "--phases", "2", "--accept-calibration", "--force"]],
+    "evaluate": [["--baselines-from-fan-out", "--gpus", "0,1"],
+                 ["--baselines-from-fan-out", "--force", "--seeds", "0", "--gpus", "0,1"]],
+    "run-seeds": [["--baselines-from-fan-out", "--accept-pilot-blockers", "--gpus", "0,1"],
+                  ["--accept-calibration", "--revision", "", "--force", "--baselines-from-fan-out", "--gpus", "0,1",
+                   "--seeds", "1"]],
+    "run-all": [["--accept-pilot-blockers", "--accept-calibration", "--force", "--device", "", "--gpus", "0,1"]],
+}
+FAN_OUT_CASES = [(command, spelling) for command in ("train", "evaluate", "decompose", "paircheck", "run-seeds",
+                                                     "run-all")
+                 for spelling in SPELLINGS + OWN_SPELLINGS.get(command, [])]
+
+
+def _expected_processes(command: str, given) -> list[tuple[dict, str]]:
+    """Every process that ``<command>`` with the options ``given`` (as argparse read them, with
+    ``--gpus``; seeds 0, 1, 2 in the config) starts, in order: the options its command line must
+    parse to, and its GPU -- worked out by hand from the rules of the fan-out.  The baselines
+    process (``evaluate``, ``paircheck``, ``run-seeds``, ``run-all``) first, on the first GPU, with
+    ``--config``, ``--out`` and a non-empty ``--data-root`` and ``--revision`` of the command, forced
+    exactly for a forced ``evaluate``, ``run-seeds`` or ``run-all``.  Then one process per seed of
+    ``--seeds`` (all seeds without it), the i-th on GPU i modulo the number of GPUs (every process
+    ends at once here): the command's own options, every one with the value argparse read, except
+    ``--seeds`` (that seed), ``--device`` (cuda), ``--gpus`` (none), ``--seed-from-fan-out`` (set
+    exactly when the command named no ``--seeds``) and ``--baselines-from-fan-out`` (set exactly
+    for a forced ``evaluate``, ``run-seeds`` or ``run-all``); for ``run-all`` these are ``run-seeds``
+    processes.  Last, for ``run-all``, the comparison on the first GPU, with ``--force`` and
+    ``--seeds`` of the command."""
+    gpus = given.gpus.split(",")
+    seeds = [0, 1, 2] if given.seeds is None else [int(s) for s in given.seeds.split(",")]
+    forced = given.force and command in ("evaluate", "run-seeds", "run-all")
+    pinned = {"config": given.config, "out": given.out, "data_root": given.data_root or None,
+              "revision": given.revision or None, "device": "cuda", "gpus": None, "arms": None,
+              "seed_from_fan_out": False}
+    processes = []
+    if command in ("evaluate", "paircheck", "run-seeds", "run-all"):
+        processes.append(({**pinned, "command": "evaluate", "seeds": None, "force": forced, "baselines_only": True,
+                           "baselines_from_fan_out": False}, gpus[0]))
+    child = "run-seeds" if command == "run-all" else command
+    for i, seed in enumerate(seeds):
+        options = {**vars(given), "command": child, "seeds": str(seed), "device": "cuda", "gpus": None,
+                   "seed_from_fan_out": given.seeds is None}
+        if child in ("evaluate", "run-seeds"):
+            options["baselines_from_fan_out"] = forced
+        processes.append((options, gpus[i % len(gpus)]))
+    if command == "run-all":
+        processes.append(({**pinned, "command": "compare", "seeds": given.seeds, "force": given.force}, gpus[0]))
+    return processes
+
+
+@pytest.mark.parametrize("command, spelling", FAN_OUT_CASES)
+def test_every_process_of_a_fan_out_gets_the_options_of_the_command(cfg_file, tmp_path, monkeypatch, command,
+                                                                    spelling):
+    """The command line of every process a fan-out over ``--gpus`` starts parses to exactly the
+    options :func:`_expected_processes` works out by hand from the command's own options (known
+    answer: the namespace argparse made of the command), also where an option has an empty value
+    (``--device ''``, ``--revision ''``, ``--data-root ''``, ``--phases ''``: argparse accepts them,
+    and the command reads them as not given), where an option is repeated, and where a hidden
+    marker is given by hand (it is removed and set by the rule).  Review of wave 2c, L-1: the fan-out
+    dropped empty tokens, so the option before one took the next token (after ``--device ''`` the
+    processes of the seeds lost ``--force``) or its process did not parse (``--revision ''``); a
+    hand-given ``--seed-from-fan-out`` that reached a process of a seed named by ``--seeds`` would
+    silence its "nicht geplant" lines."""
+    from dauerfeuer import report
+
+    monkeypatch.setenv(DATA_ROOT_ENV, "set by the test, put back at teardown")
+    started: list = []
+    _record_processes(monkeypatch, started)
+    monkeypatch.setattr(cli, "stage_prepare_data", lambda cfg, args: {})
+    monkeypatch.setattr(report, "run_report", lambda cfg, out, **kw: {})
+    argv = [command, "--config", str(cfg_file), "--out", str(tmp_path / "out"),
+            *(str(tmp_path / "pool") if token == POOL else token for token in spelling)]
+    given = cli.build_parser().parse_args(argv)
+    cli.main(argv)
+    assert [(vars(cli.build_parser().parse_args(line)), gpu) for line, gpu in started] == _expected_processes(command,
+                                                                                                             given)
+
+
+@pytest.mark.parametrize("command, empty", [("evaluate", ["--device", ""]), ("run-seeds", ["--revision", ""]),
+                                            ("run-all", ["--data-root", ""])])
+def test_an_empty_option_value_does_not_change_a_forced_fan_out(command, empty, tmp_path, tiny_neox, monkeypatch):
+    """``<command> <option> '' --force --gpus 3 --seeds 1`` on a tiny session, every process run for
+    real in this interpreter (review of wave 2c, L-1; an empty value means the option is not given:
+    default device, no revision override, default token-pool location).  The process of seed 1, on
+    GPU 3, gets ``--force`` and the option with its value (``--device`` and its value are replaced by
+    ``--device cuda``), and recomputes the evaluation of seed 1 (seed 0's stays); the baselines
+    process alone forces and writes the baselines, once.  Before the fix the empty token was
+    dropped: after ``--device`` the process of the seed lost ``--force`` and kept the stored
+    evaluation; after ``--revision`` or ``--data-root`` its command line did not parse."""
+    sess, config = _fan_out_session(tmp_path, tiny_neox)
+    paths = sess.paths
+    started, calls, writes = [], [], []
+    _run_every_process_here(monkeypatch, sess, started, calls, writes)
+    out = str(tmp_path / "out")
+
+    def identity(seed):
+        return tuple((f.stat().st_ino, f.stat().st_mtime_ns) for f in (paths.eval_json(seed, "A1"),
+                                                                       paths.eval_npz(seed, "A1")))
+
+    before = {seed: identity(seed) for seed in (0, 1)}
+    cli.main([command, "--config", config, "--out", out, *empty, "--force", "--gpus", "3", "--seeds", "1"])
+    kept = [] if empty[0] == "--device" else empty
+    child = "run-seeds" if command == "run-all" else command
+    assert [line for line, _ in started if "--baselines-only" not in line and line[0] != "compare"] == [
+        [child, "--config", config, "--out", out, *kept, "--force", "--baselines-from-fan-out", "--seeds", "1",
+         "--device", "cuda"]]
+    assert {gpu for _, gpu in started} == {"3"}
+    assert [c for c in calls if c[1] is not False] == [("baselines", True)]
+    assert writes == [("baselines", "baselines.npz"), ("baselines", "baselines.json")]
+    assert identity(1) != before[1] and identity(0) == before[0]
+
+
+def _spy_in_this_process(monkeypatch, sess, evaluations: list, forces: list, writes: list) -> None:
+    """The calling process works on the tiny session ``sess`` and may start no process of this CLI
+    (``cli._start_pinned``).  Training, the comparison, the token pool and the report are stubs;
+    evaluation, decomposition and the pair check are real.  Records every call of
+    ``evaluate.run_evaluation`` as (force, force_baselines), every call of ``evaluate.run_baselines``
+    (force), and every write of a baselines file (name)."""
+    from pathlib import Path
+
+    from dauerfeuer import evaluate, report, subspace, train
+
+    real_evaluation, real_baselines = evaluate.run_evaluation, evaluate.run_baselines
+    real_write, real_save = evaluate.write_json, evaluate.atomic_save_npz
+    baseline_files = {Path(sess.paths.baselines_json), Path(sess.paths.baselines_npz)}
+
+    def spy_evaluation(s, **kw):
+        evaluations.append((kw["force"], kw["force_baselines"]))
+        return real_evaluation(s, **kw)
+
+    def spy_baselines(s, force=False):
+        forces.append(force)
+        return real_baselines(s, force=force)
+
+    def spy_write(path, obj):
+        if Path(path) in baseline_files:
+            writes.append(Path(path).name)
+        return real_write(path, obj)
+
+    def spy_save(path, **arrays):
+        if Path(path) in baseline_files:
+            writes.append(Path(path).name)
+        return real_save(path, **arrays)
+
+    def no_process(*args, **kwargs):
+        pytest.fail("a process was started without --gpus")
+
+    monkeypatch.setattr(evaluate, "run_evaluation", spy_evaluation)
+    monkeypatch.setattr(evaluate, "run_baselines", spy_baselines)
+    monkeypatch.setattr(evaluate, "write_json", spy_write)
+    monkeypatch.setattr(evaluate, "atomic_save_npz", spy_save)
+    monkeypatch.setattr(cli, "_session", lambda cfg, args, **kw: sess)
+    monkeypatch.setattr(cli, "_start_pinned", no_process)  # every process of this CLI starts there
+    monkeypatch.setattr(cli, "stage_prepare_data", lambda cfg, args: {})
+    monkeypatch.setattr(train, "run_training", lambda s, **kw: {"trained": [], "skipped": []})
+    monkeypatch.setattr(subspace, "run_comparison", lambda s, seeds=None, force=False: {"compared": []})
+    monkeypatch.setattr(report, "run_report", lambda cfg, out, **kw: {})
+
+
+@pytest.mark.parametrize("command", ["evaluate", "run-seeds", "run-all"])
+def test_without_gpus_a_forced_command_recomputes_the_baselines_in_its_own_process(command, tmp_path, tiny_neox,
+                                                                                    monkeypatch):
+    """Without ``--gpus`` the command runs in the calling process, on a tiny session with real
+    stages (review of wave 2c, L-2).  ``--force``: ``evaluate.run_evaluation(force=True,
+    force_baselines=None)``, so the baselines are recomputed once, by the run's own call of
+    ``run_baselines`` (the only forced call, before every unforced one), NPZ then JSON written once,
+    and the evaluation of every seed is recomputed.  ``--force --baselines-from-fan-out`` (by hand;
+    ``evaluate`` and ``run-seeds`` take it): ``force_baselines=False``, so the arms are recomputed and
+    the baselines only checked (no forced call, nothing written).  Without ``--force``:
+    ``run_evaluation(force=False, force_baselines=None)``, nothing recomputed or written."""
+    sess, config = _fan_out_session(tmp_path, tiny_neox)
+    paths = sess.paths
+    evaluations, forces, writes = [], [], []
+    _spy_in_this_process(monkeypatch, sess, evaluations, forces, writes)
+
+    def identity(seed):
+        return tuple((f.stat().st_ino, f.stat().st_mtime_ns) for f in (paths.eval_json(seed, "A1"),
+                                                                       paths.eval_npz(seed, "A1")))
+
+    # options -> the call of run_evaluation, baselines recomputed, evaluations recomputed
+    cases = [(["--force"], (True, None), True, True), ([], (False, None), False, False)]
+    if command != "run-all":  # run-all does not take the marker
+        cases.append((["--force", "--baselines-from-fan-out"], (True, False), False, True))
+    for options, call, baselines_recomputed, arms_recomputed in cases:
+        before = {seed: identity(seed) for seed in (0, 1)}
+        del evaluations[:], forces[:], writes[:]
+        cli.main([command, "--config", config, "--out", str(tmp_path / "out"), *options])
+        assert evaluations == [call], options
+        assert forces[0] is baselines_recomputed and forces.count(True) == int(baselines_recomputed), (options, forces)
+        assert writes == (["baselines.npz", "baselines.json"] if baselines_recomputed else []), options
+        assert [identity(seed) != before[seed] for seed in (0, 1)] == [arms_recomputed] * 2, options

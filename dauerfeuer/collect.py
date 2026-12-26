@@ -92,6 +92,15 @@ looked up by ``nb_stage_names`` and put in the order of ``endpoints.STAGES[1:]``
                                      ``skipped["neighbors/damage"]`` -- only for a seed whose
                                      primary definition has a dense neuron: without one the share
                                      is null by design)
+    links_differ [S]                 bool: the strong links of the seed's evaluation are not those
+                                     of baselines.json (``links_sha256`` differs or is missing on
+                                     either side).  The neighbour sets were drawn to match the
+                                     credit of those links, so the neighbour control of such a
+                                     seed is not used: its ``ka_damage``, ``ka_damage_head``,
+                                     ``uncovered_share`` and ``uncovered_damage_share`` are NaN,
+                                     and every neighbour value of F of a pair with it is None
+                                     (see ``subspace``); ``covered`` and the dense blocks' own
+                                     ``ka_dense_head`` (not link-based) stay as read
 
 ``subspace``: the comparison NPZ's ``f_sums`` ``[n_cmp, 3, 2, n_docs]`` summed over the
 query-position split (both splits together are all query positions), keyed by the records of
@@ -101,9 +110,12 @@ exchanged where the record holds the pair the other way round).  A neighbour dra
 ``[n_cmp, 3, n_docs, Hq]`` over the query heads the record lists as ``covered_heads`` (covered
 in the draw in both seeds), for the neighbour record and for the block record of the same pair
 over the same heads; the draw is unknown (None) without ``covered_heads`` or ``f_sums_head``
-(named) or without the block record.  Only records that :meth:`_Collector.subspace` accepts
-enter it: the design's arms for the kind and rank, seeds the config plans for those arms, usable
-runs, inputs recorded and equal to the files of those runs, no duplicate.
+(named) or without the block record.  Every draw of a pair with a seed whose budget-arm run has
+strong links that are not those of baselines.json is None (its neighbour control is not used,
+``neighbors["links_differ"]``; named once, in the problem of that run).  Only records that
+:meth:`_Collector.subspace` accepts enter it: the design's arms for the kind and rank, seeds the
+config plans for those arms, usable runs, inputs recorded and equal to the files of those runs,
+no duplicate.
 
 ``links[a][seed]`` for the cap arm and every path arm (rank 0: ``design.bias``): ``doc``,
 ``cancellation`` = ``link_abs / |link_total|`` (NaN where the total is 0) and ``n80`` (NaN where
@@ -171,6 +183,13 @@ TERCILE_KEYS = ("surprisal", "surprisal_minus_prior_entropy")
 SIDE_REASONS = {"unplanned": "Seed für den Arm nicht geplant", "unusable": "Lauf unbrauchbar",
                 "unrecorded": "Eingaben nicht festgehalten", "stale": "aus anderen Dateien berechnet",
                 "subset": "Seed nicht unter den ausgewerteten"}
+# why a neighbour record of F with a seed of the budget arm whose strong links are not those of
+# baselines.json is not used (its neighbour sets were drawn to match the credit of those links); the
+# same reason in the table of the neighbour summary of that seed
+NB_LINKS_REASON = "Nachbarkontrolle des Seeds nicht verwendet: seine starken Links sind nicht die von baselines.json"
+# why the neighbour summary of a seed of the budget arm is not used when the bundle holds no neighbour
+# control (:meth:`_Collector.bundle_neighbors` names the cause as a problem)
+NB_ABSENT_REASON = "Nachbarkontrolle des Budget-Arms nicht im Bündel (der Grund steht bei den Problemen)"
 SIDE_PROBLEMS = {
     SIDE_REASONS["unplanned"]: "Der Vergleich F enthält {names}: die Konfiguration plant diesen Seed für den Arm nicht; "
                                "diese Vergleiche fehlen.",
@@ -634,8 +653,10 @@ class _Collector:
         the training) is named as diverged and did not run; its missing files (the training
         keeps no weights of a diverged arm) are not named besides.  The strong links of a ReLU
         run's evaluation (``links_sha256``) must be those of ``baselines.json``; otherwise the
-        run's link-based numbers (dense credit, the denominator of DC, the link records) are
-        not used (:meth:`links_of_run`)."""
+        run's link-based numbers (dense credit, the denominator of DC, the link records and,
+        for the run of the budget arm, its neighbour control) are not used
+        (:meth:`links_of_run`, ``links_unusable``; the neighbour control is set aside by
+        :meth:`bundle_neighbors` and :meth:`subspace`)."""
         cfg, p, D, T = self.cfg, self.paths, self.D, self.T
         spec = cfg.arm(arm)
         where = f"{arm}, Seed {seed}"
@@ -702,7 +723,7 @@ class _Collector:
             run.relu = self._relu_numbers(where, ev, arrays)
             if run.relu is None:
                 return None
-            if not self.links_of_run(where, ev):
+            if not self.links_of_run(arm, where, ev):
                 self.links_unusable.add((arm, seed))
                 run.relu["dense_credit"] = {s: NAN for s in SIDES}
                 run.relu["dc_den"] = np.full_like(run.relu["dc_den"], NAN)
@@ -800,11 +821,15 @@ class _Collector:
                 "dense_credit": dense_credit, "n_links_doc_head": links, "n_links": total, "dc_den": den,
                 "n_links_no_mass": no_mass, "arrays": {"rate": rate, "stream": stream, "credit": credit}}
 
-    def links_of_run(self, where: str, ev: dict) -> bool:
+    def links_of_run(self, arm: str, where: str, ev: dict) -> bool:
         """Are the strong links of a ReLU run's evaluation those of ``baselines.json``: both
         record ``links_sha256`` (evaluate.links_sha256 of the strong-link list) and they are
         equal?  False (and a problem) otherwise; without ``baselines.json`` nothing is compared
-        and True is returned (its absence is named by :meth:`read_baselines`)."""
+        and True is returned (its absence is named by :meth:`read_baselines`).  The problem names
+        what is not used: dense credit, the denominator of DC and the link records, and for a run
+        of the budget arm (role "budget", whose neighbour sets were drawn to match the credit of
+        its strong links) also its neighbour control (the neighbour draws, the shares without
+        comparison set and the neighbour values of F)."""
         if self.baselines is None:
             return True
         want, got = self.baselines.get("links_sha256"), ev.get("links_sha256")
@@ -813,8 +838,13 @@ class _Collector:
         why = ("baselines.json hält keine starken Links fest (links_sha256)" if not (isinstance(want, str) and want)
                else "die Auswertung hält ihre starken Links nicht fest (links_sha256)" if got is None
                else "die Auswertung wurde auf anderen starken Links gerechnet als baselines.json (links_sha256)")
-        self.problem(f"{where}: {why}; dichter Kredit, Nenner von DC und Link-Datensätze dieses Laufs werden nicht "
-                     "verwendet.")
+        if self.budget_roles.get(arm) == "budget":
+            self.problem(f"{where}: {why}; dichter Kredit, Nenner von DC, Link-Datensätze und Nachbarkontrolle "
+                         "(Nachbarziehungen, Anteile ohne Vergleichsmenge, Nachbarwerte von F) dieses Laufs werden "
+                         "nicht verwendet.")
+        else:
+            self.problem(f"{where}: {why}; dichter Kredit, Nenner von DC und Link-Datensätze dieses Laufs werden nicht "
+                         "verwendet.")
         return False
 
     def read_decomposition(self, run: _Run, arrays: dict, entered: list) -> dict | None:
@@ -1108,6 +1138,12 @@ class _Collector:
         return out
 
     def bundle_neighbors(self) -> dict | None:
+        """The neighbour control of the budget arm (module docstring), None (and a problem) where a
+        seed lacks it or the seeds disagree in the number of draws.  ``links_differ`` [S] marks
+        the seeds whose run has strong links that are not those of baselines.json
+        (``links_unusable``, named by :meth:`links_of_run`); their link-based arrays
+        (``ka_damage``, ``ka_damage_head``, ``uncovered_share``, ``uncovered_damage_share``) are
+        NaN, ``covered`` and ``ka_dense_head`` stay; every other seed's values are those read."""
         budget = self.cfg.design.budget
         runs = self.complete(budget) if budget else None
         if runs is None:
@@ -1131,6 +1167,14 @@ class _Collector:
         for key in ("ka_damage_head", "covered", "ka_dense_head"):
             if all(p[key] is not None for p in parts) and len({p[key].shape for p in parts}) == 1:
                 out[key] = np.stack([p[key] for p in parts])
+        # the neighbour sets of a seed were drawn to match the credit of its strong links: with links
+        # that are not those of baselines.json its neighbour control is not used (endpoints reads NaN as
+        # unknown and links_differ as the reason)
+        differ = np.array([(budget, r.seed) in self.links_unusable for r in runs], dtype=bool)
+        for key in ("ka_damage", "ka_damage_head", "uncovered_share", "uncovered_damage_share"):
+            if key in out:
+                out[key][differ] = NAN
+        out["links_differ"] = differ
         return out
 
     def bundle_links(self) -> dict:
@@ -1161,9 +1205,12 @@ class _Collector:
         (``weights_sha256`` of its evaluation, ``npz_sha256`` of its decomposition); it compares
         two different seeds (``block_vs_path``: one seed, ``seed_a == seed_b``); it carries a draw
         number exactly when it is a neighbour draw; and no other record that passes these checks
-        has its key (kind, rank, pair or seed, draw).  Every record enters the table with
-        ``used`` and ``reason`` (German; None when used); the reasons are also named under
-        problems."""
+        has its key (kind, rank, pair or seed, draw).  The neighbour draws of a pair with a seed
+        whose budget-arm run has strong links that are not those of baselines.json
+        (``links_unusable``) are not used: the pair keeps one entry per draw, each None, and its
+        records enter the table as not used (:data:`NB_LINKS_REASON`; the problem is the one of
+        :meth:`links_of_run`).  Every record enters the table with ``used`` and ``reason``
+        (German; None when used); the other reasons are also named under problems."""
         p, seeds = self.paths, [int(s) for s in self.cfg.seeds]
         if not p.compare_json.exists() or not p.compare_npz.exists():
             self.problem(f"{self.rel(p.compare_json)} oder {self.rel(p.compare_npz)} fehlt: kein Vergleich der "
@@ -1278,10 +1325,18 @@ class _Collector:
                 nb_draws.setdefault(where, {})[draw] = i
             else:
                 sub[kind].setdefault(int(rank), {})[where] = sums
+        # the neighbour sets of a budget-arm seed were drawn to match the credit of its strong links: with
+        # links that are not those of baselines.json every neighbour value of F with that seed is unknown
+        not_used = {s for a, s in self.links_unusable if a == d.get("budget")}
         for pair, draws in nb_draws.items():
             if sorted(draws) != list(range(len(draws))):
                 self.problem(f"Vergleich F der Nachbarn, Paar {pair}: die Ziehungen {sorted(draws)} sind nicht die "
                              "ersten in Folge.")
+            if any(table[i]["seed_a"] in not_used or table[i]["seed_b"] in not_used for i in draws.values()):
+                for i in draws.values():
+                    table[i].update(used=False, reason=NB_LINKS_REASON)
+                sub["neighbors"][pair] = [None] * len(draws)
+                continue
             sub["neighbors"][pair] = [self._neighbor_value(records, f_head, swapped, draws[k], block_record.get(pair))
                                       for k in sorted(draws)]
         self.entered(p.compare_json, cj)
@@ -1798,7 +1853,8 @@ class _Collector:
         return out
 
     # ------------------------------------------------------------------ tables
-    def tables(self, arms: dict, sub_table: list[dict], gap: dict | None, chain: dict) -> dict:
+    def tables(self, arms: dict, sub_table: list[dict], gap: dict | None, chain: dict,
+               neighbors: dict | None) -> dict:
         """The descriptive tables (plain values):
 
         runs           per arm: planned seeds, seeds with a usable run, complete or not
@@ -1815,7 +1871,12 @@ class _Collector:
                        stage (mean over documents of the stage minus intact)
         neighbors      per seed of the budget arm: the neighbour summary of the decomposition
                        (the shares of credit and damage without comparison set, the blocks
-                       without one, the credit ratio per block and the draw counts)
+                       without one, the credit ratio per block and the draw counts) as read,
+                       with ``used`` (whether the seed's neighbour control enters the bundle
+                       with its values: ``neighbors``, the bundle's neighbour section, is not
+                       None and the seed's strong links are those of baselines.json) and
+                       ``reason`` (German, None when used: :data:`NB_LINKS_REASON` for a seed
+                       whose links differ, else :data:`NB_ABSENT_REASON`)
         subspace       every F record of the comparison file, in its order (kind, rank, draw,
                        arms, seeds, F values, the covered query heads of a neighbour draw), with
                        ``used`` (whether it entered the bundle) and ``reason`` (German, None when
@@ -1854,6 +1915,10 @@ class _Collector:
             blocks = out["neighbors"][run.seed]["uncovered_blocks"]
             if isinstance(blocks, dict):            # the sides in the order q, k (the JSON stores them sorted)
                 out["neighbors"][run.seed]["uncovered_blocks"] = {s: blocks.get(s) for s in SIDES}
+            # the summary is the decomposition's as read; whether the rule gets this seed's neighbour control
+            reason = (NB_LINKS_REASON if (budget, run.seed) in self.links_unusable
+                      else NB_ABSENT_REASON if neighbors is None else None)
+            out["neighbors"][run.seed].update(used=reason is None, reason=reason)
             bl = dj.get("blocks_logit") if isinstance(dj.get("blocks_logit"), dict) else {}
             per_head = bl.get("per_head") if isinstance(bl.get("per_head"), dict) else {}
             out["logit_blocks"][run.seed] = {
@@ -2195,7 +2260,7 @@ def collect(cfg: ExperimentCfg, out_root: str | os.PathLike, seeds: list[int] | 
     if c.unchecked_weights:
         c.problem(f"Für {len(c.unchecked_weights)} Läufe fehlt die Gewichtsdatei; ob ihre Auswertung zu ihrem Training "
                   "gehört, ist nicht geprüft.")
-    tables = c.tables(arms, sub_table, gap, chain)
+    tables = c.tables(arms, sub_table, gap, chain, None if bundle is None else bundle["neighbors"])
     c.code_agrees()                      # after the tables: the pair checks record their code as well
     tables["data_check"] = {"ok": data_ok, "reasons": list(c.data_reasons)}
     tables["chain_extra"] = {k: chain.get(k) for k in ("rel_err_logits", "rel_err_logits_noise", "kl_noise")

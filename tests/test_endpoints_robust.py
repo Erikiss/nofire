@@ -218,6 +218,41 @@ def test_f3_draws_not_in_the_planned_form_are_not_testable(change, missing):
     assert res["verdict"] == UNDECIDED, brief(res)
 
 
+@pytest.mark.parametrize("value", [np.array([0.0, 0.5, 0.0]), np.array([False, True]), np.array([[False] * 3]),
+                                   "no", np.array([0.0, np.nan, 0.0])],
+                         ids=["not_yes_no", "two_of_three_seeds", "wrong_shape", "text", "nan"])
+def test_f3_links_differ_not_in_the_planned_form_leaves_every_neighbour_quantity_unknown(value):
+    # wave 2c: neighbors["links_differ"] says per seed of the budget arm whether the strong links of its evaluation
+    # are those of baselines.json; only then is its neighbour control (drawn to match the credit of those links)
+    # used.  Not one yes/no per seed: for no seed is it known that its neighbour control may be used.  The
+    # specificity is not testable for that reason ("Fehlt eine dieser Angaben für einen Seed mit Block, ist die
+    # Spezifität nicht prüfbar"), and every neighbour value of F is unknown, so the block is not shown above them.
+    b = make_bundle()                  # without the defect: specific, block above the neighbours, "Ja"
+    b["neighbors"]["links_differ"] = value
+    res = analyse(b)
+    nb = neighbors_of(res)
+    assert nb["testable"] is False and nb["specific"] is None and "links_differ" not in nb, nb
+    assert nb["reason"] == ("whether the neighbour control of every seed with a dense block may be used is unknown "
+                            "(links_differ is not in the planned form)"), nb
+    assert all(v == [None] * 10 for v in res["subspace"]["neighbors"].values()) and res["subspace"]["neighbors"]
+    assert res["subspace"]["block_above_neighbors"] is False
+    assert ("neighbors['links_differ']: not one yes/no per seed of the budget arm; whether the neighbour control of a "
+            "seed may be used is unknown, so no neighbour value of F is used and the specificity is not testable") \
+        in res["input_problems"]
+    assert res["verdict"] == UNDECIDED, brief(res)
+
+
+@pytest.mark.parametrize("value", [None, np.array([0, 0, 0]), [False, False, False]], ids=["none", "zeros", "list"])
+def test_f3_links_differ_absent_or_all_no_changes_nothing(value):
+    # Absent, None or no seed whose links differ: the analysis is that of the bundle without the key, bitwise
+    # (the scenario factories and the bundles written before wave 2c have none).
+    b = make_bundle()
+    b["neighbors"]["links_differ"] = value
+    res, base = analyse(b), T.run("ja")         # T.run("ja"): the analysis of make_bundle()
+    _assert_same(res, base)
+    assert res["verdict"] == JA and neighbors_of(res)["links_differ"] == [False, False, False]
+
+
 def test_f3_planned_number_of_draws_comes_from_the_design():
     res = analyse(make_bundle(mutate=lambda b: (_keep_draws(20)(b), b["design"].__setitem__("n_draws", 20))))
     nb = neighbors_of(res)
@@ -1196,12 +1231,17 @@ def test_windows_ran_when_an_arm_is_known_not_to_be_trained_out(arm, world):
 # per-seed value of the arm into the order of the bundle's seeds, so the order of the listing changes nothing.
 _PERMUTATIONS = ([1, 2, 0], [2, 0, 1], [2, 1, 0], [1, 0, 2], [0, 2, 1])
 SEED_ORDER = {a: _PERMUTATIONS[i % len(_PERMUTATIONS)] for i, a in enumerate(ALL_ARMS)}   # every arm, all orders
+# the per-seed neighbour arrays of the budget arm (module docstring of dauerfeuer/endpoints.py), named here and not
+# read from the rule code: an array that the rule code leaves out of its reordering then shows
+NEIGHBOR_KEYS = ("ka_damage", "ka_damage_head", "covered", "ka_dense_head", "uncovered_share", "uncovered_damage_share",
+                 "links_differ")
 
 
 def _list_seeds_as(arm: str, order: list[int]):
     """Mutation: the results of ``arm`` listed in the order ``order`` of positions in the bundle's seeds, every
-    per-seed value of the arm permuted alike: KL, objective, blocks, the neighbour arrays of the budget arm A2 and
-    the numbers of the chain (``scale`` with the cap arm A1)."""
+    per-seed value of the arm permuted alike: KL, objective, blocks, every neighbour array of the budget arm A2
+    that the bundle holds (``NEIGHBOR_KEYS``; the factory derives the per-head arrays it lacks from the permuted
+    layer form and blocks afterwards) and the numbers of the chain (``scale`` with the cap arm A1)."""
     idx = np.asarray(order)
 
     def mutate(b):
@@ -1215,8 +1255,9 @@ def _list_seeds_as(arm: str, order: list[int]):
                 blk["dc_den"] = np.asarray(blk["dc_den"])[idx]
             blk["kl_stage"] = {m: np.asarray(x)[idx] for m, x in blk["kl_stage"].items()}
         if arm == "A2":
-            for key in ("ka_damage", "uncovered_share"):
-                b["neighbors"][key] = np.asarray(b["neighbors"][key])[idx]
+            for key in NEIGHBOR_KEYS:
+                if b["neighbors"].get(key) is not None:
+                    b["neighbors"][key] = np.asarray(b["neighbors"][key])[idx]
         ch = b["chain"]
         for section in ("noise_arm", "cap", "budget"):
             if arm in ch[section]:
@@ -1243,6 +1284,32 @@ def _per_seed_numbers(b):
     blk["dc_den"] = np.outer(f, blk["dc_den"])
 
 
+def _per_seed_neighbours(differ: list[bool]):
+    """Mutation: the neighbour arrays of A2 that the factory derives alike for every seed made different per seed,
+    and ``links_differ`` = ``differ``: per query head the layer damage of a draw times ``1 + 0.1 s + 0.05 h`` (seed
+    position s, head h); head ``s % 2`` of seed s not covered in every fourth draw (from draw 1); the dense blocks'
+    damage per head the layer damage of A2's primary block at each stage none .. r8 (mean over the documents) times
+    the same factor; 0.1, 0.2, 0.3 of the dense credit and 0.05, 0.15, 0.25 of the damage S_KA(nichts) without
+    comparison set.  A value that is not put into the order of the bundle's seeds then shows."""
+    def mutate(b):
+        nb = b["neighbors"]
+        dmg = np.asarray(nb["ka_damage"], dtype=np.float64)                                  # [S, n, 6]
+        S, n = dmg.shape[:2]
+        factor = 1.0 + 0.1 * np.arange(S)[:, None] + 0.05 * np.arange(T.N_HEADS)[None, :]   # [S, Hq]
+        nb["ka_damage_head"] = dmg[..., None] * factor[:, None, None, :]
+        covered = np.ones((S, n, T.N_HEADS), dtype=bool)
+        for s in range(S):
+            covered[s, 1::4, s % T.N_HEADS] = False
+        nb["covered"] = covered
+        ka = np.asarray(b["blocks"]["A2"]["primary"]["kl_stage"]["KA"], dtype=np.float64)   # [S, stages, D]
+        layer = (ka[:, 1:len(STAGES)] - ka[:, :1]).mean(axis=2)                             # [S, 6]
+        nb["ka_dense_head"] = layer[:, :, None] * factor[:, None, :]
+        nb["uncovered_share"] = np.array([0.1, 0.2, 0.3])[:S]
+        nb["uncovered_damage_share"] = np.array([0.05, 0.15, 0.25])[:S]
+        nb["links_differ"] = np.asarray(differ, dtype=bool)
+    return mutate
+
+
 def _assert_same(got, want, where: str = "result"):
     """``got`` equals ``want`` exactly: the same keys, lists, numbers and arrays (NaN equal to NaN)."""
     if isinstance(want, dict):
@@ -1267,6 +1334,71 @@ def test_prepare_puts_the_per_seed_values_of_every_arm_into_the_order_of_the_bun
     for section in ("arms", "blocks", "neighbors", "chain"):
         _assert_same(listed[section], canonical[section], section)
     assert listed[endpoints.PREPARED] == canonical[endpoints.PREPARED] == {"problems": [], "n_docs": 200}
+
+
+@pytest.mark.parametrize("differ", [[False, False, False], [False, True, False]],
+                         ids=["links_as_baselines", "links_of_seed_1_differ"])
+def test_the_neighbour_arrays_and_links_differ_follow_the_seeds_of_the_budget_arm(differ):
+    # Review of wave 2c (RA-T1): every neighbour array of A2, links_differ among them, holds one row per seed of A2.
+    # Every arm lists its seeds in another order (A2: 2, 0, 1), every per-seed value permuted alike; the neighbour
+    # arrays differ by seed, and in the second case seed 1 is evaluated on other strong links than baselines.json.
+    # prepare puts them into the order of the bundle's seeds, so the prepared bundle and the analysis are those of
+    # the bundle in that order, to the last number: the seed whose neighbour control is not used is found by its
+    # name (its pairs 0-1 and 1-2 lose their neighbour values of F, 0-2 keeps them), and the per-seed lists of the
+    # specificity are in the order of the result's seeds.
+    plant = _all(_per_seed_numbers, _per_seed_neighbours(differ))
+    canonical_raw = make_bundle(mutate=plant)
+    listed_raw = make_bundle(mutate=_all(plant, *(_list_seeds_as(a, o) for a, o in SEED_ORDER.items())))
+    assert listed_raw["arms"]["A2"]["seeds"] == [2, 0, 1]
+    assert listed_raw["neighbors"]["links_differ"].tolist() == [differ[2], differ[0], differ[1]]
+    canonical, listed = endpoints.prepare(canonical_raw), endpoints.prepare(listed_raw)
+    for section in ("arms", "blocks", "neighbors", "subspace", "chain"):
+        _assert_same(listed[section], canonical[section], section)
+    assert listed[endpoints.PREPARED] == canonical[endpoints.PREPARED]
+    nb = canonical["neighbors"]
+    assert nb["links_differ"].tolist() == differ
+    if differ[1]:
+        assert np.isnan(nb["uncovered_damage_share"][1]) and nb["uncovered_damage_share"][[0, 2]].tolist() == [0.05, 0.25]
+    else:
+        assert nb["uncovered_damage_share"].tolist() == [0.05, 0.15, 0.25]
+    without_values = sorted(p for p, v in canonical["subspace"]["neighbors"].items() if all(e is None for e in v))
+    assert without_values == (["0-1", "1-2"] if differ[1] else [])
+    res, res_listed = analyse(canonical_raw), analyse(listed_raw)
+    _assert_same(res_listed, res)
+    spec = res["main"]["few_components"]["neighbors"]
+    assert spec["seeds"] == [0, 1, 2] and spec["links_differ"] == differ
+    assert [p["seed"] for p in spec["per_seed"]] == [0, 1, 2]
+    if differ[1]:
+        assert spec["testable"] is False and spec["reason"] == (
+            "the neighbour control of a seed with a dense block is not used: the strong links of its evaluation are "
+            "not those of baselines.json")
+        assert spec["per_seed"][1]["counting"] == 0 and spec["per_seed"][0]["counting"] > 0
+    else:
+        assert spec["testable"] is True and spec["specific"] is True
+        assert spec["uncovered_share"] == [0.1, 0.2, 0.3] and spec["uncovered_damage_share"] == [0.05, 0.15, 0.25]
+
+
+def test_the_neighbour_result_names_the_seeds_of_the_budget_arm_where_it_ran_on_fewer_seeds():
+    # Review of wave 2c (RA-R1): the per-seed lists of the specificity are per seed of the budget arm, which may have
+    # run on fewer seeds than the bundle.  A2 ran on the seeds 0 and 2 of 0, 1, 2 (its neighbour arrays have two
+    # rows), and seed 2 is evaluated on other strong links than baselines.json: the result names the seeds 0 and 2,
+    # not the bundle's, seed 2 (position 1) counts no draw, and the problem names seed 2.
+    def two_seeds(b):
+        nb = b["neighbors"]
+        nb["ka_damage"] = nb["ka_damage"][[0, 2]]
+        nb["uncovered_share"] = np.array([0.1, 0.3])
+        nb["links_differ"] = np.array([False, True])
+
+    res = analyse(make_bundle(arm_seeds={"A2": [0, 2]}, mutate=two_seeds))
+    nb = res["main"]["few_components"]["neighbors"]
+    assert nb["seeds"] == [0, 2] and nb["links_differ"] == [False, True]
+    assert [(p["seed"], p["seed_index"], p["counting"]) for p in nb["per_seed"]] == [(0, 0, T.N_DRAWS), (2, 1, 0)]
+    assert nb["testable"] is False and nb["reason"] == (
+        "the neighbour control of a seed with a dense block is not used: the strong links of its evaluation are not "
+        "those of baselines.json")
+    assert ("neighbors: the strong links of the evaluation of the seeds [2] are not those of baselines.json "
+            "(links_differ); their neighbour control is not used: every neighbour quantity of these seeds and every "
+            "neighbour value of F with them is unknown") in res["input_problems"]
 
 
 def test_arms_that_list_their_seeds_in_another_order_are_paired_seed_by_seed():

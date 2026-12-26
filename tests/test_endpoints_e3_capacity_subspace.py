@@ -1502,6 +1502,75 @@ def test_a_neighbour_value_in_the_layer_form_is_unknown():
     assert yes["subspace"]["block_above_neighbors"] is True and yes["verdict"] == JA
 
 
+def test_the_neighbour_values_of_f_with_a_seed_whose_links_differ_have_no_value():
+    # wave 2c: the neighbour sets of a seed are drawn to match the credit of its strong links.  Seed 1's evaluation
+    # has other strong links than baselines.json (neighbors["links_differ"]), so its neighbour control is not used:
+    # every neighbour comparison that involves seed 1 (pairs 0-1 and 1-2) has no value, whatever the bundle holds
+    # (6, Unterraum: "hat die Ziehung keinen Wert"), so "über allen Werten der Nachbarn" is not shown and the
+    # neighbours cannot carry a "Ja"; they never refute.  The pair 0-2 and F of the blocks (not link-based) are
+    # those of the same bundle without the difference.  One problem names the seed, none each draw.
+    b = copy.deepcopy(bundle_of("yes"))
+    b["neighbors"]["links_differ"] = np.array([False, True, False])
+    res = endpoints.analyse(b, reps=REPS, reps_median=REPS_MEDIAN)
+    yes = result("yes")
+    for pair in ("0-1", "1-2"):
+        assert res["subspace"]["neighbors"][pair] == [None] * 10
+        assert all(v is not None for v in yes["subspace"]["neighbors"][pair])
+    assert res["subspace"]["neighbors"]["0-2"] == yes["subspace"]["neighbors"]["0-2"]
+    assert res["subspace"]["block"] == yes["subspace"]["block"]
+    assert {p: v["value"] for p, v in res["subspace"]["block_full"].items()} == \
+        {p: v["value"] for p, v in yes["subspace"]["block_full"].items()}           # F_voll: a value without interval
+    assert res["subspace"]["block_above_neighbors"] is False and yes["subspace"]["block_above_neighbors"] is True
+    assert res["subspace"]["block_same"] is True and res["subspace"]["block_other"] is False
+    assert res["conditions"]["same_subspace"] in OPEN and yes["conditions"]["same_subspace"] == PASS
+    assert [p for p in res["input_problems"] if p.startswith("subspace")] == []
+    assert ("neighbors: the strong links of the evaluation of the seeds [1] are not those of baselines.json "
+            "(links_differ); their neighbour control is not used: every neighbour quantity of these seeds and every "
+            "neighbour value of F with them is unknown") in res["input_problems"]
+    assert res["verdict"] == UNDECIDED and yes["verdict"] == JA
+
+
+def test_the_seed_whose_links_differ_is_found_by_its_name_not_by_its_position():
+    # Review of wave 2c (RA-T1): links_differ holds one yes/no per position in the budget arm's seeds, a pair of F
+    # names two seeds.  With the seeds 3, 5 and 7 no position is a seed.  Seed 5 (position 1) is evaluated on other
+    # strong links than baselines.json: the pairs with seed 5 (3-5, 5-7) lose every neighbour value, the pair 3-7
+    # keeps those of the same bundle without the difference, so "über allen Werten der Nachbarn" is not shown and
+    # the condition stays open.  E4 is not testable for that reason; the result names the seeds of its per-seed
+    # lists (3, 5, 7), and only seed 5 counts no draw.  The problem names seed 5.
+    def flag_seed_5(bundle):
+        bundle["neighbors"]["links_differ"] = np.array([False, True, False])
+
+    base = endpoints.analyse(make_bundle(seeds=(3, 5, 7)), reps=REPS, reps_median=REPS_MEDIAN)
+    res = endpoints.analyse(make_bundle(seeds=(3, 5, 7), mutate=flag_seed_5), reps=REPS, reps_median=REPS_MEDIAN)
+    assert sorted(res["subspace"]["neighbors"]) == sorted(base["subspace"]["neighbors"]) == ["3-5", "3-7", "5-7"]
+    for pair in ("3-5", "5-7"):
+        assert res["subspace"]["neighbors"][pair] == [None] * 10
+        assert all(v is not None for v in base["subspace"]["neighbors"][pair])
+    assert all(v is not None for v in res["subspace"]["neighbors"]["3-7"])
+    assert res["subspace"]["neighbors"]["3-7"] == base["subspace"]["neighbors"]["3-7"]
+    assert res["subspace"]["block"] == base["subspace"]["block"]
+    assert res["subspace"]["block_above_neighbors"] is False and base["subspace"]["block_above_neighbors"] is True
+    assert res["conditions"]["same_subspace"] in OPEN and base["conditions"]["same_subspace"] == PASS
+    nb, nb_base = (r["main"]["few_components"]["neighbors"] for r in (res, base))
+    assert nb["seeds"] == nb_base["seeds"] == [3, 5, 7]
+    assert nb["links_differ"] == [False, True, False] and nb_base["links_differ"] == [False, False, False]
+    assert nb["testable"] is False and nb["specific"] is None
+    assert nb["reason"] == ("the neighbour control of a seed with a dense block is not used: the strong links of its "
+                            "evaluation are not those of baselines.json")
+    assert [(p["seed"], p["seed_index"], p["counting"]) for p in nb["per_seed"]] == [(3, 0, 40), (5, 1, 0), (7, 2, 40)]
+    assert [(p["seed"], p["counting"]) for p in nb_base["per_seed"]] == [(3, 40), (5, 40), (7, 40)]
+    assert nb_base["testable"] is True and nb_base["specific"] is True
+    for i in (0, 2):
+        assert nb["per_seed"][i] == nb_base["per_seed"][i]
+    assert res["conditions"]["few_components"] in OPEN and base["conditions"]["few_components"] == PASS
+    assert [p for p in res["input_problems"] if p.startswith("neighbors")] == [
+        "neighbors: the strong links of the evaluation of the seeds [5] are not those of baselines.json "
+        "(links_differ); their neighbour control is not used: every neighbour quantity of these seeds and every "
+        "neighbour value of F with them is unknown"]
+    assert [p for p in base["input_problems"] if p.startswith("neighbors")] == []
+    assert res["verdict"] == UNDECIDED and base["verdict"] == JA
+
+
 def test_subspace_not_met_on_the_point_estimate_alone():
     # erfüllt: "die untere Intervallgrenze von F bei mindestens 0,7".  F of the block in the pair 0-1 is 0.75;
     # one document carries half of it, the lower bound is near 0.6.

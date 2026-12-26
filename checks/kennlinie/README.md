@@ -90,11 +90,15 @@ im Kopf von `sim.py`.
 ## Befehle
 
 Der Code der Ergebnisse ist der Regelcode von Commit `2e1c46b`, als eingefrorene Kopie außerhalb
-des Arbeitsbaums. So bleibt eine gleichzeitige Änderung im Repository außen vor:
+des Arbeitsbaums. So bleibt eine gleichzeitige Änderung im Repository außen vor. Dazu kommen
+`run.py` und `sim.py` aus `98a8d80`, mit denen die Ergebnisse entstanden (SHA-256 unter
+„Codestand“): Das `sim.py` des Repositorys schreibt seit Welle 2c die Nachbarkontrolle je
+Query-Head, die der Code von `2e1c46b` nicht liest (siehe „Codestand“).
 
 ```
 mkdir -p /tmp/kennlinie_frozen
 git archive 2e1c46b dauerfeuer | tar -x -C /tmp/kennlinie_frozen
+git archive 98a8d80 checks/kennlinie/run.py checks/kennlinie/sim.py | tar -x -C /tmp/kennlinie_frozen
 export PYTHONPATH=/tmp/kennlinie_frozen HF_HUB_OFFLINE=1
 ```
 
@@ -105,14 +109,15 @@ an. `--expect-package` lässt jeden Prozess abbrechen, wenn `dauerfeuer` nicht a
 
 ```
 R=/pfad/zum/repository/checks/kennlinie
-nice -n 15 python $R/run.py --procs 3 --expect-package /tmp/kennlinie_frozen \
+H=/tmp/kennlinie_frozen/checks/kennlinie     # run.py und sim.py der Ergebnisse
+nice -n 15 python $H/run.py --procs 3 --expect-package /tmp/kennlinie_frozen \
     --out $R/results/h1_a3_a4.jsonl.gz --worlds H1,A3,A4 --taus 0.01,0.02,0.05 --shared 0,3 --n 540 --seeds 3
-nice -n 15 python $R/run.py --procs 3 --expect-package /tmp/kennlinie_frozen \
+nice -n 15 python $H/run.py --procs 3 --expect-package /tmp/kennlinie_frozen \
     --out $R/results/h2.jsonl.gz --worlds H2 --taus 0.01,0.02,0.05 --shared 0,3 --n 108 --seeds 3
-nice -n 15 python $R/run.py --procs 3 --expect-package /tmp/kennlinie_frozen \
+nice -n 15 python $H/run.py --procs 3 --expect-package /tmp/kennlinie_frozen \
     --out $R/results/n_a1_a2.jsonl.gz --worlds N1,N2g0,N2g2,N2g5,N3,N4,N5,N6,A1,A2 --taus 0.01,0.02,0.05 \
     --shared 0,3 --n 108 --seeds 3
-nice -n 15 python $R/run.py --procs 3 --expect-package /tmp/kennlinie_frozen \
+nice -n 15 python $H/run.py --procs 3 --expect-package /tmp/kennlinie_frozen \
     --out $R/results/seeds5.jsonl.gz --worlds H1,A3,A4 --taus 0.05 --shared 0,3 --n 108 --seeds 5
 python $R/tables.py                         # liest results/, schreibt tables.md
 python $R/doc_noise.py                      # Tabelle zum Rauschmodell (nur Daten, unter einer Minute)
@@ -131,11 +136,12 @@ sim.WORLD_ORDER, 1000 τ, 10 × Anteil, idx, Seeds])`, dieselben Schlüssel wie 
 davor; 70 Experimente stichprobenartig verglichen, gleiche Daten). Dasselbe Experiment gibt also mit
 demselben Code dasselbe Urteil, egal in welcher Reihenfolge oder mit wie vielen Prozessen es läuft.
 
-Probe des Werkzeugs (vier Experimente in eine neue Datei, derselbe Befehl noch einmal, dann die
-Tabellen; `--all` nimmt alle Zeilen statt eines Vielfachen von 9):
+Probe des Werkzeugs mit `run.py`, `sim.py` und Regelcode der Ergebnisse (vier Experimente in eine
+neue Datei, derselbe Befehl noch einmal, dann die Tabellen; `--all` nimmt alle Zeilen statt eines
+Vielfachen von 9):
 
 ```
-python $R/run.py --procs 3 --expect-package /tmp/kennlinie_frozen --out /tmp/probe.jsonl.gz \
+python $H/run.py --procs 3 --expect-package /tmp/kennlinie_frozen --out /tmp/probe.jsonl.gz \
     --worlds H1 --taus 0.02 --shared 0 --n 4 --seeds 3          # zweimal
 python $R/tables.py /tmp/probe.jsonl.gz --all --out /tmp/probe.md
 ```
@@ -187,8 +193,18 @@ zeigt dasselbe aus den `_meta`-Zeilen.
   Kontrolle „Nachbarn“ (Abschnitt 6) vergleicht nur über gedeckte Heads, und die Spezifität in
   E4 ist auch dann nicht prüfbar, wenn Blöcke ohne Vergleichsmenge mehr als die Hälfte des
   Schadens S_KA(nichts) tragen. Die Kennlinie hier gilt für den Code von `2e1c46b`. Wie man mit
-  neuem Code vergleicht, steht unter „Gegen einen späteren Codestand prüfen“; dafür braucht
-  `sim.py` womöglich neue Eingabefelder.
+  neuem Code vergleicht, steht unter „Gegen einen späteren Codestand prüfen“.
+- Seit Welle 2c schreibt `sim.py` die Eingaben, die der Regelcode seit Welle 2b liest: die
+  Nachbarkontrolle je Query-Head und die Nachbarwerte von F als Paar aus Nachbar und Block, ohne
+  neue Zufallszahl aus der Schichtform abgeleitet (zwei gleiche Query-Heads, alle gedeckt), dazu im
+  Design die Art `main_grid`, den Plan (jeder Arm für jeden Seed) und die geplanten Größen
+  (Kopftext von `sim.py`, „Format of the bundle“). Der Zufallsstrom und jede Zahl der Schichtform
+  bleiben, wie sie waren; nur die Nachbarwerte von F stehen jetzt unter `nb`. Der Code von
+  `2e1c46b` liest diese Form nicht, deshalb rechnen die Befehle oben mit `run.py` und `sim.py` aus
+  `98a8d80`. `run.py` macht seit Welle 2c ein Experiment, in dem der Regelcode ein Eingabeproblem
+  nennt (`input_problems` nicht leer), zu einer Zeile mit `error`: Ein vollständiges simuliertes
+  Bündel hat keines, und der Regelcode setzt eine Eingabe, die er nicht lesen kann, als unbekannt
+  an und urteilt weiter.
 - Die `_meta`-Zeilen der Aufrufe mit `--recompute-cf` (und jedes späteren Aufrufs) tragen auch
   die SHA-256 von `run.py` und `sim.py` (Feld `harness`; sie gehen nicht in `cv` ein). Beim
   Nachrechnen waren es `run.py` `4efff6e4f86f40aeaf8cf522aee310c058c1ed58f4a5b6ca16b67052476c3d65`
@@ -214,10 +230,46 @@ python checks/kennlinie/compare.py checks/kennlinie/results /tmp/kennlinie_neu \
 python checks/kennlinie/tables.py /tmp/kennlinie_neu --out /tmp/kennlinie_neu/tables.md
 ```
 
+Alle vier Dateien auf einmal, mit Vollständigkeitsprüfung, Paarvergleich, Tabellen und einem
+Vergleich Feld für Feld (`field_compare.py`: jedes Feld jeder gepaarten Zeile außer `cv` und
+`sec`): `OUT=/neues/verzeichnis PY=python bash checks/kennlinie/rerun.sh`. Das Skript bricht ab,
+wenn Regelcode, Harness oder Vergleich vom Commit abweichen, und schreibt den Commit nach
+`$OUT/commit.txt`.
+
 `compare.py` gibt je Zelle die Übergänge der Urteile und den exakten McNemar-Test (Ja gegen kein
-Ja, Nein gegen kein Nein). Jedes geänderte Urteil sollte auf eine benannte Änderung des Regelcodes
+Ja, Nein gegen kein Nein). Danach prüft es, ob der Vergleich vollständig ist. Gerechnet werden
+sollten auf jeder Seite die Experimente, die ihre Aufrufe von `run.py` laut den `_meta`-Zeilen
+ausgewählt haben, und jedes Experiment mit einer Zeile (bei einer Datei ohne `_meta`-Zeilen wie
+`reference/` nur ihre Zeilen). Jedes Experiment, das beide Seiten rechnen sollten, braucht auf
+jeder Seite eine Zeile mit Urteil, mit denselben Auswertungen. Hat eine Seite dort nur Fehlerzeilen,
+hat sie das Experiment nie gerechnet (Zeitgrenze) oder widersprechen sich ihre Zeilen, nennt
+`compare.py` diese Experimente und endet mit Status 1. Je Seite stehen daneben die Zahl der
+Fehlerzeilen und der Experimente, die nur diese Seite rechnen sollte; ein Lauf auf einer Teilmenge
+ist kein Fehler. `run.py` endet mit Status 5, wenn ein Experiment des Aufrufs eine Fehlerzeile
+bekam; derselbe Befehl versucht es noch einmal. Seit Welle 2c zeigt eine Fehlerzeile vor allem an,
+dass `sim.py` nicht die Form schreibt, die der Regelcode liest (siehe „Codestand“).
+
+Der Vergleich zeigt, ob der neue Code auf diesen Experimenten dieselben Urteile gibt. Ob die Teile,
+die die Regel nach `2e1c46b` genauer fasst (Nachbarn über gedeckte Heads, Schaden von Blöcken ohne
+Vergleichsmenge, Credit über Links mit positiver Masse, geplante Kürzungen, die Rauschschwelle der
+dichten Seite in E4), dort richtig greifen, wo sie etwas ändern, zeigt er nicht: Die simulierten
+Bündel lösen keinen davon aus. Beide Query-Heads sind gleich und in jeder Ziehung gedeckt,
+`uncovered_share` und `uncovered_damage_share` sind 0, `dc_den` ist für beide Seiten und jeden Seed
+dieselbe Zahl starker Links je Dokument (mindestens 5; Links ohne Masse gibt es nicht), und jeder
+Arm ist für jeden Seed geplant und gelaufen (nachgerechnet mit `sim.bundle_for` für idx 0 bis 9
+jeder Zelle aller 14 Welten, mit drei und mit fünf Seeds: 1 680 Bündel). Die Rauschschwelle in E4
+(0,1 % von KA(A2), wie in `endpoints.neighbor_specificity`) liegt weit unter der dichten Seite und
+unter dem Schaden jeder Nachbarziehung: für idx 0 bis 59 jeder Zelle der 13 Welten mit Block
+(ohne N1; 9 360 Bündel, 1 497 600 Ziehungen) mindestens beim 125,7-Fachen und beim 7,7-Fachen,
+keine Ziehung an der Schwelle oder darunter. Bleiben die Urteile gleich, ändern diese Teile hier
+also nichts, wo sie nichts ändern sollen. Wie sie wirken, wenn ein Head nicht gedeckt ist, ein
+Block keine Vergleichsmenge hat, Links ohne Masse sind, ein Arm gekürzt ist oder der Schaden nahe
+an der Schwelle liegt, braucht Bündel mit diesen Eigenschaften; diese Simulation hat keine.
+
+Jedes geänderte Urteil sollte auf eine benannte Änderung des Regelcodes
 zurückgehen: Das einzelne Experiment entsteht mit `sim.bundle_for(Welt, τ, Anteil, idx, Seeds)`
-und lässt sich in beiden Ständen mit `analyse` nachrechnen. Dasselbe geht mit den anderen Dateien
+und lässt sich in beiden Ständen mit `analyse` nachrechnen (im Stand `2e1c46b` mit `sim.py` aus
+`98a8d80`, siehe „Codestand“). Dasselbe geht mit den anderen Dateien
 (`h2`, `n_a1_a2`, `seeds5`; bei 5-Seed-Zeilen vergleicht `compare.py` alle vier Auswertungen).
 
 ## Was die Regel ändert: nachträglich, im Lauf oder als Gegenprobe
@@ -377,7 +429,8 @@ von τ), `i` idx, `S` Seeds; `sg`, `su` die Einstellung des Dokument-Rauschens; 
 SHA-256 der vier Dateien, Python- und numpy-Version, Dauer; bei späteren Aufrufen auch `harness`,
 die SHA-256 von `run.py` und `sim.py`). Ereignis `recompute_cf`: ein Aufruf mit `--recompute-cf`,
 mit der Zahl der nachgerechneten Zeilen und der Liste der geänderten Gegenproben (`changed`).
-Zeilen mit `error` sind fehlgeschlagene Experimente (keine in diesen Läufen).
+Zeilen mit `error` sind fehlgeschlagene Experimente (keine in diesen Läufen); seit Welle 2c auch
+jedes, in dem der Regelcode ein Eingabeproblem nennt (siehe „Codestand“).
 
 3-Seed-Zeilen: `v` Urteil (`ja`, `nein`, `ne`); `c` die sechs Bedingungen E1, E2, E4, E3,
 Kapazität, Unterraum als `P` erfüllt, `F` widerlegt, `U` unklar, `A` nicht auswertbar; `c5` E1, E2,

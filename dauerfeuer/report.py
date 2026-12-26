@@ -70,6 +70,14 @@ TEST_MEANING = (
 # tests whose ``per_seed`` is not one value per seed: E5 compares the mean over the seeds of the
 # per-seed medians over links, and the rule code stores that one value (endpoints.add_readability_tests)
 NOT_PER_SEED = re.compile(r"^E5:")
+# which neighbour draws count in E4 (endpoints.neighbor_specificity; prereg section 6, "Nachbarn")
+COUNTING_DRAW = ("Eine Ziehung zählt, wenn ihr Entfernen die Attention-KL um mehr als 0,1 % von KA(A2) erhöht "
+                 "(Mittel über Seeds und Dokumente), wenn auch das Entfernen der dichten Blöcke in denselben Heads die "
+                 "Attention-KL um mehr als 0,1 % von KA(A2) erhöht, gemessen wie bei der Ziehung (bei einem kleineren "
+                 "Schaden wäre ihr Restschaden ein Verhältnis aus Rauschen), und wenn der Restschaden der Ziehung und "
+                 "der der dichten Blöcke bei c(σ) bekannt sind. Gemessen wird beides als Summe der Änderungen der "
+                 "Attention-KL je Head über die gedeckten Heads der Ziehung, mit Vorzeichen, geteilt durch die Zahl "
+                 "aller Heads der Schicht.")
 # German for the English wordings of the rule code that the report shows: the reasons of the
 # subspace state and of the neighbour specificity, the note of the start variant, the items of
 # the completeness check and the cuts that section 12 does not allow (endpoints.cuts_not_allowed).
@@ -83,6 +91,14 @@ RULE_TEXT = (
      "c(σ) ist in einem Seed mit dichtem Block nicht definiert"),
     (re.compile(r"^the neighbour draws per query head are missing or not in the planned form \((.+)\)$"),
      "die Nachbarziehungen je Query-Head fehlen oder haben nicht die geplante Form ({0})"),
+    (re.compile(r"^whether the neighbour control of every seed with a dense block may be used is unknown "
+                r"\(links_differ is not in the planned form\)$"),
+     "ob die Nachbarkontrolle jedes Seeds mit dichtem Block verwendet werden darf, ist unbekannt (links_differ hat "
+     "nicht die geplante Form)"),
+    (re.compile(r"^the neighbour control of a seed with a dense block is not used: the strong links of its evaluation "
+                r"are not those of baselines\.json$"),
+     "die Nachbarkontrolle eines Seeds mit dichtem Block wird nicht verwendet: die starken Links seiner Auswertung "
+     "sind nicht die von baselines.json"),
     (re.compile(r"^the share of the dense credit without comparison set is missing$"),
      "der Anteil des dichten Kredits ohne Vergleichsmenge fehlt"),
     (re.compile(r"^the share of the damage without comparison set is missing$"),
@@ -574,7 +590,7 @@ def _endpoints(res: dict | None, crit: list[dict]) -> list[str]:
     return lines + ["Teilbefunde: " + "; ".join(f"`{k}` {fmt(v)}" for k, v in flags.items()), ""]
 
 
-def _neighbors(res: dict | None, col: dict, bundle: dict | None) -> list[str]:
+def _neighbors(res: dict | None, col: dict) -> list[str]:
     lines = ["### Nachbarn", ""]
     nb = (((res or {}).get("main") or {}).get("few_components") or {}).get("neighbors")
     if nb:
@@ -584,12 +600,20 @@ def _neighbors(res: dict | None, col: dict, bundle: dict | None) -> list[str]:
                   f"(gespeichert {fmt(nb.get('n_draws_stored'))}); Anteil mit Restschaden ρ_KA höchstens so groß wie "
                   f"der der dichten Blöcke in denselben Heads (Nachbarn mindestens so gut ersetzbar): gepoolt "
                   f"{fmt(nb.get('pooled_share'))}, schlechtester Seed "
-                  f"{fmt(nb.get('worst_seed_share'))}; Anteil ohne Vergleichsmenge je Seed: am dichten Kredit "
+                  f"{fmt(nb.get('worst_seed_share'))}; Anteil ohne Vergleichsmenge je Seed"
+                  + (f" {fmt(nb['seeds'])}" if nb.get("seeds") else "") + ": am dichten Kredit "
                   f"{fmt(nb.get('uncovered_share'))}, am Schaden S_KA(nichts) {fmt(nb.get('uncovered_damage_share'))}.",
-                  ""]
-        seeds = (bundle or {}).get("arms", {}).get((bundle or {}).get("design", {}).get("budget"), {}).get("seeds")
-        rows = [[p["seed_index"] if seeds is None else seeds[p["seed_index"]], p["counting"], p["at_most_block"],
-                 p["share"], p["rho_dense_mean"]] for p in nb.get("per_seed") or []]
+                  "", COUNTING_DRAW, ""]
+        # every per-seed list of the result is in the order of its "seeds" (the budget arm's seeds)
+        differ = ([s for s, d in zip(nb["seeds"], nb["links_differ"], strict=True) if d]
+                  if nb.get("links_differ") is not None else [])
+        if differ:
+            lines += [f"Nicht verwendet ist die Nachbarkontrolle der Seeds {differ}: die starken Links ihrer Auswertung "
+                      "sind nicht die von baselines.json, und ihre Nachbarziehungen sind passend zum Kredit dieser Links "
+                      "gezogen. Ihre Nachbarziehungen, Anteile ohne Vergleichsmenge und Nachbarwerte von F gelten als "
+                      "unbekannt.", ""]
+        rows = [[p["seed"], p["counting"], p["at_most_block"], p["share"], p["rho_dense_mean"]]
+                for p in nb.get("per_seed") or []]
         lines += table(["Seed", "gezählte Ziehungen", "mit Restschaden ρ_KA höchstens so groß wie der der dichten Blöcke",
                         "Anteil", "ρ_D der dichten Blöcke (Mittel über die gezählten Ziehungen)"], rows,
                        "keine Ziehung ausgewertet")
@@ -598,12 +622,13 @@ def _neighbors(res: dict | None, col: dict, bundle: dict | None) -> list[str]:
     tab = col["tables"]["neighbors"]
     keys = ("n_draws", "target_ratio", "uncovered_share", "uncovered_damage_share", "uncovered_blocks", "matched_frac",
             "n_draws_fully_matched", "credit_ratio_mean", "n_zero_credit_mean", "n_draws_logits")
-    lines += ["Aus der Zerlegung des Budget-Arms (`target_ratio`: Zielverhältnis der Vergleichsmengen; "
+    lines += ["Aus der Zerlegung des Budget-Arms, wie gelesen (`target_ratio`: Zielverhältnis der Vergleichsmengen; "
               "`uncovered_share`, `uncovered_damage_share`: Anteil des dichten Kredits und des Schadens S_KA(nichts) "
               "ohne Vergleichsmenge; `uncovered_blocks`: die Blöcke ohne Vergleichsmenge (Heads je Seite); "
-              "`credit_ratio_mean`: mittleres erreichtes Credit-Verhältnis je Block):", ""]
-    return lines + table(["Seed", *[f"`{k}`" for k in keys]], [[s, *[v.get(k) for k in keys]] for s, v in tab.items()],
-                         "keine Zerlegung des Budget-Arms gelesen")
+              "`credit_ratio_mean`: mittleres erreichtes Credit-Verhältnis je Block; „verwendet“: ob die "
+              "Nachbarziehungen und Anteile des Seeds in die Regel eingehen, sonst warum nicht):", ""]
+    rows = [[s, *[v.get(k) for k in keys], "ja" if v.get("used") else f"nein: {v.get('reason')}"] for s, v in tab.items()]
+    return lines + table(["Seed", *[f"`{k}`" for k in keys], "verwendet"], rows, "keine Zerlegung des Budget-Arms gelesen")
 
 
 def _variants(res: dict | None) -> list[str]:
@@ -626,10 +651,10 @@ def _variants(res: dict | None) -> list[str]:
     return lines
 
 
-def _controls(res: dict | None, col: dict, bundle: dict | None) -> list[str]:
+def _controls(res: dict | None, col: dict) -> list[str]:
     tab = col["tables"]
     lines = ["## 6. Kontrollen", ""]
-    lines += _neighbors(res, col, bundle)
+    lines += _neighbors(res, col)
     lines += _variants(res)
     lines += ["### Aktive Neuronen pro Token: Budget-Arm gegen seine Quelle", "",
               "Verhältnis Budget-Arm / Quelle je Seite: aktive Neuronen pro Token auf dem zurückgehaltenen Strom "
@@ -906,7 +931,7 @@ def render(cfg: ExperimentCfg, col: dict, res: dict | None, crit: list[dict], su
     lines += _chain(res, col)
     lines += _conditions(res)
     lines += _endpoints(res, crit)
-    lines += _controls(res, col, col["bundle"])
+    lines += _controls(res, col)
     lines += _literal(res)
     lines += _arms(cfg, col)
     lines += _exploratory(col)

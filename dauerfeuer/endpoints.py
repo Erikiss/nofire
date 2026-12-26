@@ -49,7 +49,7 @@ The bundle
                                                         minus KA(intact): D_h of section 6
                "uncovered_share": [S]                   share of the pooled dense credit (both
                                                         sides) in blocks without comparison set
-               "uncovered_damage_share": [S]}           share of the damage S_KA(nichts) of the
+               "uncovered_damage_share": [S]            share of the damage S_KA(nichts) of the
                                                         dense removal (per query head, negative
                                                         values as 0) in the query heads that read
                                                         a block without comparison set (a set in
@@ -57,13 +57,27 @@ The bundle
                                                         NaN where unknown; without these two the
                                                         specificity cannot be tested in a seed
                                                         with a block (section 6, "Nachbarn")
+               "links_differ": [S]}                     optional, bool: the strong links of the
+                                                        seed's evaluation are not those of
+                                                        baselines.json, so its neighbour sets
+                                                        (drawn to match the credit of its strong
+                                                        links) are not used.  The analysis reads
+                                                        every link-based neighbour quantity of
+                                                        such a seed (ka_damage, ka_damage_head,
+                                                        uncovered_share, uncovered_damage_share) as
+                                                        unknown (NaN) and every neighbour value of
+                                                        F of a pair with it as unknown (None),
+                                                        whatever the arrays hold; covered and the
+                                                        dense blocks' own ka_dense_head stay.
+                                                        Absent or None: no seed's links differ
     subspace  {"block": {pair: sums}, "block_full": {pair: sums},
                "neighbors": {pair: [{"nb": sums, "block": sums} or None, ...]},
                "path": {rank: {pair: sums}}, "path_full": {rank: {pair: sums}},
                "block_vs_path": {rank: {seed: sums}}}
               pair = "s1-s2"; sums = {"xy": [n], "xx": [n], "yy": [n]} per document; a
               neighbour draw holds the sums of the neighbour and of the block comparison over the
-              query heads covered in the draw in both seeds (None: unknown)
+              query heads covered in the draw in both seeds (None: unknown; every draw of a pair
+              with a seed whose neighbour control is not used, see ``links_differ``)
     links     {arm: {seed: {"doc": [L], "cancellation": [L], "n80": [L]}}}  NaN = not defined;
               links of all arms of a seed are aligned
     chain     raw numbers of the measuring chain, see :func:`chain_states`
@@ -325,7 +339,10 @@ SECTIONS = ("design", "arms", "blocks", "neighbors", "subspace", "links", "chain
 _SUMS = ("xy", "xx", "yy")
 # the per-seed arrays of bundle["neighbors"] (one row per seed of the budget arm)
 NEIGHBOR_ARRAYS = ("ka_damage", "ka_damage_head", "covered", "ka_dense_head", "uncovered_share",
-                   "uncovered_damage_share")
+                   "uncovered_damage_share", "links_differ")
+# the neighbour quantities of a seed that rest on its strong links (its neighbour sets were drawn to
+# match the credit of those links): unknown in a seed whose links differ from baselines.json
+LINK_BASED_NEIGHBOR_ARRAYS = ("ka_damage", "ka_damage_head", "uncovered_share", "uncovered_damage_share")
 _INT = re.compile(r"[+-]?[0-9]+")
 
 
@@ -362,12 +379,18 @@ def _seed_list(x, what: str) -> list[int]:
     return out
 
 
-def _pair_key(p, what: str) -> str:
-    """A seed pair as "s1-s2" with int seeds."""
+def _pair_seeds(p, what: str) -> tuple[int, int]:
+    """The two seeds of a seed pair ("s1-s2", or a tuple or list of two seeds) as ints."""
     parts = p.split("-") if isinstance(p, str) else list(p) if isinstance(p, (tuple, list)) else []
     if len(parts) != 2:
         raise ValueError(f"{what}: {p!r} is not a seed pair 's1-s2'")
     a, b = (_int_key(s, what) for s in parts)
+    return a, b
+
+
+def _pair_key(p, what: str) -> str:
+    """A seed pair as "s1-s2" with int seeds."""
+    a, b = _pair_seeds(p, what)
     return f"{a}-{b}"
 
 
@@ -765,10 +788,13 @@ def _prepare_neighbors(raw, budget_arm: dict | None, design: dict, problems: lis
     """The neighbour draws of the budget arm (S its seeds, n at most the planned draws; missing
     draws count as draws that do not count): ``ka_damage`` [S, n, >= 6]; ``ka_damage_head``
     [S, n, >= 6, Hq] and ``covered`` [S, n, Hq] (bool, or 0/1) with the same n and Hq;
-    ``ka_dense_head`` [S, >= 6, Hq]; ``uncovered_share`` and ``uncovered_damage_share`` [S].
-    Each becomes None (and a problem) if it is not in that form; the per-head arrays all
-    become None if they do not agree in n and Hq.  NaN stays: whether a draw counts is decided
-    per draw."""
+    ``ka_dense_head`` [S, >= 6, Hq]; ``uncovered_share`` and ``uncovered_damage_share`` [S];
+    ``links_differ`` [S] (bool, or 0/1; absent or None: False for every seed).  Each becomes None
+    (and a problem) if it is not in that form; the per-head arrays all become None if they do not
+    agree in n and Hq; ``links_differ`` None means that whether a seed's neighbour control may be
+    used is unknown.  NaN stays: whether a draw counts is decided per draw.  In a seed whose links
+    differ, every array of :data:`LINK_BASED_NEIGHBOR_ARRAYS` is NaN whatever the bundle holds (its
+    neighbour control is not used; one problem names these seeds)."""
     if raw is None:
         return None
     S = len(budget_arm["seeds"]) if budget_arm is not None else None
@@ -803,17 +829,47 @@ def _prepare_neighbors(raw, budget_arm: dict | None, design: dict, problems: lis
         shares[key] = _array(raw.get(key), (S,), finite=False) if S else None
         if shares[key] is None and raw.get(key) is not None:
             problems.append(f"neighbors['{key}']: not one value per seed of the budget arm")
-    out.update(ka_damage=dmg, ka_damage_head=head, covered=cov, ka_dense_head=dense, **shares)
+    if raw.get("links_differ") is None:
+        differ = np.zeros(S, dtype=bool) if S else None
+    else:
+        differ = _bool_array(raw.get("links_differ"), (S,)) if S else None
+        if differ is None:
+            problems.append("neighbors['links_differ']: not one yes/no per seed of the budget arm; whether the "
+                            "neighbour control of a seed may be used is unknown, so no neighbour value of F is used and "
+                            "the specificity is not testable")
+    out.update(ka_damage=dmg, ka_damage_head=head, covered=cov, ka_dense_head=dense, **shares, links_differ=differ)
+    if differ is not None and differ.any():
+        for key in LINK_BASED_NEIGHBOR_ARRAYS:
+            if out[key] is not None:              # a new array of _array: the bundle is not changed
+                out[key][differ] = np.nan
+        seeds = [s for s, d in zip(budget_arm["seeds"], differ) if d]
+        problems.append(f"neighbors: the strong links of the evaluation of the seeds {seeds} are not those of "
+                        "baselines.json (links_differ); their neighbour control is not used: every neighbour quantity "
+                        "of these seeds and every neighbour value of F with them is unknown")
     return out
 
 
-def _prepare_subspace(raw, design: dict, problems: list[str]) -> dict | None:
+def _neighbors_not_used(nb: dict | None, budget_arm: dict | None) -> set[int] | None:
+    """The seeds whose neighbour control is not used (``links_differ`` of the prepared neighbours,
+    by the seeds of the budget arm); None if that is unknown (``links_differ`` not in its planned
+    form); empty without neighbours or without the budget arm."""
+    if nb is None or budget_arm is None:
+        return set()
+    if nb["links_differ"] is None:
+        return None
+    return {s for s, d in zip(budget_arm["seeds"], nb["links_differ"]) if d}
+
+
+def _prepare_subspace(raw, design: dict, problems: list[str], nb_not_used: set[int] | None) -> dict | None:
     """Per-document sums of F: ``xy``, ``xx``, ``yy`` with exactly n_docs_subspace finite values
     each, else None (F not computable for that pair).  Neighbour lists with exactly n_nb_f
     entries, else None (whether the block lies above the neighbours is unknown); an entry is
     ``{"nb": sums, "block": sums}`` (the neighbour draw and the block over the heads covered in
     it), anything else (None, or sums in the earlier form without the block's part over the same
-    heads) is an unknown entry, None."""
+    heads) is an unknown entry, None.  ``nb_not_used``: the seeds whose neighbour control is not
+    used (:func:`_neighbors_not_used`; None: unknown for every seed): every neighbour value of a
+    pair with such a seed is unknown, n_nb_f entries None, whatever the bundle holds (named once
+    by :func:`_prepare_neighbors`)."""
     if raw is None:
         return None
     n, k = design.get("n_docs_subspace", N_DOCS_SUBSPACE), design.get("n_nb_f", N_NEIGHBOR_F)
@@ -859,7 +915,9 @@ def _prepare_subspace(raw, design: dict, problems: list[str]) -> dict | None:
     for p, values in neighbors.items():
         key = _pair_key(p, "subspace[neighbors]")
         got = None
-        if isinstance(values, (list, tuple)) and len(values) == k:
+        if nb_not_used is None or not nb_not_used.isdisjoint(_pair_seeds(p, "subspace[neighbors]")):
+            got = [None] * k
+        elif isinstance(values, (list, tuple)) and len(values) == k:
             got = [draw(v, f"subspace[neighbors][{key}][{i}]") for i, v in enumerate(values)]
         else:
             problems.append(f"subspace[neighbors][{key}]: not {k} neighbour values of F")
@@ -1045,7 +1103,10 @@ def prepare(bundle: dict) -> dict:
     the numbers of the chain.  What is set aside is missing for everything that reads it, so that
     it is not computable, not passed or not run.  NaN inside a decomposition stays (the stages of
     a seed without block are NaN by design); the tests of the seeds with a block check their own
-    values, and a variant that reads an unknown one did not run.  ``result[PREPARED]["problems"]``
+    values, and a variant that reads an unknown one did not run.  The neighbour control of a seed
+    whose strong links differ from baselines.json (``neighbors["links_differ"]``) is set aside:
+    its link-based neighbour arrays become NaN and every neighbour value of F of a pair with it
+    None (:func:`_prepare_neighbors`, :func:`_prepare_subspace`).  ``result[PREPARED]["problems"]``
     lists what was set aside and the unknown values of a decomposition that is read (see
     :func:`decomposition_unknown`).  An arm whose list of seeds holds an entry that is not an
     integer, or a seed twice, did not run.  With a plan (``design["planned"]``, see the module
@@ -1090,7 +1151,8 @@ def prepare(bundle: dict) -> dict:
     out.update(seeds=seeds, design=design, arms=arms)
     out["blocks"] = _prepare_blocks(bundle.get("blocks") or {}, arms, n_docs, problems)
     out["neighbors"] = _prepare_neighbors(bundle.get("neighbors"), arms.get(design["budget"]), design, problems)
-    out["subspace"] = _prepare_subspace(bundle.get("subspace"), design, problems)
+    out["subspace"] = _prepare_subspace(bundle.get("subspace"), design, problems,
+                                        _neighbors_not_used(out["neighbors"], arms.get(design["budget"])))
     out["links"] = _prepare_links(bundle.get("links") or {}, n_docs, problems)
     out["chain"] = _prepare_chain(bundle.get("chain"), arms, seeds, design, problems)
     out["training_gap"] = bundle.get("training_gap")
@@ -1539,25 +1601,48 @@ def neighbor_specificity(bundle: dict, blk: dict, c_seed: list[int | None]) -> d
     minus intact) and ``D_h`` = ``ka_dense_head`` (the same for the dense blocks):
 
         removal_j  = sum_{h in V_j} D^nb_h(none) / Hq,   residual_j = sum_{h in V_j} D^nb_h(c) / Hq
+        dense_j    = sum_{h in V_j} D_h(none) / Hq
         rho_j      = residual_j / removal_j,             rho_D,j = sum_{V_j} D_h(c) / sum_{V_j} D_h(none)
 
-    with ``c`` = c(seed).  A draw counts if removal_j > 0.1 % of KA(A2) (``NOISE_REL`` times the
-    intact KA of the budget arm's block, mean over seeds and documents), removal_j and
-    residual_j are finite, and the dense blocks' residual in the same heads is known: D_h(c) and
-    D_h(none) finite on V_j and their sum of D_h(none) positive.  A counting draw is "at most as
-    large" iff rho_j <= rho_D,j.  Specific: over all seeds fewer than 5 %, and in no seed more
-    than 10 %, of the counting draws are at most as large.  Only the seeds with a dense block
-    take part.  Not testable when, over these seeds, fewer than half of the PLANNED draws
-    (n_draws per seed) count or none counts in one of them, when c(seed) is undefined in one of
-    them, when a per-head array is missing or not in the planned form (prepare set it aside),
-    or when in one of them blocks without comparison set carry more than half of its dense
-    credit (``uncovered_share``) or more than half of its damage S_KA(nichts)
-    (``uncovered_damage_share``), or either share is unknown.  ``specific`` is None when this
-    cannot be tested."""
+    (every sum with the sign of its terms: section 6, "Gemessen wird beides als Summe der
+    Änderungen der Attention-KL je Head über die gedeckten Heads, mit Vorzeichen, geteilt durch die
+    Zahl aller Heads der Schicht"), with ``c`` = c(seed) and the noise floor ``floor`` = 0.1 % of
+    KA(A2) (``NOISE_REL`` times the intact KA of the budget arm's block, mean over seeds and
+    documents).  A draw counts if removal_j > floor and removal_j and residual_j are finite (its
+    removal raises the attention KL by more than 0.1 % of KA(A2) and its residual at c is known),
+    if the dense blocks' residual in the same heads is known (D_h(c) and D_h(none) finite on V_j),
+    and if the dense blocks' removal raises the attention KL of the same heads, measured as the
+    draw's, by more than the same floor: dense_j > floor and dense_j > 0 (section 6: "Auch das
+    Entfernen der dichten Blöcke muss die Attention-KL in diesen Heads um mehr als 0,1 % von KA(A2)
+    erhöhen, gemessen wie bei der Ziehung"; the second inequality only matters for a floor <= 0,
+    which a KL does not give, and keeps rho_D,j a ratio with a positive denominator).  A counting
+    draw is "at most as large" iff rho_j <= rho_D,j.  Specific: over all seeds fewer than 5 %, and
+    in no seed more than 10 %, of the counting draws are at most as large.  Only the seeds with a
+    dense block take part.  Not testable when, over these seeds, fewer than half of the PLANNED
+    draws (n_draws per seed) count or none counts in one of them, when c(seed) is undefined in one
+    of them, when a per-head array is missing or not in the planned form (prepare set it aside),
+    when the neighbour control of one of them is not used because the strong links of its
+    evaluation differ from baselines.json (``links_differ``; prepare made its link-based quantities
+    NaN) or when that is unknown (``links_differ`` not in its planned form), or when in one of them
+    blocks without comparison set carry more than half of its dense credit (``uncovered_share``) or
+    more than half of its damage S_KA(nichts) (``uncovered_damage_share``), or either share is
+    unknown (section 6: "Fehlt eine dieser Angaben für einen Seed mit Block, ist die Spezifität
+    nicht prüfbar").  ``specific`` is None when this cannot be tested.  ``bundle``: as
+    :func:`prepare` returns it.  With neighbour draws the result holds ``seeds``, the seeds of the
+    budget arm in the order of every per-seed list of the result: ``links_differ`` (one bool per
+    seed, whenever it is known), ``uncovered_share`` and ``uncovered_damage_share``; an entry of
+    ``per_seed`` names its seed (``seed``) and its position in ``seeds`` (``seed_index``)."""
     nb = bundle.get("neighbors")
     out = {"specific": None, "testable": False, "reason": None}
     if nb is None:
         return {**out, "reason": "no neighbour draws"}
+    # prepare put every per-seed array of the budget arm, its neighbour arrays included, into the order
+    # of its seeds; naming them keeps a reader from taking a position for a seed
+    seeds = list(bundle["arms"][bundle["design"]["budget"]]["seeds"])
+    out["seeds"] = seeds
+    differ = nb.get("links_differ")
+    if differ is not None:
+        out["links_differ"] = differ.tolist()
     with_block = [s for s, h in enumerate(_has_block(blk)) if h]
     if not with_block:
         return {**out, "reason": "no seed has a dense block"}
@@ -1583,17 +1668,27 @@ def neighbor_specificity(bundle: dict, blk: dict, c_seed: list[int | None]) -> d
         dense_known = (np.isfinite(d_none) | ~v).all(axis=-1) & (np.isfinite(d_c) | ~v).all(axis=-1)
         den_d = np.where(v, d_none, 0.0).sum(axis=-1)
         num_d = np.where(v, d_c, 0.0).sum(axis=-1)
-        counts = np.isfinite(removal) & np.isfinite(residual) & (removal > floor) & dense_known & (den_d > 0)
+        dense_above = (den_d / Hq > floor) & (den_d > 0)                 # the dense side above the same floor
+        counts = np.isfinite(removal) & np.isfinite(residual) & (removal > floor) & dense_known & dense_above
         with np.errstate(divide="ignore", invalid="ignore"):
             rho, rho_d = residual / removal, num_d / den_d
         le = counts & (rho <= rho_d)
-        per_seed.append({"seed_index": s, "counting": int(counts.sum()), "at_most_block": int(le.sum()),
+        per_seed.append({"seed_index": s, "seed": seeds[s], "counting": int(counts.sum()),
+                         "at_most_block": int(le.sum()),
                          "share": float(le.sum() / counts.sum()) if counts.any() else float("nan"),
                          "rho_dense_mean": float(rho_d[counts].mean()) if counts.any() else float("nan")})
         n_le, n_count = n_le + int(le.sum()), n_count + int(counts.sum())
     n_planned = planned * len(with_block)
     out.update(per_seed=per_seed, n_draws=int(n_planned), n_draws_stored=int(head.shape[1] * len(with_block)),
                n_counting=n_count)
+    # the neighbour sets of a seed were drawn to match the credit of its strong links: "Fehlt eine dieser
+    # Angaben für einen Seed mit Block, ist die Spezifität nicht prüfbar"
+    if differ is None:
+        return {**out, "reason": "whether the neighbour control of every seed with a dense block may be used is "
+                                 "unknown (links_differ is not in the planned form)"}
+    if differ[with_block].any():
+        return {**out, "reason": "the neighbour control of a seed with a dense block is not used: the strong links of "
+                                 "its evaluation are not those of baselines.json"}
     uncovered, damage_share = nb.get("uncovered_share"), nb.get("uncovered_damage_share")
     if uncovered is None or not np.isfinite(uncovered[with_block]).all():
         # "Fehlt eine dieser Angaben für einen Seed mit Block, ist die Spezifität nicht prüfbar."

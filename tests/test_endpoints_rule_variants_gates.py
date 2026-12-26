@@ -190,7 +190,11 @@ N_HEADS = 2
 
 def add_head_keys(bundle: dict) -> dict:
     """The keys of the per-head form of wave 2b, derived in place from the layer form of a scenario,
-    so that the analysis of the result is the layer form's: ``neighbors`` gets ``ka_damage_head``
+    so that the analysis of the result is the layer form's wherever the dense blocks' damage
+    S_KA(nichts) of a seed is above the noise floor of the draws, 0.1 % of KA(A2), which the per-head
+    form also requires of the dense side (wave 2c; checked by
+    ``test_the_per_head_form_of_add_head_keys_is_the_layer_form_where_the_dense_damage_passes_the_noise_floor``):
+    ``neighbors`` gets ``ka_damage_head``
     (the layer damage ``ka_damage`` in each of :data:`N_HEADS` heads), ``covered`` (every head in
     every draw), ``ka_dense_head`` (per seed of the budget arm and stage none .. r8 the mean over the
     documents of KA(stage) - KA(intact) of its primary block, in each head: the dense blocks' damage
@@ -1591,6 +1595,40 @@ def test_e4_in_the_variants_has_no_specificity():
             assert st["few_components"] == PASS, (variant, brief(res))
     assert res["contradictions"] == {}
     assert res["verdict"] == UNDECIDED, brief(res)
+
+
+@pytest.mark.parametrize("name", ["ja", "ja5", "not_specific"])
+def test_the_per_head_form_of_add_head_keys_is_the_layer_form_where_the_dense_damage_passes_the_noise_floor(name):
+    # add_head_keys writes the per-head form so that the analysis is the layer form's: two equal query heads, both
+    # covered in every draw, so that a sum over the covered heads divided by Hq = 2 is the layer value bitwise.  A
+    # draw also needs the dense blocks' removal to raise the attention KL in its heads by more than 0,1 % of KA(A2)
+    # (section 6, "Nachbarn": "Auch das Entfernen der dichten Blöcke muss die Attention-KL in diesen Heads um mehr
+    # als 0,1 % von KA(A2) erhöhen, gemessen wie bei der Ziehung"); in this form that is the block's layer damage
+    # S_KA(nichts) of the seed, far above the floor in these scenarios.  So the draws count and compare as in the
+    # layer form: a draw counts iff its layer removal damage is above the floor and its residual is finite, and it
+    # is at most as large iff its residual ratio is at most the block's S_KA(c) / S_KA(nichts) of its seed.
+    b = endpoints.prepare(bundle_of(name))
+    few = run(name)["main"]["few_components"]
+    nb, c_seed = few["neighbors"], few["c_per_seed"]
+    floor = 1e-3 * b["arms"]["A2"]["kl"]["primary"]["KA"].mean()
+    ka = b["blocks"]["A2"]["primary"]["kl_stage"]["KA"]
+    layer = (ka[:, 1:len(STAGES)] - ka[:, :1]).mean(axis=2)                  # [S, 6]: S_KA at none .. r8
+    assert (layer[:, 0] > 100 * floor).all()                                 # the dense side far above the floor
+    np.testing.assert_array_equal(b["neighbors"]["ka_dense_head"][:, 0, 0], b["neighbors"]["ka_dense_head"][:, 0, 1])
+    np.testing.assert_allclose(b["neighbors"]["ka_dense_head"][:, :, 0], layer, rtol=1e-12)
+    assert len(nb["per_seed"]) == len(b["seeds"]) and None not in c_seed
+    n_counting = 0
+    for p in nb["per_seed"]:
+        s = p["seed_index"]
+        k = STAGES.index({0: "mean", 1: "r1", 2: "r2", 4: "r4", 8: "r8"}[c_seed[s]]) - 1
+        removal, residual = b["neighbors"]["ka_damage"][s, :, 0], b["neighbors"]["ka_damage"][s, :, k]
+        counts = np.isfinite(removal) & np.isfinite(residual) & (removal > floor)
+        at_most = counts & (residual / removal <= layer[s, k] / layer[s, 0])
+        assert p["counting"] == counts.sum() == N_DRAWS and p["at_most_block"] == at_most.sum()
+        assert p["rho_dense_mean"] == pytest.approx(layer[s, k] / layer[s, 0], rel=1e-12)
+        n_counting += int(counts.sum())
+    assert nb["n_counting"] == n_counting and nb["testable"] is True
+    assert nb["specific"] is (name != "not_specific")
 
 
 # =========================================================================== the five steps in order
