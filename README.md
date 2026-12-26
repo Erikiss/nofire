@@ -28,8 +28,9 @@ wählen), und das Notebook braucht ein GitHub-Token mit Lesezugriff als Colab-Se
 Die Links zeigen auf den Zweig `claude/cool-thompson-krzd5p`. Ob Colab den Schrägstrich im
 Zweignamen in einem Link richtig liest, ist nicht geprüft. Öffnet ein Link nicht, geht es über
 „Datei → Notebook öffnen → GitHub“: Repo `Erikiss/dauegoodfire`, Zweig
-`claude/cool-thompson-krzd5p`, dann das Notebook wählen. Den Code holt jedes Notebook selbst
-(Feld `REF`).
+`claude/cool-thompson-krzd5p`, dann das Notebook wählen. Oder im Link den Zweig durch einen
+vollständigen Commit-SHA ersetzen (`…/blob/<40 Zeichen>/notebooks/…`). Den Code holt jedes
+Notebook selbst (Feld `REF`: Zweig oder vollständiger Commit-SHA).
 
 | Notebook | Zweck | GPU |
 |---|---|---|
