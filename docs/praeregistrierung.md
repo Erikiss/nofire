@@ -1172,10 +1172,10 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
     für ein Maß in jedem Seed über 10 % und belegt, obwohl sie wahr 0 ist.
 
   Weitere Eigenschaften:
-  - Bei starkem armeigenem Dokument-Rauschen (log-Standardabweichung 0,3) fällt die Ja-Rate
-    bei wahrer Hypothese auf 25 bis 34 % (τ = 1 bis 2 %; bei 0,05 und 0,15: 73 bis 96 %):
-    Jedes Maß, dessen Lücke belegt ist, muss auch alle späteren Tests bestehen, und das
-    verrauschtere Maß besteht den Rückgewinn dann selten.
+  - Bei starkem armeigenem Dokument-Rauschen (log-Standardabweichung 0,3) fällt die Ja-Rate bei
+    wahrer Hypothese auf 25 bis 34 % (τ = 1 bis 2 %; bei 0,05 und 0,15: 73 bis 96 %): Jedes Maß
+    in M* muss auch E3 und die Kapazität bestehen, und für das verrauschtere Maß (KN) ist der
+    Rückgewinn mit Rang 8 dann nur in 39 bis 42 % der Fälle belegt.
   - Bringen Pfad und Kontrolle gleich viel, endet die Regel in 0 bis 6 % der Fälle mit dem
     richtigen Nein, sonst „nicht entscheidbar“. Dafür muss für jeden gelaufenen Rang belegt
     sein, dass er nicht tragen kann (für jedes Maß in M* ein Vorsprung unter 10 % oder für
@@ -1189,8 +1189,12 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
     τ = 5 % in 19 bis 23 % der Fälle als belegt, bei kleinem Dokument-Rauschen in 42 bis 47 %.
     Die Sperre nahm so in einzelnen Zellen bis 19 von 108 richtigen Nein zurück, bei τ = 1 bis
     2 % bis 8 von 108. „Nicht austrainiert“ greift seltener ohne Grund (in einzelnen Zellen
-    bis 5 von 108). Beide machen kein Urteil falsch, nur seltener. Für die Sperre nennt
-    Abschnitt 13 eine Alternative.
+    bis 5 von 108). In der Hauptanalyse nehmen beide nur Widerlegungen und Erfüllungen zurück;
+    ein Urteil wird dadurch nur seltener. In einer Variante kann ein so zurückgenommener Zustand
+    dagegen einen Widerspruch beseitigen (Abschnitt 6) und so ein Urteil zulassen, das sonst
+    „nicht entscheidbar“ wäre. Wie oft das geschah, zählt die Kennlinie nicht einzeln; die
+    Raten falscher Urteile oben enthalten es. Für die Sperre nennt Abschnitt 13 eine
+    Alternative.
   - Gilt ein Pfad- oder Kontroll-Arm eines kleineren Rangs zufällig als nicht austrainiert,
     ist r* unbekannt und der Teil „Pfad“ der Bedingung Unterraum unklar. Das nahm bei wahrer
     Hypothese in 16 von 3 240 Fällen (0,5 %) ein richtiges Ja zurück. Gilt A2 zufällig als
@@ -1211,17 +1215,18 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
     alle vorab benannt und aus einem Grund: Ist A2 nicht austrainiert, können E3 und Kapazität
     nicht erfüllt sein, und r* ist unbekannt (Abschnitt 4), was der Regelcode von `2e1c46b`
     noch nicht kannte. Mit drei Seeds wurden so 24 richtige Ja (Hypothese wahr) und 4 richtige
-    Nein (Unterraum falsch, über den Teil „Pfad“ widerlegt) zu „nicht entscheidbar“, mit fünf
-    Seeds 10 richtige Ja und ein falsches in 11 von 2 592 Auswertungen. Sonst änderten sich in
-    den Zeilen nur E3, Kapazität und Unterraum (zu „unklar“), r* und was daran hängt, und nur
-    in Experimenten mit nicht austrainiertem A2. Der Vergleich ist eine Regressions- und
-    Formatprüfung: Was die
-    Regel nach `2e1c46b` sonst genauer fasst (Nachbarn über gedeckte Heads, der Schaden von
-    Blöcken ohne Vergleichsmenge, Credit über Links mit positiver Masse, geplante Kürzungen,
-    die Rauschschwelle der dichten Seite in E4, ein Seed, dessen starke Links nicht die der
-    Baselines sind, die Variante Fenster bei fehlenden Pfad- oder Kontroll-Armen), lösen die
-    simulierten Bündel nicht aus; diese Teile prüfen nur die Szenario-Tests in `tests/`. M_L
-    in E1 und E4 änderte in der Simulation nichts. Vorbehalte stehen nicht in den Zeilen der
-    Simulation und werden nicht verglichen.
+    Nein (Unterraum falsch, über den Teil „Pfad“ widerlegt) zu „nicht entscheidbar“, in den
+    Experimenten mit fünf Seeds 10 richtige Ja und ein falsches in 11 ihrer 2 592 Auswertungen
+    (je Experiment vier: mit drei oder fünf Seeds, nach beiden Seed-Kriterien; 4 richtige Ja
+    mit allen fünf Seeds, 6 richtige Ja und das falsche mit den ersten drei). Sonst änderten
+    sich in den Zeilen nur E3, Kapazität und Unterraum (zu „unklar“), r* und was daran hängt,
+    und nur in Experimenten mit nicht austrainiertem A2. Der Vergleich ist eine Regressions-
+    und Formatprüfung: Was die Regel nach `2e1c46b` sonst genauer fasst (Nachbarn über gedeckte
+    Heads, der Schaden von Blöcken ohne Vergleichsmenge, Credit über Links mit positiver Masse,
+    geplante Kürzungen, die Rauschschwelle der dichten Seite in E4, ein Seed, dessen starke
+    Links nicht die der Baselines sind, die Variante Fenster bei fehlenden Pfad- oder
+    Kontroll-Armen), lösen die simulierten Bündel nicht aus; diese Teile prüfen nur die
+    Szenario-Tests in `tests/`. M_L in E1 und E4 änderte in der Simulation nichts. Vorbehalte
+    stehen nicht in den Zeilen der Simulation und werden nicht verglichen.
 
   Die Simulation, ihre Befehle und Tabellen liegen in `checks/kennlinie/`.

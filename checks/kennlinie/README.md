@@ -398,19 +398,27 @@ und lässt sich in beiden Ständen mit `analyse` nachrechnen (im Stand `2e1c46b`
 (`cv` 025f2bf8a2ad, siehe „Codestand“) über alle vier Dateien; alles liegt in `results_fest/`. Der
 Paarvergleich mit `results/` ist vollständig (17 496 Experimente, auf beiden Seiten jedes mit
 Urteil, keine Fehlerzeile; `results_fest/vergleich.md`). Er ändert genau die 39 oben genannten
-Urteile in denselben Experimenten (`results_fest/geaendert.json`): 28 mit drei Seeds und 11 der
-2 592 Auswertungen mit fünf Seeds. Feld für Feld (`results_fest/felder.txt`) unterscheiden sich 78
-der 17 496 Zeilen, 66 mit drei und 12 mit fünf Seeds. In jeder ist A2 nicht austrainiert: in den
-3-Seed-Zeilen `tr` 0, in den 18 geänderten Auswertungen der 5-Seed-Zeilen nachgerechnet mit
-`endpoints.trained_out` (A2 gegen A1, mit A2dense, im Seed-Kriterium der Auswertung). Es ändern
-sich nur die oben genannten Felder: in `c` nur E3, Kapazität und Unterraum, und nur zu „unklar“
-(E3 in 66 Zeilen, Kapazität in 63, Unterraum in 60, davon in den vier aus N5 aus „widerlegt“),
-dazu `rs`, `rk`, `ru` und `cr`, `cf` in den 28 Experimenten mit neuem Urteil und `ro` in den vier
-aus N5; in den 5-Seed-Zeilen nur `v`, `c`, `rs` und `ru` einzelner Auswertungen. Die Tabellen
-(`results_fest/tables.md`) zeigen genau die oben erwarteten Zahlen. Was die Regel nach Welle 3b
-genauer fasst (Wellen 3c bis 3e, darunter die Variante Fenster, wenn ein Pfad- oder Kontroll-Arm
-fehlt, und die Menge M_L in E1 und E4), änderte hier kein Feld; fehlende Arme kommen in der
-Simulation nicht vor.
+Urteile in denselben Experimenten (`results_fest/geaendert.json`): 28 der Experimente mit drei
+Seeds und 11 der 2 592 Auswertungen der Experimente mit fünf Seeds (4 mit allen fünf Seeds, 7 mit
+ihren ersten drei). Feld für Feld (`results_fest/felder.txt` je Feld, jede Abweichung einzeln in
+`results_fest/feldunterschiede.json`) unterscheiden sich 78 der 17 496 Zeilen, 66 mit drei und 12
+mit fünf Seeds. In jeder ist A2 nicht austrainiert: in den 3-Seed-Zeilen `tr` 0, in den 18
+geänderten Auswertungen der 5-Seed-Zeilen nachgerechnet mit `endpoints.trained_out` (A2 gegen A1,
+mit A2dense, im Seed-Kriterium der Auswertung). Es ändern sich nur die oben genannten Felder: in
+`c` nur E3, Kapazität und Unterraum, und nur zu „unklar“ (E3 in 66 Zeilen, Kapazität in 63,
+Unterraum in 60, davon in den vier aus N5 aus „widerlegt“), dazu `rs`, `rk`, `ru` und `cr`, `cf` in
+den 28 Experimenten mit neuem Urteil und `ro` in den vier aus N5; in den 5-Seed-Zeilen nur `v`,
+`c`, `rs` und `ru` einzelner Auswertungen. Die Tabellen (`results_fest/tables.md`) zeigen genau die
+oben erwarteten Zahlen. Dazu ändert sich Tabelle 10 (Gründe für „nicht entscheidbar“), die die
+Liste oben nicht nennt, in acht Zeilen: In H1 steigt die Zahl der „ne“ um die zurückgenommenen Ja
+(τ 1 %, ohne: 123 → 133; τ 1 %, 3 τ: 139 → 142; τ 2 %, ohne: 180 → 190; τ 5 %, ohne: 434 → 435),
+und die Anteile der Gründe verschieben sich zu „U:E3 U:Kap U:Unt“, in A4 um einen bis zwei
+Prozentpunkte, in H1 um weniger als einen. In A4 sind das 27 Experimente mit nicht austrainiertem
+A2. Bei 25 scheiterte das Ja vorher erst an der Variante Deckel 5 % (`C5:E2:F XP:E2` oder
+`C5:E2:U`), jetzt schon an der Hauptanalyse; bei zweien (τ 5 %, ohne, idx 250 und 421) war
+Unterraum schon vorher unklar. Ihr Urteil bleibt „ne“. Was die Regel nach Welle 3b genauer fasst
+(Wellen 3c bis 3e, darunter die Variante Fenster, wenn ein Pfad- oder Kontroll-Arm fehlt, und die
+Menge M_L in E1 und E4), änderte hier kein Feld; fehlende Arme kommen in der Simulation nicht vor.
 
 Für einen Codestand nach dem Festschreiben ist `results_fest/` der Vergleich, der zählt:
 `python checks/kennlinie/compare.py checks/kennlinie/results_fest /neues/verzeichnis` (`rerun.sh`
@@ -537,9 +545,9 @@ in beiden Ständen dieselbe.
   mit der Alternative „Sperre nur bei L_m < 0 in jedem Seed“ (Abschnitt 13) kämen 44 davon zurück
   (N2g0 18, A1 17, N2g2 8, N2g5 1). Wo ein Nein falsch wäre, verhindert die Sperre keines, die
   Alternative macht dort also kein Nein (Tabelle 8).
-- **Unbekanntes r\*** nimmt in H1 16 von 3 240 richtigen Ja zurück (0,5 %; Tabelle 8, mit idx).
-  [fest: Dazu nimmt „nicht austrainiert“ in H1 24 von 3 240 richtigen Ja zurück (0,7 %), weil E3
-  und Kapazität dann nicht erfüllt sein können und r* unbekannt ist.]
+- **Unbekanntes r\*** nimmt in H1 in 16 von 3 240 Experimenten ein richtiges Ja zurück (0,5 %;
+  Tabelle 8, mit idx). [fest: Dazu nimmt „nicht austrainiert“ in H1 in 24 weiteren ein richtiges
+  Ja zurück (0,7 %), weil E3 und Kapazität dann nicht erfüllt sein können und r* unbekannt ist.]
 - **Drei gegen fünf Seeds** (τ = 5 %, H1, je 108 eigene Experimente mit fünf Seeds): mit
   gemeinsamem Anteil 9 → 13 % Ja nach Wortlaut (paarweise −6 / +10, p = 0,45), 23 → 56 %
   [fest: 19 → 56 %] mit „nur Vorzeichen und gepaarter t-Test“; ohne gemeinsamen Anteil 20 → 56 %
@@ -577,7 +585,11 @@ Zahlen, außer wo „2e1c46b:“ dabeisteht.
 
 | Aussage | Quelle |
 |---|---|
-| drei Seeds, 200 Dokumente, τ 1, 2, 5 %, gemeinsamer Anteil 0 oder 3 τ; 4 000 Ziehungen | `sim.py`, `run.py`, Tabelle 0 |
+| Regelcode, der festgeschrieben wird (Stand `7e6c38d`); zuerst `2e1c46b` | `results_fest/commit.txt`; Tabelle 0, Spalte Code (cv 025f2bf8a2ad; in `tables.md` a5c797b3f7f1); „Codestand“ |
+| drei Seeds, 200 Dokumente, τ 1, 2, 5 %, gemeinsamer Anteil 0 oder 3 τ; 4 000 statt 100 000 Ziehungen | `sim.py`, `run.py`, Tabelle 0; „Zellen und Umfang“; 100 000: Präregistrierung, Abschnitt 4 |
+| armeigenes Dokument-Rauschen: log-Standardabweichung 0,05, 0,15 oder 0,3 | „Rauschmodell“ (su für KA, 1,5 su für KN); `sim.py` (`SU`) |
+| H1: Lücke 25 %, Rückgewinn bis 90 %, Kontrolle bis 8 %; H2: Lücke 12 %, Rückgewinn bis 65 %, Kontrolle 10 % | „Welten“; `sim.py` (`H1`, Welt `H2`) |
+| Schwellen 10 % und 50 % | Präregistrierung, Abschnitt 5: Lücke ab 0,10 (E2), Rückgewinn gegen 0,5 (E3) |
 | 540 Experimente je Zelle für H1, A3, A4; 108 für die übrigen; je 108 mit fünf Seeds | Tabelle 1, Spalte n; Tabelle 9, Spalte n |
 | Dokument-Rauschen verschiebt die Seed-Mittel: Standardabweichung bis 0,7, 1,9 und 4,3 % von KL(A1); etwa die Hälfte der Varianz wechselt von Seed zu Seed | `doc_noise.py`, Spalten τ = 0: größter Wert je su (KN 0,65 / 1,88 / 4,32); (je Seed / gesamt)² liegt bei 0,45 bis 0,55 |
 | H1: Ja in 55 bis 75 % bei τ = 1 bis 2 % | Tabelle 2, Zeilen 1 % und 2 % (75,4 / 73,7 / 64,8 / 54,8; 2e1c46b: 77,2 / 74,3 / 66,7 / 54,8) |
@@ -590,25 +602,25 @@ Zahlen, außer wo „2e1c46b:“ dabeisteht.
 | A4 ohne die Forderung aus Regel 4: 5 bis 19 % | Tabelle 5, Spalte „ohne die Forderung“ (5,0 bis 19,1; 2e1c46b: 5,2 bis 19,3) |
 | A4 mit ihr: 1 von 3 240; Lücke mit Deckel 5 % für ein Maß in jedem Seed über 10 % | Tabelle 3, Zeile A4; Tabelle 5, Liste der Ja-Fälle |
 | su 0,3: Ja 25 bis 34 % (τ 1 bis 2 %); sonst 73 bis 96 % | Tabelle 6, Spalten su 0,30 und su 0,05/0,15 (33,6 / 25,3; 96,4 / 93,6 / 81,1 / 73,1; 2e1c46b: 26 bis 34 und 74 bis 98) |
-| das verrauschtere Maß besteht den Rückgewinn selten | Tabelle 6, Spalten M* = {KA, KN} und R_KN(8) |
+| für das verrauschtere Maß (KN) ist der Rückgewinn mit Rang 8 dann nur in 39 bis 42 % belegt | Tabelle 6, Spalten M* = {KA, KN} und „R_KN(8) > 0,5 belegt“ (42 / 39 / 42) |
 | N3: richtiges Nein in 0 bis 6 % | Tabelle 7, Spalte Nein (0,0 bis 5,6) |
 | dafür: jeder gelaufene Rang „kann nicht tragen“ und kein Vorsprung ab der halben Lücke in einem Seed | Präregistrierung, Abschnitt 5, Kapazität „widerlegt“; `endpoints.py` (`capa = FAIL`) |
 | das Erste in 0 bis 6 % der Fälle mit belegter Lücke, das Zweite bei τ 1 bis 2 % in 82 bis 94 %, bei τ 5 % in 22 bis 38 % | Tabelle 7, die letzten zwei Spalten (5/108, 6/108, 2/108, 4/108, 0/100, 3/96; 96, 101, 89, 97 von 108, 38/100, 21/96) |
 | L_m < 0 belegt bei wahrer Lücke 0, τ = 5 %: 19 bis 23 %, bei kleinem Dokument-Rauschen 42 bis 47 % | Tabelle 8b, Zeilen N1 und N2g0 bei 5 % |
 | Sperre: bis 19 von 108 je Zelle; bei τ 1 bis 2 % bis 8 von 108 | Tabelle 8c, N2g0 (19 bei 5 %; 8 bei 2 %, ohne) |
 | „nicht austrainiert“: bis 5 von 108 | Tabelle 8c, N1 und N6 bei 1 %, ohne, N5 bei 5 %, ohne (2e1c46b: N5 höchstens 4) |
-| beide machen kein Urteil falsch | Tabelle 8, H1 bis A4: 0 in den Spalten „verhindert ein Nein“; sie nehmen nur Widerlegungen und Erfüllungen zurück |
-| r* unbekannt: 16 von 3 240 richtigen Ja (0,5 %) | Tabelle 8, Zeile H1, und die Liste darunter |
-| ein nicht austrainiertes A2 nimmt weitere 24 von 3 240 richtigen Ja zurück (0,7 %), zusammen 40 (1,2 %) | Tabelle 8, Zeile H1, Spalte „„nicht austrainiert“ verhindert ein Ja“, und die Liste darunter (2e1c46b: 0). Die 24 und die 16 sind verschiedene Experimente: Die 24 haben `cf.rstar` „ne“, die 16 `cf.train` „ne“ |
+| in der Hauptanalyse nur Rücknahmen, ein Urteil wird nur seltener; in einer Variante kann eine Rücknahme einen Widerspruch beseitigen, das zählt die Kennlinie nicht einzeln | Präregistrierung, Abschnitt 4 („nicht austrainiert“), Abschnitt 5 (Sperre, Zeilen von E2) und Abschnitt 6 (Widerspruch nur bei entgegengesetztem Zustand); `verdict.decide` und `verdict.contradictions`. Tabelle 8 zeigt nur die Hauptanalyse: Ihre Gegenprobe hebt die Rücknahmen dort auf und lässt die Varianten, wie sie gerechnet sind. Dort verhindern sie Nein (N1, N2g0, N2g2, N2g5, N5, N6, A1) und Ja (H1, nur „nicht austrainiert“), in H1, H2, A2, A3 und A4 kein Nein (0). Die Zeilen halten Rücknahmen in Varianten nicht fest (`wd` nur die der Hauptanalyse) |
+| r* unbekannt: in 16 von 3 240 Fällen ein richtiges Ja zurück (0,5 %) | Tabelle 8, Zeile H1, und die Liste darunter |
+| ein nicht austrainiertes A2: in weiteren 24 Fällen ein richtiges Ja zurück (0,7 %), zusammen in 40 von 3 240 (1,2 %) | Tabelle 8, Zeile H1, Spalte „„nicht austrainiert“ verhindert ein Ja“, und die Liste darunter (2e1c46b: 0). Die 24 und die 16 sind verschiedene Experimente: Die 24 haben `cf.rstar` „ne“, die 16 `cf.train` „ne“ |
 | Seeds, τ = 5 %, mit gemeinsamem Anteil: 9 / 13 %, VZ+t 19 / 56 %; Unterschied 9 → 13 nicht belegt | Tabelle 9, Zeile H1, 3 τ; Tabelle 9b (p = 0,45) (2e1c46b: VZ+t 23 / 56) |
 | über alle 540 Experimente mit drei Seeds: 7 % | Tabelle 2, τ 5 %, 3 τ (40/540) |
 | ohne gemeinsamen Anteil: 19 / 55 % | Tabelle 9, Zeile H1, ohne (2e1c46b: 20 / 56) |
 | Klausel (2) enthält den gemeinsamen Anteil | `stats.seed_criterion` (Klausel 2: Streuung innerhalb der Reihen) |
-| zuerst mit `2e1c46b`; der Vergleich ist vollständig und ändert 39 Urteile (drei Seeds: 24 richtige Ja in H1, 4 richtige Nein in N5; fünf Seeds: 10 richtige Ja und ein falsches in A3, in 11 von 2 592 Auswertungen), sonst nur E3, Kapazität, Unterraum und r* in Experimenten mit nicht austrainiertem A2 | `results_fest/vergleich.md`, `results_fest/geaendert.json`, `results_fest/felder.txt`; „Gegen einen späteren Codestand prüfen“, letzter Absatz |
+| zuerst mit `2e1c46b`; der Vergleich ist vollständig (17 496 Experimente) und ändert 39 Urteile (mit drei Seeds 24 richtige Ja in H1 und 4 richtige Nein in N5; in den Experimenten mit fünf Seeds 10 richtige Ja und ein falsches in A3, in 11 von 2 592 Auswertungen), sonst nur E3, Kapazität und Unterraum (zu „unklar“), r* und was daran hängt, in Experimenten mit nicht austrainiertem A2 | `results_fest/vergleich.md`, `results_fest/geaendert.json`, `results_fest/felder.txt`, `results_fest/feldunterschiede.json`; „Gegen einen späteren Codestand prüfen“, Absatz „Ergebnis mit dem Regelcode, der festgeschrieben wird“ |
 
 Diese Änderungen hatte „Gegen einen späteren Codestand prüfen“ vorab genannt; sie traten genau so
-ein. „Beide machen kein Urteil falsch“ gilt weiter: Sie nehmen nur Widerlegungen und Erfüllungen
-zurück.
+ein, dazu acht Zeilen in Tabelle 10 (siehe dort). Ein Urteil kam nicht hinzu: Alle 39 Änderungen
+enden in „nicht entscheidbar“.
 
 ## Andere Stellen mit Zahlen dieser Simulation
 
@@ -626,6 +638,7 @@ andere Zahl hat, steht sie dahinter („2e1c46b:“). Ihre Quellen:
 | Präregistrierung, Abschnitt 13, Zeile Seeds | A3, τ = 5 %, fünf Seeds: 6 und 5 %, die ersten drei Seeds 1 %; H1: 19 → 55 (2e1c46b: 20 → 56) und 9 → 13 % | Tabelle 9, Zeilen A3 und H1 |
 | Präregistrierung, Abschnitt 13, Zeile Seed-Kriterium | H1, 3 τ: 56 statt 13 % (fünf Seeds), 19 (2e1c46b: 23) statt 9 % (drei); A3, 3 τ, fünf Seeds: 5 → 14 % | Tabelle 9, Zeilen H1 und A3, 3 τ |
 | Entscheidungen, Abschnitt 9, Deckel 5 % | 5 bis 19 %; mit der Forderung 1 von 3 240; H1 unverändert | Tabelle 5; Tabelle 3, A4; H1 mit und ohne die Forderung je Zelle gleich (407, 398, 350, 296, 105, 40 von 540; 2e1c46b: 417, 401, 360, 296, 106, 40; gezählt mit `tables.decide_rows`) |
+| Entscheidungen, Abschnitt 9, Nicht austrainiertes A2 | bei wahrer Hypothese in 24 von 3 240 Experimenten mit drei Seeds ein richtiges Ja zurück (0,7 %), in den Welten, in denen ein Nein richtig ist, 43 von 5 832 richtige Nein | Tabelle 8, Zeile H1, Spalte „„nicht austrainiert“ verhindert ein Ja“ (2e1c46b: 0); Spalte „„nicht austrainiert“ verhindert ein Nein“ über N1 bis A1 (9 Welten zu 648): N1 10, N2g0 3, N2g2 3, N2g5 2, N5 12, N6 11, A1 2 (2e1c46b: 39, N5 8; die 4 mehr in N5 sind die aus `results_fest/geaendert.json`) |
 | Entscheidungen, Abschnitt 9, Seed-Kriterium nach Wortlaut | 9 / 13 %, ohne gemeinsamen Anteil 19 / 55 % (2e1c46b: 20 / 56 %) | Tabelle 9, Zeilen H1 |
 
 ## Grenzen

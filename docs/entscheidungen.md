@@ -405,15 +405,20 @@ nicht im Repo.
     zählte, etwa eine fehlende Angabe ungedeckter Blöcke (las sich als 0), ein NaN im
     Trainingsziel (las sich als „austrainiert“) oder Zahlen für zwei statt drei Seeds. Jetzt
     gilt: Ein unbekannter Wert zählt nie für ein Bestehen oder ein Widerlegen.
-  - **Nicht austrainiertes A2 [Entscheidung]**: Es nimmt nur die Widerlegungen von E1, E2, E4
+  - **Nicht austrainiertes A2 [Entscheidung]**: Es nimmt die Widerlegungen von E1, E2, E4
     und des Blocks im Unterraum zurück. Eine Widerlegung von E3 oder der Kapazität bleibt
     stehen, weil ein schlechter trainiertes A2 die Lücke nur kleiner macht und den Anteil,
     den ein Pfad zurückholt, damit nur größer. Aus demselben Grund kann E3 oder die
     Kapazität nicht erfüllt sein, solange A2 nicht austrainiert ist oder das unbekannt ist:
-    Ein Erfüllen wird dann unklar, und r* ist unbekannt. Ein Ja wird so nicht leichter,
-    weil A2 zu langsam trainiert. Der Preis: In der Kennlinie nahm das bei wahrer Hypothese
-    24 von 3 240 richtigen Ja zurück (0,7 %), in denen A2 zufällig als nicht austrainiert galt
-    (Präregistrierung, Abschnitt 14).
+    Ein Erfüllen wird dann unklar, und r* ist unbekannt; damit ist auch der Teil „Pfad“ von
+    Unterraum unklar, ob er vorher erfüllt oder widerlegt war. Ein Ja wird so nicht leichter,
+    weil A2 zu langsam trainiert. Für A2c5 in der Variante Deckel 5 % und A2dense in der
+    Variante Startpunkt gilt die Rücknahme ebenso; dort kann sie aber einen Widerspruch
+    beseitigen und so ein Urteil zulassen (Präregistrierung, Abschnitte 4, 6 und 14). Der
+    Preis: In der Kennlinie, wo A2 nur zufällig als nicht austrainiert galt, nahm das bei
+    wahrer Hypothese in 24 von 3 240 Experimenten mit drei Seeds ein richtiges Ja zurück
+    (0,7 %) und in den Welten, in denen ein Nein richtig ist, in 43 von 5 832 ein richtiges
+    Nein (Kennlinie, Tabelle 8).
   - **r* [Entscheidung]**: Der kleinste tragende Rang steht nur fest, wenn jeder kleinere
     Rang gelaufen ist oder geplant gekürzt wurde. Sonst verschob ein fehlender Arm r* still
     auf einen größeren Rang, und der Unterraum verglich einen anderen Pfad.
