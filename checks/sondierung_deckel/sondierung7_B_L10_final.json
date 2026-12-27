@@ -1,0 +1,33 @@
+{
+ "A1_f1": {
+  "carrier": 1.0,
+  "coef": 10.0,
+  "n_tokens": 262144,
+  "heldout_pattern_kl": 0.713325678241322,
+  "heldout_output_nmse": 0.47778679680094926,
+  "heldout_loss": 1.1911124750422712,
+  "rates": {
+   "q": {
+    "rate_mean": 0.02320566214621067,
+    "rate_max": 0.11448287963867188,
+    "frac_over_cap": 0.0087890625,
+    "n_dense": 0,
+    "n_neurons": 2048
+   },
+   "k": {
+    "rate_mean": 0.03980272635817528,
+    "rate_max": 0.10724639892578125,
+    "frac_over_cap": 0.00390625,
+    "n_dense": 0,
+    "n_neurons": 2048
+   }
+  },
+  "rule1_holds": true,
+  "train_seconds": 1642.979957818985,
+  "frac_below_1pct": {
+   "q": 0.3291015625,
+   "k": 0.0009765625
+  },
+  "query_collapsed": true
+ }
+}

@@ -462,4 +462,34 @@ PROBE_FINAL_LOCK=LOCKFILE python checks/sondierung_deckel/cap_probe7.py CONFIG O
 Kriterien und Folgen, festgelegt vor dem Lauf: dieselben wie in Lauf 6, angewandt auf die
 Messungen am Ende von Lauf 7.
 
-Ergebnis: steht aus, der Lauf läuft seit dem 27.12.2026, 15:53 UTC.
+### Ergebnis von Lauf 7: Rezept B geht auf die GPU
+
+Beide Prozesse liefen durch (27.12.2026, 15:53 bis 17:06 UTC). Die Schlussmessung auf dem ganzen
+zurückgehaltenen Strom (256 Sequenzen, 262 144 Tokens, gefaltete Gewichte;
+`sondierung7_B_L10_final.json`, `sondierung7_Bprime_L10_final.json`):
+
+| Rezept | Regel 1 | Query über 8,05 % | Key über 8,05 % | dicht | Query: Mittel | Query unter 1 % | Treue-Fehler |
+|---|---|---|---|---|---|---|---|
+| B | hält | 0,88 % | 0,39 % | 0 | 2,32 % | 32,9 % | 1,191 (Muster-KL 0,713, Ausgabe-NMSE 0,478) |
+| B′ | hält | 0,00 % | 0,20 % | 0 | 3,31 % | 1,7 % | 1,430 (0,883 und 0,547) |
+
+Nach den Kriterien geht Rezept B auf die GPU: Regel 1 hält in beiden Rezepten, und B hat den
+kleineren Treue-Fehler. Die Konfiguration bleibt, wie sie mit Rezept B festgelegt wurde.
+
+Berichtet, ohne Folge nach den Kriterien: Mit B ist die Query-Seite verstummt, mit B′ nicht. Die
+Begründung, warum das ohne Folge bleibt („eine stumme Seite trifft schlecht“, Lauf 5), hat sich
+hier nicht bestätigt: B trifft trotz der stillen Query-Neuronen besser.
+
+Zur Messung: Die Zwischenmessungen auf 16 Sequenzen überschätzen den Anteil über dem Deckel
+deutlich. Für B nach Schritt 1 220: Query 1,42 %, Key 1,42 % auf 16 Sequenzen, gegen 0,88 und
+0,39 % auf dem ganzen Strom. Die Zwischenstände von Lauf 5 und 6 sagen deshalb nichts darüber,
+ob Regel 1 hält.
+
+Wiederholbarkeit: B′ rechnet in Lauf 7 genau wie in Lauf 6; alle 26 Zwischenmessungen sind
+gleich (gleiche Zahl an Threads, Faktor 1 jeweils der erste Arm). B weicht von Lauf 5 in der
+Rundung ab (2 statt 3 Threads, ein Arm statt drei). Nach Schritt 1 050 lag die Query-Seite über
+dem Deckel bei 1,37 % gegen 1,71 %, die Muster-KL der Trainingsbatches bei 0,624 gegen 0,622.
+
+Grenzen wie in Lauf 4: ein Seed, 2 Sequenzen je Schritt statt 16, jede der 256
+Trainingssequenzen kommt etwa zehnmal vor. Ob die Query-Seite auch im Piloten auf der GPU
+verstummt (16 Sequenzen je Schritt, frische Daten), zeigt erst dieser.

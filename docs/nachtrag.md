@@ -263,9 +263,9 @@ Ursache an:
   Versatz über das Mittel der Eingabe damit um ein Vielfaches davon (`docs/entscheidungen.md`,
   Zeile „Eingabe der Query-Neuronen“). Dass das die Ursache ist, ist eine Annahme. Die
   Zentrierung bleibt. Das Risiko der ersten Fassung (Schwelle allein, damals ohne Zentrierung:
-  die Gewichte bauen den Versatz wieder auf, Sondierung 1) prüft Sondierung 5
-  (`checks/sondierung_deckel/README.md`, Lauf 5); ihr Ergebnis kommt in diesen Eintrag, sobald
-  sie gelaufen ist.
+  die Gewichte bauen den Versatz wieder auf, Sondierung 1) prüften die Sondierungen 5 bis 7
+  (`checks/sondierung_deckel/README.md`, Läufe 5 bis 7); das Ergebnis steht unten unter
+  „Prüfung vor dem Einsatz“.
 - Lernrate der Schwellen: Mit Lernrate 1e-3 kann eine Schwelle in den 1 220 Schritten des
   Piloten nur um etwa 1 wandern; die Voraktivierungen streuen beim Start mit etwa 1
   (`checks/sondierung_deckel/README.md`, Lauf 3). In Sondierung 3 verstummte A1 mit zehnfacher
@@ -292,6 +292,23 @@ dort können auch am geänderten Rezept liegen. Die Vorstufen laufen neu in eine
 Ausgabeordner: In einem Ordner mit Ergebnissen der alten Konfiguration verweigert
 `session.record_config` jeden Lauf, auch die unveränderte Charakterisierung, weil die neuen
 Einstellungen mit ihren Standardwerten in jede gespeicherte Konfiguration eingehen.
+
+Prüfung vor dem Einsatz: Die Sondierungen 5 bis 7 (CPU, Pythia-410m, Schicht 10, A1 mit
+Koeffizient 10, 1 220 Schritte zu 2 Sequenzen auf 256 Trainingssequenzen, Seed 0;
+`checks/sondierung_deckel/README.md`) stellten Rezept B gegen Rezept B′, das ist B mit dem alten
+Träger über die Voraktivierung auf der Query-Seite. Vor dem Lauf festgelegt war: Hält Regel 1 bei
+Faktor 1 in beiden Rezepten, geht das mit dem kleineren Treue-Fehler auf dem zurückgehaltenen
+Strom auf die GPU. Die Läufe 5 und 6 beendete der Speicher des Containers in der Schlussmessung,
+Lauf 7 wiederholte Faktor 1 beider Rezepte. Auf dem ganzen zurückgehaltenen Strom hält Regel 1
+in beiden: Über 8,05 % lagen mit B 0,88 % der Query- und 0,39 % der Key-Neuronen, mit B′ 0,00
+und 0,20 %, dichte Neuronen gab es keine. B hat den kleineren Treue-Fehler, 1,191 gegen 1,430.
+Rezept B bleibt deshalb, wie oben beschrieben.
+
+Dabei ist mit B die Query-Seite verstummt: mittlere Rate 2,3 %, 32,9 % der Query-Neuronen unter
+1 %; mit B′ waren es 3,3 % und 1,7 %. Nach den Kriterien hat das keine Folge. Für die Deutung ist
+es ein Risiko, weil stille Query-Neuronen im Deckel-Arm die Budgets der Budget-Arme senken. Ob die
+Query-Seite auch im Piloten auf der GPU verstummt, mit 16 Sequenzen je Schritt und frischen Daten,
+zeigt erst dieser. Die Zahlen lege ich Erik vor dem Hauptraster vor.
 
 ### 2026-12-27 – Charakterisierung: Attention der Bibliothek auf dem MATH-Kernel
 Was: In der Charakterisierung rechnet die Bibliothek ihre Attention
