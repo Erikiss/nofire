@@ -130,8 +130,11 @@ Muster-KL bei 0,68, die Output-nmse bei 0,41, der größere der beiden Anteile �
 Key-Neuronen bei 4,0 %. Bei Faktor 1 lagen in jeder Spalte 1,3 bis 1,6 % der Neuronen über dem
 1,15-Fachen, bei einer mittleren Query-Rate von 2,8 bis 3,0 %. Mit Deckel 5 % (A1c5) halten drei
 Zellen (Faktor 3 mit Koeffizient 10, Faktor 10 mit Koeffizient 1 und 10), mit mittleren
-Query-Raten von 0,31 bis 0,79 %. Die Hochrechnung nach Abschnitt 12: 3 Seeds × 1,73 h =
-5,20 Stunden auf A100-SXM4-40GB, unter der Schwelle von 48 Stunden.
+Query-Raten von 0,31 bis 0,79 %. Die Wahl des Budgets 7 % liegt nach der Erweiterung ebenfalls
+am Rand des Rasters, die von Deckel 5 %, Budget 5 % und LIN nicht. Die gewählten Werte dieser
+Familien stehen in `pilot_choice.json`; sie kommen hierher, sobald sie ausgelesen sind. Die
+Hochrechnung nach Abschnitt 12: 3 Seeds × 1,73 h = 5,20 Stunden auf A100-SXM4-40GB, unter der
+Schwelle von 48 Stunden.
 
 Je Zelle des Piloten (Muster-KL, Output-nmse, größerer Anteil über dem 1,15-Fachen, mittlere
 Rate Query und Key; * = Regel 1 hält):
@@ -200,7 +203,8 @@ ersten Trainingsschritt des Hauptrasters vorliegt. Bleibt es dieser, besteht die
 ### 2026-12-27 – Kalibrierung mit Rezept B verfehlt, allein an n80
 Was: Der Pilot von `configs/qwen3_calibration.yaml` (34 min 37 s) hat ein freies Tor: Sieben
 Einstellungen halten den Deckel, alle mit Faktor 3 oder 10, mit mittleren Query-Raten von 0,13
-bis 0,95 %. Arm 1 lief mit der gewählten Einstellung, Seed 0, über 100 M Tokens (`run-all`
+bis 0,95 %. Arm 1 lief mit der gewählten Einstellung (sie steht in `pilot_choice.json` und kommt
+hierher, sobald sie ausgelesen ist), Seed 0, über 100 M Tokens (`run-all`
 samt Messung: 47 min 08 s); der Bericht lag am 27.12.2026 um 18:45 UTC vor. Ergebnis in
 `report/calibration.json`: verfehlt; nicht erfüllt ist allein n80; es fehlt kein Wert. SHA-256
 der Datei: `448333b868f6f518e0d24a7872590ec9f12e723ad7015c3698478d237c083f33`.
@@ -241,9 +245,11 @@ Lesart, beschreibend (geht nicht in die Auswertung ein): n80 zählt Paare aus ei
 einem Key-Neuron. Mit im Mittel 1,3 aktiven Query-Neuronen je Head und Token tragen wenige
 Query-Neuronen jeden Link. An der Menge der starken Links (Abschnitt 10: 7,5-mal so viele wie in
 der Quelle) liegt der Abstand nach diesen Zahlen nicht: Auch abseits der eigenen und der
-vorherigen Position liegt der Median bei 27, und kein Head kommt über 65. Dass die Quelle 322
-meldet, passt zu Queries, die nahe am Deckel feuern; bei 7 % von 256 Neuronen eines Heads
-feuern 18, und 18 × 18 = 324. Das ist ein Überschlag, keine Messung.
+vorherigen Position liegt der Median bei 27, und kein Head kommt über 65. Ein Überschlag, keine
+Messung: In den ersten Vorstufen lebte je Head genau ein Query-Neuron (16 von 4 096, und jeder
+Head hat Links mit positiver Masse); n80 lag dort bei 28, also bei etwa 28 Paaren je aktivem
+Query-Neuron. Bei ähnlicher Key-Seite verlangen 322 Paare grob ein Dutzend aktive
+Query-Neuronen je Link, etwa 5 % der 256 Neuronen eines Heads, also Queries nahe am Deckel.
 
 Warum: Ausgang der Kalibrierung nach Abschnitt 10.
 Wirkung auf die Auswertung: Nach Abschnitt 10 startet das Hauptraster nicht ohne Eriks
@@ -251,6 +257,8 @@ Entscheidung. Mit diesem Kalibrierungslauf bestünde die Prüfung „Kalibrierun
 Urteil wäre nach Abschnitt 7, Regel 1, „nicht entscheidbar“. Ein Hauptraster mit Rezept B ist
 nicht gestartet. Die Vorstufen laufen mit Rezept C neu (unter „Abweichungen nach dem
 Festschreiben“); für ein Hauptraster mit Rezept C zählt dessen eigener Kalibrierungslauf.
+„Der letzte Kalibrierungslauf“ (Abschnitt 10) heißt dabei: der letzte im Ausgabeordner des
+Hauptrasters, also mit demselben Rezept; so liest es der Code (`dauerfeuer/pins.py`).
 
 ## Schicht des Hauptrasters (Abschnitt 11)
 
@@ -448,10 +456,12 @@ Warum: Die Kalibrierung mit Rezept B ist verfehlt (Eintrag unter „Kalibrierung
 322, und von den 4 096 Query-Neuronen feuerten 3 564 auf keinem Token der Auswertung, von den
 2 048 Key-Neuronen 33. Die Key-Seite ist gepinnt, die Query-Seite nicht; Hinge, Träger, Lernrate
 der Schwellen, Abstand und Koeffizient sind für beide Seiten gleich. Ohne Pinning hängt die Rate
-eines Query-Neurons an der Skala von W (x − c), die das Training und der Weight Decay von AdamW
-verändern; ein Neuron, das nicht mehr feuert, bekommt aus dem Trainingsziel keinen Gradienten
-und bleibt still. Mit Pinning hängt die Rate allein an der Schwelle. Dass das die Ursache ist,
-ist eine Annahme. Beobachtet ist im Piloten mit Rezept B: Die mittlere Query-Rate hing kaum am
+eines Query-Neurons an Skala und Versatz von W (x − c) je Neuron, und die verändert das Training
+(AdamW läuft ohne Weight Decay; die Rückprojektion hält nur die Frobenius-Norm der
+Encoder-Matrix je Head fest, nicht die je Neuron). Ein Neuron, das nicht mehr feuert, bekommt aus
+dem Trainingsziel keinen Gradienten und bleibt still. Mit Pinning hängt die Rate nicht mehr an
+Skala und Versatz von W x, sondern an der Schwelle und an der Form der standardisierten
+Verteilung. Dass das die Ursache ist, ist eine Annahme. Beobachtet ist im Piloten mit Rezept B: Die mittlere Query-Rate hing kaum am
 Koeffizienten der Hinge (bei Faktor 1 an Pythia-410m 2,8 bis 3,0 % bei Koeffizient 1 bis 1 000),
 stark am Lernraten-Faktor (6 %, 3 % und 1,2 bis 1,5 % bei Faktor 0,3, 1 und 3). Rezept C fällt
 unter Eriks Entscheidung vom 27.12.2026 (unter „Entscheidungen nach Abschnitt 13“: alle
@@ -459,15 +469,22 @@ Anpassungen und Neukalibrierungen, die funktionieren).
 Wirkung auf die Auswertung: Abschnitt 2 der Präregistrierung beschreibt die Queries ohne
 Pinning; ab jetzt sind beide Seiten jedes ReLU-Arms gepinnt, für alle Arme gleich, LIN
 ausgenommen. Was gemessen und geprüft wird, ändert sich nicht. Vorab festgelegt, vor jedem Lauf
-mit Rezept C:
+mit Rezept C auf der GPU (Sondierung 8 auf der CPU lief schon, bevor diese Regel stand; sie
+entscheidet nichts):
 - Rezept C ersetzt Rezept B für Pilot, Kalibrierung und Hauptraster. Es wird nicht nach
   Ergebnissen gegen B ausgewählt; der Grund für den Wechsel ist die verfehlte Kalibrierung mit
   B und ihre benannte Ursache.
 - Ist das Tor des Piloten mit Rezept C frei und die Kalibrierung mit Rezept C bestanden, gilt
   Eriks Freigabe für den Weg ohne Blocker (26.12.2026): Das Hauptraster mit Rezept C startet,
-  sobald der SHA-256 von `report/calibration.json` hier steht.
+  wenn hier die gewählten Werte des Piloten, die Hochrechnung nach Abschnitt 12 mit der
+  Entscheidung über Kürzungen, der Hash der endgültigen Konfiguration (Abschnitt 2) und der
+  SHA-256 von `report/calibration.json` stehen.
 - Bleibt ein Blocker, entscheidet Erik. Ein Hauptraster mit Rezept B startet nur, wenn er es
   ausdrücklich will; sein Urteil wäre nach Abschnitt 7, Regel 1, „nicht entscheidbar“.
+
+Der Code prüft bei Quellen aus einem anderen Experiment (`pilot.source`, `budget_from`
+„Experiment:Arm“) nicht, ob sie mit demselben Rezept trainiert sind. Alle Läufe mit Rezept C
+laufen deshalb in einem Ausgabeordner ohne Ergebnisse von Rezept B.
 
 Prüfung vor dem Einsatz: Sondierung 8 (CPU, Pythia-410m, Schicht 10, A1 mit Faktor 1 und
 Koeffizient 10, 1 220 Schritte zu 2 Sequenzen auf 256 Trainingssequenzen, Seed 0; dieselben
