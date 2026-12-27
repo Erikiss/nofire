@@ -54,9 +54,10 @@ FULL_DATA = dict(dataset=DATASET, train_files=["val.jsonl.zst"], eval_files=["te
                  allow_short=False, seq_len=1024, train_tokens=100_000_000, stream_val_seqs=256, eval_docs=200,
                  eval_min_tokens=2048, eval_offsets=[0, 512, 1024], tag="")
 
-# an arm without any option: 2 x d_head ReLU neurons, ICA start at the 7 % quantile, key pinning
+# an arm of the training configs without any other option: 2 x d_head ReLU neurons, ICA start at the
+# 7 % quantile, key pinning and, since recipe C (docs/nachtrag.md, 27.12.2026), query pinning
 PLAIN = dict(activation="relu", extra_neurons=0, init="ica_quantile", rate_cap=0.07, budget_from=None,
-             budget_mode="equal", static_bias=False, dense_rank=0, k_pin=True, q_pin=False, center_inputs=True,
+             budget_mode="equal", static_bias=False, dense_rank=0, k_pin=True, q_pin=True, center_inputs=True,
              init_rate=None, budget_ramp_frac=0.0, lr_scale=1.0, cap_coef=None, seeds=None)
 KINDS = {  # file -> design.kind (None: the file has no design section)
     "smoke_pythia70m.yaml": "smoke",
@@ -79,7 +80,8 @@ CORE = [  # (name, what differs from PLAIN, role)
     ("K4", dict(extra_neurons=5), "capacity control for rank 4 (+5 neurons)"),
     ("K8", dict(extra_neurons=9), "capacity control for rank 8 (+9 neurons)"),
     ("A1c5", dict(rate_cap=0.05), "threshold control: per-neuron cap 5 %"),
-    ("LIN", dict(activation="identity", init="random", rate_cap=None), "known answer: linear refit without ReLU"),
+    ("LIN", dict(activation="identity", init="random", rate_cap=None, q_pin=False),
+     "known answer: linear refit without ReLU"),
     ("A2", dict(rate_cap=None, budget_from="A1"), "Arm 2: budget cap (mean rate per head and side held at Arm 1's)"),
     ("A2c5", dict(rate_cap=None, budget_from="A1c5", init_rate=0.05), "threshold control: budget from the 5 % arm"),
     ("A2dense", dict(rate_cap=None, budget_from="A1", init="ica_identity", budget_ramp_frac=0.3),

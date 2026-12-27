@@ -493,3 +493,28 @@ dem Deckel bei 1,37 % gegen 1,71 %, die Muster-KL der Trainingsbatches bei 0,624
 Grenzen wie in Lauf 4: ein Seed, 2 Sequenzen je Schritt statt 16, jede der 256
 Trainingssequenzen kommt etwa zehnmal vor. Ob die Query-Seite auch im Piloten auf der GPU
 verstummt (16 Sequenzen je Schritt, frische Daten), zeigt erst dieser.
+
+## Lauf 8: Rezept C, die Query-Seite gepinnt
+
+Anlass: Die Kalibrierung mit Rezept B auf der GPU ist verfehlt (`docs/nachtrag.md`, 27.12.2026):
+n80 25 gegen 322, und 3 564 von 4 096 Query-Neuronen feuerten auf keinem Token der Auswertung,
+von den gepinnten 2 048 Key-Neuronen 33. Rezept C pinnt auch die Query-Seite (`q_pin: true`).
+
+`cap_probe8.py` ist `cap_probe7.py` mit `ArmSpec(..., q_pin=True)` für A1; Daten, Batches, Seed,
+Faktor 1 mit Koeffizient 10 und Messungen sind die von Lauf 7, die Konfiguration gibt die
+Trainingseinstellungen von Rezept B. Er rechnet mit dem Code des Repositorys (Prüfsummen in
+`sondierung8_inputs.sha256`), mit 4 Threads statt 2; die Zahlen können deshalb in der Rundung
+von Lauf 7 abweichen.
+
+```
+PROBE_FINAL_LOCK=LOCKFILE python checks/sondierung_deckel/cap_probe8.py CONFIG OUT DATA_ROOT 1220 2 256 4
+```
+
+Kriterien, festgelegt vor dem Lauf: Berichtet werden, neben Rezept B aus Lauf 7 und mit denselben
+Messungen, Regel 1 des Piloten, mittlere Rate und die Anteile der Neuronen unter 1 % und bei 0 auf
+beiden Seiten sowie der Treue-Fehler auf dem zurückgehaltenen Strom. Eine Folge für die GPU hat
+der Lauf nicht: Dort entscheidet der Pilot mit Rezept C nach Abschnitt 10 der Präregistrierung.
+
+### Ergebnis von Lauf 8
+
+Steht aus; der Lauf läuft seit dem 27.12.2026.

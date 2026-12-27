@@ -633,10 +633,12 @@ def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, 
         ArmSpec(name="A1c", rate_cap=0.1, lr_scale=0.5),
         ArmSpec(name="A4", rate_cap=0.2, static_bias=True, dense_rank=2, extra_neurons=3, lr_scale=2.0, cap_coef=3.0),
         ArmSpec(name="QP", rate_cap=0.2, q_pin=True, k_pin=False),
+        ArmSpec(name="QK", rate_cap=0.2, q_pin=True),  # recipe C: both sides pinned
         ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None),
         ArmSpec(name="A2", rate_cap=None, budget_from="A1", init_rate=0.5),
         ArmSpec(name="A2c", rate_cap=None, budget_from="A1c", init_rate=0.4, extra_neurons=2),
         ArmSpec(name="A2d", rate_cap=None, budget_from="A1", init="ica_identity", budget_ramp_frac=0.5),
+        ArmSpec(name="A2q", rate_cap=None, budget_from="QK", q_pin=True, init_rate=0.5),  # recipe C budget arm
     ]
     cfg = tiny_cfg(arms=arms, seeds=(1,))
     t = cfg.train
@@ -700,10 +702,10 @@ def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, 
                 want_lr["thresholds"] = 5e-2 * spec.lr_scale
             assert meta["lr"] == pytest.approx(want_lr)
             assert meta["tokens_seen"] == 5 * t.batch_seqs * 32
-        if phase == 1:  # the budgets of phase 2: held-out head rates of the reference's own A1 and A1c
+        if phase == 1:  # the budgets of phase 2: held-out head rates of the reference's own A1, A1c and QK
             stored = read_json(sess.paths.budgets(1))
             budgets = {}
-            for source in ("A1", "A1c"):
+            for source in ("A1", "A1c", "QK"):
                 held = _heldout_by_hand(sess.adapter, want_weights[source], x_val)
                 budgets[source] = {side: held[side].mean(dim=1).float() for side in SIDES}
                 for side in SIDES:

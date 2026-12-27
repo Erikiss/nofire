@@ -37,8 +37,10 @@ data:
   tag: ""
 
 # The config format needs an arm; the characterisation trains none.
+# DEVIATION (docs/nachtrag.md, 27.12.2026, recipe C): A1 as in configs/pythia410m_core.yaml, with its
+# query side pinned; the characterisation itself trains no arm.
 arms:
-  - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
+  - {name: A1, q_pin: true, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
 
 seeds: [0]
 

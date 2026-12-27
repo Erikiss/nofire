@@ -60,8 +60,10 @@ data:
 
 # rate_cap 0.07 is the cap of the source (SOURCE). Learning-rate factor and hinge coefficient come from
 # the pilot (section pilot below).
+# DEVIATION (docs/nachtrag.md, 27.12.2026, recipe C): every ReLU arm also pins its query side
+# (q_pin: true), as K-pinning does for the keys; the linear control LIN has no pinning.
 arms:
-  - {name: A1, rate_cap: 0.07, role: "Arm 1 (source recipe): per-neuron cap 7 %"}
+  - {name: A1, q_pin: true, rate_cap: 0.07, role: "Arm 1 (source recipe): per-neuron cap 7 %"}
 
 seeds: [0]
 

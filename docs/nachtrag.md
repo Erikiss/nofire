@@ -118,6 +118,41 @@ Lesart, beschreibend (geht nicht in die Auswertung ein):
   Deckels über die Gewichte den Versatz der Voraktivierung, AdamW normiert jeden Eintrag, und
   die Zentrierung bremst das nur. An diesen Läufen geprüft ist das nicht.
 
+### 2026-12-27 – Pilot mit Rezept B: Tor frei, Query-Seite fast stumm
+Was: Die Vorstufen liefen ein zweites Mal, ab 17:22 UTC mit dem Code von `c56c7aa` (Rezept B,
+unter „Abweichungen nach dem Festschreiben“), auf derselben Maschine mit drei der vier
+A100-SXM4-40GB, in einem neuen Ausgabeordner; die Token-Pools der ersten Vorstufen wurden
+wiederverwendet. Der Pilot von `configs/pythia410m_core.yaml` brauchte 1 h 17 min. Sein Tor
+ist frei. Mit Deckel 7 % hält Regel 1 in genau einer Zelle, Faktor 3 mit Koeffizient 1 000, am
+Rand des erweiterten Rasters; sie ist die Wahl. Dort liegen auf dem zurückgehaltenen Strom die
+Muster-KL bei 0,68, die Output-nmse bei 0,41, der größere der beiden Anteile über dem
+1,15-Fachen des Deckels bei 0,24 %, die mittlere Rate der Query-Neuronen bei 1,2 % und die der
+Key-Neuronen bei 4,0 %. Bei Faktor 1 lagen in jeder Spalte 1,3 bis 1,6 % der Neuronen über dem
+1,15-Fachen, bei einer mittleren Query-Rate von 2,8 bis 3,0 %. Mit Deckel 5 % (A1c5) halten drei
+Zellen (Faktor 3 mit Koeffizient 10, Faktor 10 mit Koeffizient 1 und 10), mit mittleren
+Query-Raten von 0,31 bis 0,79 %. Die Hochrechnung nach Abschnitt 12: 3 Seeds × 1,73 h =
+5,20 Stunden auf A100-SXM4-40GB, unter der Schwelle von 48 Stunden.
+
+Je Zelle des Piloten (Muster-KL, Output-nmse, größerer Anteil über dem 1,15-Fachen, mittlere
+Rate Query und Key; * = Regel 1 hält):
+
+```
+cap: KL nmse ueber rate_q,k (*=haelt) | Spalten k = 1 10 1e+02 1e+03
+ lr 0.3 0.34 0.23 0.2 0.06,0.053   0.35 0.24 0.19 0.059,0.051 0.35 0.24 0.19 0.059,0.051 0.39 0.26 0.19 0.058,0.051
+ lr 1   0.37 0.25 0.015 0.03,0.05  0.38 0.25 0.016 0.029,0.0480.39 0.26 0.015 0.028,0.0460.39 0.26 0.013 0.029,0.046
+ lr 3   0.51 0.33 0.0024 0.015,0.0490.61 0.38 0.0044 0.013,0.0440.65 0.4 0.0034 0.012,0.0410.68 0.41 0.0024 0.012,0.04*
+alt_cap: KL nmse ueber rate_q,k (*=haelt) | Spalten k = 1 10 1e+02
+ lr 0.3 0.41 0.28 0.26 0.049,0.037 0.42 0.28 0.26 0.049,0.036 0.43 0.29 0.26 0.049,0.036
+ lr 1   0.51 0.32 0.031 0.021,0.0350.54 0.33 0.029 0.02,0.033 0.53 0.34 0.031 0.02,0.032
+ lr 3   1 0.52 0.014 0.0093,0.034  1.3 0.6 0.0088 0.0079,0.031*1.3 0.6 0.0093 0.008,0.029
+ lr 10  2.4 0.96 0.0049 0.0039,0.028*2.7 1.1 0.0024 0.0031,0.022*2.7 1.1 0.0015 0.0031,0.019
+```
+
+Warum: Ausgang des Piloten nach Abschnitt 10.
+Wirkung auf die Auswertung: Das Tor lässt das Hauptraster zu. Es ist mit Rezept B nicht
+gestartet, weil die Kalibrierung mit Rezept B verfehlt ist (Eintrag unter „Kalibrierung“). Mit
+Rezept C (unter „Abweichungen nach dem Festschreiben“) läuft der Pilot neu.
+
 ## Kalibrierung an Qwen3-1.7B (Abschnitt 10)
 
 ### 2026-12-27 – Kalibrierung verfehlt
@@ -162,6 +197,61 @@ ersten Trainingsschritt des Hauptrasters vorliegt. Bleibt es dieser, besteht die
 `report/calibration.json` hierher. Eriks Entscheidung vom 27.12.2026 steht unter
 „Entscheidungen nach Abschnitt 13“.
 
+### 2026-12-27 – Kalibrierung mit Rezept B verfehlt, allein an n80
+Was: Der Pilot von `configs/qwen3_calibration.yaml` (34 min 37 s) hat ein freies Tor: Sieben
+Einstellungen halten den Deckel, alle mit Faktor 3 oder 10, mit mittleren Query-Raten von 0,13
+bis 0,95 %. Arm 1 lief mit der gewählten Einstellung, Seed 0, über 100 M Tokens (`run-all`
+samt Messung: 47 min 08 s); der Bericht lag am 27.12.2026 um 18:45 UTC vor. Ergebnis in
+`report/calibration.json`: verfehlt; nicht erfüllt ist allein n80; es fehlt kein Wert. SHA-256
+der Datei: `448333b868f6f518e0d24a7872590ec9f12e723ad7015c3698478d237c083f33`.
+
+| Prüfung (Abschnitt 10) | Wert | Bezug | erfüllt |
+|---|---|---|---|
+| Next-Token-KL (KN) innerhalb Faktor 10 von Tabelle 7 | 0,0308 | 0,0062 | ja, 5,0-mal so hoch |
+| Attention-KL (KA) innerhalb Faktor 10 von Tabelle 7 | 1,19 | 0,200 | ja, 6,0-mal so hoch |
+| n80 innerhalb Faktor 10 von Tabelle 7 | 25 | 322 | nein, 12,9-mal so klein |
+| Cancellation zwischen 1,06 und 7,0 | 1,167 | 1,60 | ja |
+| Deckel: dichte Neuronen tragen je Seite höchstens 1 % des Credits | hält (0 und 0) | – | ja |
+| Skala: KN unter Mittelwert-Ablation, KA unter gleichverteilter Attention | 0,0308 und 1,19 | 0,0522 und 3,19 | ja |
+
+Alle vier mit der Quelle verglichenen Werte liegen außerhalb eines Faktors 3, die Cancellation
+mit einem Überschuss über 1 von 0,167 gegen 0,60. Im Piloten hielt der Deckel
+(`pilot_cap_held`: true); im Lauf lagen 0 % der Query- und 0,44 % der Key-Neuronen über dem
+1,15-Fachen des Deckels.
+
+Die Neuronen auf den 200 Auswertungsdokumenten (`seed0/eval/A1.json` und `A1.npz`, am
+27.12.2026 auf der Maschine ausgelesen), neben der Kalibrierung der ersten Vorstufen:
+
+| | Rezept B | erste Vorstufen |
+|---|---|---|
+| Query-Neuronen, die auf keinem Token feuern | 3 564 von 4 096 | 4 080 von 4 096 |
+| Query-Neuronen aktiv je Head und Token | 1,33 | 0,057 |
+| mittlere Rate der Query-Neuronen | 0,52 % | 0,022 % |
+| Key-Neuronen, die auf keinem Token feuern | 33 von 2 048 | 585 von 2 048 |
+| Key-Neuronen aktiv je Head und Token | 12,5 | 9,65 |
+| mittlere Rate der Key-Neuronen | 4,88 % | 3,77 % |
+| starke Links mit positiver Masse (n80 definiert) | 174 516 von 244 523 | 11 942 von 244 523 |
+| n80, Median über diese Links | 25 | 28 |
+
+Mit Rezept B liegt n80 je Art des Links bei 16 (Link auf die eigene Position, 13 790 Links), 22
+(vorherige Position, 34 954) und 27 (alle anderen, 125 772), je Head zwischen 13 und 65; die
+Quantile 10, 25, 50, 75 und 90 % sind 10, 15, 25, 44 und 70.
+
+Lesart, beschreibend (geht nicht in die Auswertung ein): n80 zählt Paare aus einem Query- und
+einem Key-Neuron. Mit im Mittel 1,3 aktiven Query-Neuronen je Head und Token tragen wenige
+Query-Neuronen jeden Link. An der Menge der starken Links (Abschnitt 10: 7,5-mal so viele wie in
+der Quelle) liegt der Abstand nach diesen Zahlen nicht: Auch abseits der eigenen und der
+vorherigen Position liegt der Median bei 27, und kein Head kommt über 65. Dass die Quelle 322
+meldet, passt zu Queries, die nahe am Deckel feuern; bei 7 % von 256 Neuronen eines Heads
+feuern 18, und 18 × 18 = 324. Das ist ein Überschlag, keine Messung.
+
+Warum: Ausgang der Kalibrierung nach Abschnitt 10.
+Wirkung auf die Auswertung: Nach Abschnitt 10 startet das Hauptraster nicht ohne Eriks
+Entscheidung. Mit diesem Kalibrierungslauf bestünde die Prüfung „Kalibrierung“ nicht, und das
+Urteil wäre nach Abschnitt 7, Regel 1, „nicht entscheidbar“. Ein Hauptraster mit Rezept B ist
+nicht gestartet. Die Vorstufen laufen mit Rezept C neu (unter „Abweichungen nach dem
+Festschreiben“); für ein Hauptraster mit Rezept C zählt dessen eigener Kalibrierungslauf.
+
 ## Schicht des Hauptrasters (Abschnitt 11)
 
 Schicht 10, festgelegt vor dem Festschreiben (Abschnitt 11, `docs/charakterisierung.md`).
@@ -187,6 +277,18 @@ Charakterisierung geht nicht ins Urteil ein. Die explorativen Auswertungen nach 
 Ausgabeordner (`design.characterization`), und der abgebrochene Lauf hat diese Datei nicht
 geschrieben. Solange sie dort fehlt, fehlen diese Tabellen, und der Bericht nennt das als
 Problem (die Charakterisierung vom 25.12. liegt in `checks/charakterisierung/heads.json`).
+
+### 2026-12-27 – Charakterisierung auch mit MATH-Kernel abgebrochen
+Was: In den Vorstufen mit Rezept B brach der Lauf von `configs/pythia410m_characterize.yaml`
+nach 15 s wieder in Schicht 13 ab: relative Abweichung 5,966e-04 bei Toleranz 2e-04 (vorher
+6,251e-04), diesmal mit der Attention der Bibliothek auf dem MATH-Kernel und float32 nach IEEE
+(`characterize.exact_matmul`).
+Warum: Die Annahme im Eintrag „Charakterisierung: Attention der Bibliothek auf dem
+MATH-Kernel“, der zusammengefasste Kernel sei die Ursache, trifft damit nicht zu. Die Ursache
+ist offen.
+Wirkung auf die Auswertung: keine auf das Urteil; die Schicht des Hauptrasters (10) stand vor
+dem Festschreiben fest. Vollständig ist weiter nur die Charakterisierung auf der CPU vom
+25.12.2026.
 
 ## Entscheidungen nach Abschnitt 13
 
@@ -323,3 +425,52 @@ eigene Schicht prüft, läuft ohne diese Einstellung; sie hat auf der GPU in den
 bestanden (Schicht 10 und 12).
 Wirkung auf die Auswertung: keine auf das Urteil. Besteht der Lauf, schreibt er
 `characterize/heads.json`, und die Tabellen nach Head-Klasse (Abschnitt 9) entstehen.
+
+### 2026-12-27 – Rezept C: Pinning auch auf der Query-Seite
+Was: Jeder ReLU-Arm standardisiert jetzt auch seine Query-Voraktivierungen je Neuron, wie das
+K-Pinning es für die Keys tut (`q_pin: true` in jeder Konfiguration, die trainiert:
+`pythia410m_core`, `qwen3_calibration`, `qwen3_arm2`, `pythia410m_checkpoints`,
+`smoke_pythia70m`; in `pythia410m_characterize` ebenso, damit sein A1 dem des Hauptrasters
+gleicht, er trainiert keinen Arm). Im Training rechnet eine gepinnte Seite
+pre = (W x − μ) / √(σ² + ε) + b mit Mittel und Streuung des Batches über die Positionen ab 1, in
+Auswertung und Export mit deren gleitendem Mittel (Momentum 0,05), das in W und b eingerechnet
+wird. Die exportierten Neuronen haben also weiter die Form z = ReLU(W x + b) der Quelle; was sich
+ändert, ist allein das Training. Eine gepinnte Seite liest x ohne den festen Mittelpunkt c; die
+Zentrierung (`docs/entscheidungen.md`, Zeile „Eingabe der Query-Neuronen“) gilt damit nur noch
+für LIN, das ohne ReLU kein Pinning hat. Auf einer gepinnten Seite erreicht der
+Straight-Through-Gradient der Hinges nur die Schwelle, wie bisher bei den Keys. Rezept B
+(Träger, Lernrate der Schwellen, Abstand) bleibt, ebenso Pilotraster, Koeffizienten,
+Pilot-Regeln, Arme, Initialisierung (Schwelle beim Start am 93. Perzentil der Voraktivierungen,
+5 % in den Armen mit Deckel 5 %) und Entscheidungsregel. Die Quelle pinnt nur die Keys; das ist
+eine Abweichung von ihrem Rezept. Die geänderte Konfiguration ändert die Kennung jedes Laufs
+(`config_sha256`); die Vorstufen laufen deshalb in einem neuen Ausgabeordner.
+Warum: Die Kalibrierung mit Rezept B ist verfehlt (Eintrag unter „Kalibrierung“): n80 25 gegen
+322, und von den 4 096 Query-Neuronen feuerten 3 564 auf keinem Token der Auswertung, von den
+2 048 Key-Neuronen 33. Die Key-Seite ist gepinnt, die Query-Seite nicht; Hinge, Träger, Lernrate
+der Schwellen, Abstand und Koeffizient sind für beide Seiten gleich. Ohne Pinning hängt die Rate
+eines Query-Neurons an der Skala von W (x − c), die das Training und der Weight Decay von AdamW
+verändern; ein Neuron, das nicht mehr feuert, bekommt aus dem Trainingsziel keinen Gradienten
+und bleibt still. Mit Pinning hängt die Rate allein an der Schwelle. Dass das die Ursache ist,
+ist eine Annahme. Beobachtet ist im Piloten mit Rezept B: Die mittlere Query-Rate hing kaum am
+Koeffizienten der Hinge (bei Faktor 1 an Pythia-410m 2,8 bis 3,0 % bei Koeffizient 1 bis 1 000),
+stark am Lernraten-Faktor (6 %, 3 % und 1,2 bis 1,5 % bei Faktor 0,3, 1 und 3). Rezept C fällt
+unter Eriks Entscheidung vom 27.12.2026 (unter „Entscheidungen nach Abschnitt 13“: alle
+Anpassungen und Neukalibrierungen, die funktionieren).
+Wirkung auf die Auswertung: Abschnitt 2 der Präregistrierung beschreibt die Queries ohne
+Pinning; ab jetzt sind beide Seiten jedes ReLU-Arms gepinnt, für alle Arme gleich, LIN
+ausgenommen. Was gemessen und geprüft wird, ändert sich nicht. Vorab festgelegt, vor jedem Lauf
+mit Rezept C:
+- Rezept C ersetzt Rezept B für Pilot, Kalibrierung und Hauptraster. Es wird nicht nach
+  Ergebnissen gegen B ausgewählt; der Grund für den Wechsel ist die verfehlte Kalibrierung mit
+  B und ihre benannte Ursache.
+- Ist das Tor des Piloten mit Rezept C frei und die Kalibrierung mit Rezept C bestanden, gilt
+  Eriks Freigabe für den Weg ohne Blocker (26.12.2026): Das Hauptraster mit Rezept C startet,
+  sobald der SHA-256 von `report/calibration.json` hier steht.
+- Bleibt ein Blocker, entscheidet Erik. Ein Hauptraster mit Rezept B startet nur, wenn er es
+  ausdrücklich will; sein Urteil wäre nach Abschnitt 7, Regel 1, „nicht entscheidbar“.
+
+Prüfung vor dem Einsatz: Sondierung 8 (CPU, Pythia-410m, Schicht 10, A1 mit Faktor 1 und
+Koeffizient 10, 1 220 Schritte zu 2 Sequenzen auf 256 Trainingssequenzen, Seed 0; dieselben
+Daten, Batches und Messungen wie Lauf 7 mit Rezept B, `checks/sondierung_deckel/README.md`)
+läuft. Sie entscheidet nichts; der Pilot auf der GPU entscheidet nach Abschnitt 10. Ihr
+Ergebnis kommt hierher.

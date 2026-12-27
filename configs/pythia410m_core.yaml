@@ -97,23 +97,25 @@ data:
 # r = 0 / 1 / 2 / 4 / 8. The capacity controls K0 / K1 / K2 / K4 / K8 get the smallest number of whole
 # neurons that covers this: 1 / 2 / 3 / 5 / 9 (1089 / 2178 / 3267 / 5445 / 9801 parameters). A control
 # therefore never has fewer parameters than its path arm and less than one neuron more than needed.
+# DEVIATION (docs/nachtrag.md, 27.12.2026, recipe C): every ReLU arm also pins its query side
+# (q_pin: true), as K-pinning does for the keys; the linear control LIN has no pinning.
 arms:
-  - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
-  - {name: A3, rate_cap: 0.07, static_bias: true, role: "Arm 3: cap + static bias in q and k"}
-  - {name: A4r1, rate_cap: 0.07, static_bias: true, dense_rank: 1, role: "Arm 4: cap + bias + rank-1 path"}
-  - {name: A4r2, rate_cap: 0.07, static_bias: true, dense_rank: 2, role: "Arm 4: rank 2"}
-  - {name: A4r4, rate_cap: 0.07, static_bias: true, dense_rank: 4, role: "Arm 4: rank 4"}
-  - {name: A4r8, rate_cap: 0.07, static_bias: true, dense_rank: 8, role: "Arm 4: rank 8"}
-  - {name: K0, rate_cap: 0.07, extra_neurons: 1, role: "capacity control for Arm 3 (+1 neuron >= 64 parameters)"}
-  - {name: K1, rate_cap: 0.07, extra_neurons: 2, role: "capacity control for rank 1 (+2 neurons)"}
-  - {name: K2, rate_cap: 0.07, extra_neurons: 3, role: "capacity control for rank 2 (+3 neurons)"}
-  - {name: K4, rate_cap: 0.07, extra_neurons: 5, role: "capacity control for rank 4 (+5 neurons)"}
-  - {name: K8, rate_cap: 0.07, extra_neurons: 9, role: "capacity control for rank 8 (+9 neurons)"}
-  - {name: A1c5, rate_cap: 0.05, role: "threshold control: per-neuron cap 5 %"}
+  - {name: A1, q_pin: true, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
+  - {name: A3, q_pin: true, rate_cap: 0.07, static_bias: true, role: "Arm 3: cap + static bias in q and k"}
+  - {name: A4r1, q_pin: true, rate_cap: 0.07, static_bias: true, dense_rank: 1, role: "Arm 4: cap + bias + rank-1 path"}
+  - {name: A4r2, q_pin: true, rate_cap: 0.07, static_bias: true, dense_rank: 2, role: "Arm 4: rank 2"}
+  - {name: A4r4, q_pin: true, rate_cap: 0.07, static_bias: true, dense_rank: 4, role: "Arm 4: rank 4"}
+  - {name: A4r8, q_pin: true, rate_cap: 0.07, static_bias: true, dense_rank: 8, role: "Arm 4: rank 8"}
+  - {name: K0, q_pin: true, rate_cap: 0.07, extra_neurons: 1, role: "capacity control for Arm 3 (+1 neuron >= 64 parameters)"}
+  - {name: K1, q_pin: true, rate_cap: 0.07, extra_neurons: 2, role: "capacity control for rank 1 (+2 neurons)"}
+  - {name: K2, q_pin: true, rate_cap: 0.07, extra_neurons: 3, role: "capacity control for rank 2 (+3 neurons)"}
+  - {name: K4, q_pin: true, rate_cap: 0.07, extra_neurons: 5, role: "capacity control for rank 4 (+5 neurons)"}
+  - {name: K8, q_pin: true, rate_cap: 0.07, extra_neurons: 9, role: "capacity control for rank 8 (+9 neurons)"}
+  - {name: A1c5, q_pin: true, rate_cap: 0.05, role: "threshold control: per-neuron cap 5 %"}
   - {name: LIN, activation: identity, init: random, rate_cap: null, role: "known answer: linear refit without ReLU"}
-  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side held at Arm 1's)"}
-  - {name: A2c5, rate_cap: null, budget_from: A1c5, init_rate: 0.05, role: "threshold control: budget from the 5 % arm"}
-  - {name: A2dense, rate_cap: null, budget_from: A1, init: ica_identity, budget_ramp_frac: 0.3, role: "hysteresis control: budget arm started dense"}
+  - {name: A2, q_pin: true, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side held at Arm 1's)"}
+  - {name: A2c5, q_pin: true, rate_cap: null, budget_from: A1c5, init_rate: 0.05, role: "threshold control: budget from the 5 % arm"}
+  - {name: A2dense, q_pin: true, rate_cap: null, budget_from: A1, init: ica_identity, budget_ramp_frac: 0.3, role: "hysteresis control: budget arm started dense"}
 
 seeds: [0, 1, 2]
 

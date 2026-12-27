@@ -45,9 +45,11 @@ data:
   tag: ""
 
 # Arm 1 and Arm 2 as in configs/pythia410m_core.yaml.
+# DEVIATION (docs/nachtrag.md, 27.12.2026, recipe C): every ReLU arm also pins its query side
+# (q_pin: true), as K-pinning does for the keys; the linear control LIN has no pinning.
 arms:
-  - {name: A1, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
-  - {name: A2, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side held at Arm 1's)"}
+  - {name: A1, q_pin: true, rate_cap: 0.07, role: "Arm 1: per-neuron cap 7 % (source recipe)"}
+  - {name: A2, q_pin: true, rate_cap: null, budget_from: A1, role: "Arm 2: budget cap (mean rate per head and side held at Arm 1's)"}
 
 seeds: [0]
 
