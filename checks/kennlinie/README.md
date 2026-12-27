@@ -4,8 +4,9 @@ Die Regel aus der Präregistrierung (Abschnitte 4 bis 7) läuft hier auf erfunde
 Ergebnisdateien mit bekannter Wahrheit. So sieht man vor dem Start, wie oft sie in einer Welt
 mit Ja, Nein oder „nicht entscheidbar“ endet und wie oft ihr Urteil falsch ist. Gerechnet wird
 mit der Auswertung des Pakets (`dauerfeuer.endpoints.analyse`), unverändert. Abschnitt 14 der
-Präregistrierung fasst das Ergebnis im Absatz „Kennlinie der Regel“ zusammen. Unten steht, welche
-Tabellenzeile welche Aussage trägt.
+Präregistrierung fasst das Ergebnis im Absatz „Kennlinie der Regel“ zusammen, mit den Zahlen des
+Regelcodes, der festgeschrieben wird (`results_fest/`). Unten steht, welche Tabellenzeile welche
+Aussage trägt.
 
 | Datei | Inhalt |
 |---|---|
@@ -13,9 +14,12 @@ Tabellenzeile welche Aussage trägt.
 | `run.py` | Läufe: ein Befehl je Lauf, fortsetzbar, eine kompakte Zeile je Experiment |
 | `tables.py` | Tabellen aus den gespeicherten Zeilen, schreibt `tables.md` |
 | `compare.py` | Paarvergleich: dieselben Experimente mit zwei Codeständen, exakter McNemar-Test je Zelle |
+| `field_compare.py` | Vergleich Feld für Feld: jedes Feld jeder gepaarten Zeile außer `cv` und `sec` |
+| `rerun.sh` | alle vier Ergebnisdateien mit dem Regelcode des Repositorys neu, dann Paarvergleich mit `results/`, Tabellen und Vergleich Feld für Feld (siehe „Gegen einen späteren Codestand prüfen“) |
 | `doc_noise.py` | wie stark das armeigene Dokument-Rauschen die Seed-Mittel verschiebt (nur Daten, ohne Auswertung) |
 | `tables.md` | die Tabellen dieses Laufs: was `tables.py` aus `results/` macht (`tests/test_kennlinie.py` prüft das; nach einer Änderung von `tables.py` oder `results/` neu erzeugen) |
 | `results/*.jsonl.gz` | die gespeicherten Zeilen (gzip, eine JSON-Zeile je Experiment) |
+| `results_fest/` | dieselben Experimente mit dem Regelcode, der festgeschrieben wird (`rerun.sh`, Stand `7e6c38d`): die Zeilen, ihre Tabellen (`tables.md`), der Paarvergleich mit `results/` (`vergleich.md`, `geaendert.json`) und der Vergleich Feld für Feld (`felder.txt`, `feldunterschiede.json`); `tests/test_kennlinie.py` prüft, dass `tables.md` das ist, was `tables.py` aus diesen Zeilen macht, und dass ihr Regelcode der des Pakets ist |
 | `reference/welten3_main3.jsonl.gz` | Urteile derselben Experimente mit dem Regelcode vor der letzten Prüfrunde, nur für den Paarvergleich (nicht in den Tabellen) |
 
 ## Welten
@@ -95,6 +99,9 @@ im Kopf von `sim.py`.
   Zusammen 16 848 Experimente mit drei Seeds und 648 mit fünf (je vier Auswertungen).
 
 ## Befehle
+
+Die Befehle hier sind die für `results/`. `results_fest/` schrieb `rerun.sh` mit dem Paket des
+Repositorys (siehe „Gegen einen späteren Codestand prüfen“).
 
 Der Code der Ergebnisse ist der Regelcode von Commit `2e1c46b`, als eingefrorene Kopie außerhalb
 des Arbeitsbaums. So bleibt eine gleichzeitige Änderung im Repository außen vor. Dazu kommen
@@ -176,6 +183,11 @@ der Gegenproben. Ein Experiment mit drei Seeds braucht im Median 1,1 bis 1,6 s i
 eines mit fünf Seeds und vier Auswertungen 4,7 s (Feld `sec`). Die Tabelle 0 in `tables.md`
 zeigt dasselbe aus den `_meta`-Zeilen.
 
+`results_fest/` (`rerun.sh`, drei Prozesse, `nice -n 15`, Start 23:50 UTC am 26.12.2026, je Datei
+ein Aufruf): 22, 1, 13 und 5 Minuten für `h1_a3_a4`, `h2`, `n_a1_a2` und `seeds5`, zusammen 42
+Minuten (Tabelle 0 in `results_fest/tables.md`); Paarvergleich, Tabellen und Vergleich Feld für
+Feld danach in unter einer Minute. Auf derselben Maschine lief zugleich ein Kettentest auf der CPU.
+
 ## Codestand
 
 - Die Ergebnisse stammen vom Regelcode des Commits `2e1c46b` („Regelcode nach der dritten
@@ -233,6 +245,29 @@ zeigt dasselbe aus den `_meta`-Zeilen.
 - Python 3.12.3, numpy 2.5.5. Drei Prozesse mit je einem BLAS-Thread, `nice -n 15`, auf einer
   Maschine, auf der zugleich andere Rechnungen liefen (Last 8 bis 14). Die Dauer ist deshalb nur
   ein Anhalt.
+- `results_fest/` stammt vom Regelcode des Commits `7e6c38d` („Welle 3e: Variante Fenster bei
+  fehlenden Armen, M_L, GPU-Typen im Bericht“), dem Regelcode, der festgeschrieben wird: Die vier
+  Dateien sind in den späteren Commits bis zum Festschreiben dieselben, und
+  `tests/test_kennlinie.py` prüft, dass `cv` und die SHA-256 der Zeilen die des Pakets sind.
+  Gerechnet wurde mit dem Paket des Arbeitsbaums bei diesem Commit, Harness und Vergleich wie dort
+  (`rerun.sh` bricht sonst ab; der Commit steht in `results_fest/commit.txt`). Jede Zeile trägt
+  `cv` = `025f2bf8a2ad`; Python 3.12.3, numpy 2.5.5. SHA-256:
+
+  | Datei | SHA-256 |
+  |---|---|
+  | `endpoints.py` | `dca6d1cad5856b12aefe9b18d24fcf74d14bea12ae9b06b2ec5bef612173b780` |
+  | `verdict.py` | `487d556588246bbbab12f35b550fc6b5c4961f24fd79f4b52db4441273b4c905` |
+  | `stats.py` | `8648d934a6f2b31f534b8455f2a94468c411b67f1b9b1bd7af688fd229333248` |
+  | `gates.py` | `c53ba77138b0f3036c9ad6850c10c4a74a8b0f458808c5949f7cb651c375cffd` |
+  | `run.py` | `00001a403ec874c7a300efbb64ad0b35129e43f470e3b8a2a43f6294085e8a4a` |
+  | `sim.py` | `ccd1b7abbf791948da2ce8307c827adcf5f56b4ecc334bf083de3b6765ae2cde` |
+  | `compare.py` | `de43334dd61983f780259755f26b17411d0f9b307a4cdeb1e62666ca0eec585b` |
+  | `tables.py` | `609f0e782c2182d98534da280b7efcd2e86a5486325c48218fa238dd1bc01ee1` |
+  | `field_compare.py` | `b0ce7045524840e234ab9c04d58c4551ce9705e4875aa46d6ea18708046edf34` |
+  | `rerun.sh` | `afb708e3121885e823c0c2d381769dce921911de1a02b164d8743bfa9be47124` |
+
+  `verdict.py` ist derselbe wie bei `2e1c46b`. Die `_meta`-Zeilen tragen die ersten vier und die
+  von `run.py` und `sim.py`.
 
 ## Gegen einen späteren Codestand prüfen
 
@@ -359,6 +394,28 @@ und lässt sich in beiden Ständen mit `analyse` nachrechnen (im Stand `2e1c46b`
 `98a8d80`, siehe „Codestand“). Dasselbe geht mit den anderen Dateien
 (`h2`, `n_a1_a2`, `seeds5`; bei 5-Seed-Zeilen vergleicht `compare.py` alle vier Auswertungen).
 
+**Ergebnis mit dem Regelcode, der festgeschrieben wird.** `rerun.sh` lief mit dem Stand `7e6c38d`
+(`cv` 025f2bf8a2ad, siehe „Codestand“) über alle vier Dateien; alles liegt in `results_fest/`. Der
+Paarvergleich mit `results/` ist vollständig (17 496 Experimente, auf beiden Seiten jedes mit
+Urteil, keine Fehlerzeile; `results_fest/vergleich.md`). Er ändert genau die 39 oben genannten
+Urteile in denselben Experimenten (`results_fest/geaendert.json`): 28 mit drei Seeds und 11 der
+2 592 Auswertungen mit fünf Seeds. Feld für Feld (`results_fest/felder.txt`) unterscheiden sich 78
+der 17 496 Zeilen, 66 mit drei und 12 mit fünf Seeds. In jeder ist A2 nicht austrainiert: in den
+3-Seed-Zeilen `tr` 0, in den 18 geänderten Auswertungen der 5-Seed-Zeilen nachgerechnet mit
+`endpoints.trained_out` (A2 gegen A1, mit A2dense, im Seed-Kriterium der Auswertung). Es ändern
+sich nur die oben genannten Felder: in `c` nur E3, Kapazität und Unterraum, und nur zu „unklar“
+(E3 in 66 Zeilen, Kapazität in 63, Unterraum in 60, davon in den vier aus N5 aus „widerlegt“),
+dazu `rs`, `rk`, `ru` und `cr`, `cf` in den 28 Experimenten mit neuem Urteil und `ro` in den vier
+aus N5; in den 5-Seed-Zeilen nur `v`, `c`, `rs` und `ru` einzelner Auswertungen. Die Tabellen
+(`results_fest/tables.md`) zeigen genau die oben erwarteten Zahlen. Was die Regel nach Welle 3b
+genauer fasst (Wellen 3c bis 3e, darunter die Variante Fenster, wenn ein Pfad- oder Kontroll-Arm
+fehlt, und die Menge M_L in E1 und E4), änderte hier kein Feld; fehlende Arme kommen in der
+Simulation nicht vor.
+
+Für einen Codestand nach dem Festschreiben ist `results_fest/` der Vergleich, der zählt:
+`python checks/kennlinie/compare.py checks/kennlinie/results_fest /neues/verzeichnis` (`rerun.sh`
+vergleicht mit `results/`).
+
 ## Was die Regel ändert: nachträglich, im Lauf oder als Gegenprobe
 
 - **Nachträglich und exakt** (`tables.py`, auf den gespeicherten Zuständen): Regel 4 ohne die
@@ -441,11 +498,13 @@ und lässt sich in beiden Ständen mit `analyse` nachrechnen (im Stand `2e1c46b`
 ## Ergebnisse
 
 Alle Zahlen aus `tables.md` (Ja-Anteile mit 95-%-Intervall dort), also aus den gespeicherten
-Läufen mit dem Regelcode von `2e1c46b`. Wo der Regelcode von Welle 3b eine Zahl ändert (erwartet,
-siehe „Gegen einen späteren Codestand prüfen“), steht die neue in eckigen Klammern dahinter.
+Läufen mit dem Regelcode von `2e1c46b`. Wo der Regelcode, der festgeschrieben wird, eine andere
+Zahl gibt (`results_fest/tables.md`; vorab erwartet und genau so eingetreten, siehe „Gegen einen
+späteren Codestand prüfen“), steht sie in eckigen Klammern dahinter. Jede andere Zahl hier ist
+in beiden Ständen dieselbe.
 
-- **H1** (die Hypothese stimmt): Ja in 77 und 74 % [3b: 75 und 74 %] bei τ = 1 %, 67 und 55 %
-  [3b: 65 und 55 %] bei τ = 2 %, 20 und 7 % [3b: 19 und 7 %] bei τ = 5 % (je ohne / mit
+- **H1** (die Hypothese stimmt): Ja in 77 und 74 % [fest: 75 und 74 %] bei τ = 1 %, 67 und 55 %
+  [fest: 65 und 55 %] bei τ = 2 %, 20 und 7 % [fest: 19 und 7 %] bei τ = 5 % (je ohne / mit
   gemeinsamem Anteil), sonst „nicht entscheidbar“. Kein Nein in 3 240 Experimenten (Tabelle 2).
 - **H2** (stimmt knapp): fast immer „nicht entscheidbar“, Ja in 0 bis 5 %. Zwei falsche Nein in
   648, beide bei τ = 5 % ohne gemeinsamen Anteil: einmal E2 widerlegt (wahre Lücke 12 %, geschätzt
@@ -459,8 +518,8 @@ siehe „Gegen einen späteren Codestand prüfen“), steht die neue in eckigen 
 - **A4**: Ohne die Forderung aus Regel 4 wären 5 bis 19 % der Experimente ein Ja (nachträglich,
   exakt). Mit ihr bleibt eines: τ = 5 %, idx 242, su 0,30; dort war die Lücke mit Deckel 5 % für
   KA in jedem Seed über 10 % (0,115 / 0,102 / 0,150) und belegt (Tabelle 5).
-- **Armeigenes Dokument-Rauschen** su = 0,30: Ja in 34 und 26 % [3b: 34 und 25 %] bei τ = 1 und
-  2 % (bei su 0,05 und 0,15: 74 bis 98 % [3b: 73 bis 96 %]). Dann gehören fast immer beide Maße zu M* (93 bis 96 %), aber
+- **Armeigenes Dokument-Rauschen** su = 0,30: Ja in 34 und 26 % [fest: 34 und 25 %] bei τ = 1 und
+  2 % (bei su 0,05 und 0,15: 74 bis 98 % [fest: 73 bis 96 %]). Dann gehören fast immer beide Maße zu M* (93 bis 96 %), aber
   R_KN(8) > 0,5 ist nur in 39 bis 42 % belegt (Tabelle 6).
 - **N3** (Pfad = Kontrolle): richtiges Nein in 0 bis 5,6 % (Tabelle 7). Kapazität ist widerlegt,
   wenn für jeden gelaufenen Rang belegt ist, dass er nicht tragen kann (für jedes Maß in M*
@@ -472,19 +531,19 @@ siehe „Gegen einen späteren Codestand prüfen“), steht die neue in eckigen 
   belegt, bei su 0,05 in 42 bis 47 % (Tabelle 8b). Sie verhindert ein richtiges Nein in bis zu
   19 von 108 Experimenten einer Zelle (N2g0, τ = 5 %), bei τ = 1 bis 2 % in bis zu 8 von 108.
   „Nicht austrainiert“ tut das in bis zu 5 von 108 (N1, N6); in N5 (Unterraum falsch) über den
-  Teil „Block“ in 8 von 648, bis zu 4 von 108 je Zelle [3b: auch über den Teil „Pfad“, in 12 von
+  Teil „Block“ in 8 von 648, bis zu 4 von 108 je Zelle [fest: auch über den Teil „Pfad“, in 12 von
   648, bis zu 5 von 108 je Zelle] (Tabellen 8, 8c). In H1, A3 und A4 verhindern beide nie ein
   Nein. Insgesamt verhindert die Sperre 107 richtige Nein (N2g0 53, A1 31, N2g2 20, N2g5 3);
   mit der Alternative „Sperre nur bei L_m < 0 in jedem Seed“ (Abschnitt 13) kämen 44 davon zurück
   (N2g0 18, A1 17, N2g2 8, N2g5 1). Wo ein Nein falsch wäre, verhindert die Sperre keines, die
   Alternative macht dort also kein Nein (Tabelle 8).
 - **Unbekanntes r\*** nimmt in H1 16 von 3 240 richtigen Ja zurück (0,5 %; Tabelle 8, mit idx).
-  [3b: Dazu nimmt „nicht austrainiert“ in H1 24 von 3 240 richtigen Ja zurück (0,7 %), weil E3
+  [fest: Dazu nimmt „nicht austrainiert“ in H1 24 von 3 240 richtigen Ja zurück (0,7 %), weil E3
   und Kapazität dann nicht erfüllt sein können und r* unbekannt ist.]
 - **Drei gegen fünf Seeds** (τ = 5 %, H1, je 108 eigene Experimente mit fünf Seeds): mit
   gemeinsamem Anteil 9 → 13 % Ja nach Wortlaut (paarweise −6 / +10, p = 0,45), 23 → 56 %
-  [3b: 19 → 56 %] mit „nur Vorzeichen und gepaarter t-Test“; ohne gemeinsamen Anteil 20 → 56 %
-  [3b: 19 → 55 %] (Tabellen 9, 9b). Die 9 %
+  [fest: 19 → 56 %] mit „nur Vorzeichen und gepaarter t-Test“; ohne gemeinsamen Anteil 20 → 56 %
+  [fest: 19 → 55 %] (Tabellen 9, 9b). Die 9 %
   sind die ersten drei Seeds dieser 108 Experimente; über die 540 Experimente mit drei Seeds
   derselben Zelle sind es 7 % (Tabelle 2). Kein Nein in diesen Experimenten.
 
@@ -511,64 +570,63 @@ importiert nur `stats` und `verdict`, und `verdict.py` ist in beiden Ständen gl
 
 ## Zuordnung zu Abschnitt 14
 
-Jede Zahl des vorgeschlagenen Absatzes „Kennlinie der Regel“ und ihre Quelle in `tables.md` (für
-das Dokument-Rauschen in der Ausgabe von `doc_noise.py`):
+Jede Zahl des Absatzes „Kennlinie der Regel“ und ihre Quelle in `results_fest/tables.md`, den
+Tabellen des Regelcodes, der festgeschrieben wird (für das Dokument-Rauschen in der Ausgabe von
+`doc_noise.py`). Die Tabellen gleicher Nummer in `tables.md` (Regelcode `2e1c46b`) geben dieselben
+Zahlen, außer wo „2e1c46b:“ dabeisteht.
 
 | Aussage | Quelle |
 |---|---|
 | drei Seeds, 200 Dokumente, τ 1, 2, 5 %, gemeinsamer Anteil 0 oder 3 τ; 4 000 Ziehungen | `sim.py`, `run.py`, Tabelle 0 |
 | 540 Experimente je Zelle für H1, A3, A4; 108 für die übrigen; je 108 mit fünf Seeds | Tabelle 1, Spalte n; Tabelle 9, Spalte n |
 | Dokument-Rauschen verschiebt die Seed-Mittel: Standardabweichung bis 0,7, 1,9 und 4,3 % von KL(A1); etwa die Hälfte der Varianz wechselt von Seed zu Seed | `doc_noise.py`, Spalten τ = 0: größter Wert je su (KN 0,65 / 1,88 / 4,32); (je Seed / gesamt)² liegt bei 0,45 bis 0,55 |
-| H1: Ja in 55 bis 77 % bei τ = 1 bis 2 % | Tabelle 2, Zeilen 1 % und 2 % (77,2 / 74,3 / 66,7 / 54,8) |
-| H1: Ja in 7 bis 20 % bei τ = 5 % | Tabelle 2, Zeilen 5 % (19,6 / 7,4) |
+| H1: Ja in 55 bis 75 % bei τ = 1 bis 2 % | Tabelle 2, Zeilen 1 % und 2 % (75,4 / 73,7 / 64,8 / 54,8; 2e1c46b: 77,2 / 74,3 / 66,7 / 54,8) |
+| H1: Ja in 7 bis 19 % bei τ = 5 % | Tabelle 2, Zeilen 5 % (19,4 / 7,4; 2e1c46b: 19,6 / 7,4) |
 | H1: kein Nein | Tabelle 2, Spalte Nein |
 | H2: Ja in 0 bis 5 %; 2 falsche Nein von 648, beide τ = 5 % | Tabelle 1, Zeilen H2 (Nein 1,9 % = 2/108 bei 5 %, ohne) |
 | kein Ja in Welten mit falscher Bedingung | Tabelle 3, N1 bis A2 (je 0/648) |
 | A3: 0 bis 2 % Ja | Tabelle 4, Spalte „Ja % (3 Seeds)“ (0,0 bis 1,9) |
 | A3 mit fünf Seeds: 6 % und 5 %; erste drei Seeds 1 %; VZ+t 6 und 14 % | Tabelle 9, Zeilen A3 |
-| A4 ohne die Forderung aus Regel 4: 5 bis 19 % | Tabelle 5, Spalte „ohne die Forderung“ (5,2 bis 19,3) |
+| A4 ohne die Forderung aus Regel 4: 5 bis 19 % | Tabelle 5, Spalte „ohne die Forderung“ (5,0 bis 19,1; 2e1c46b: 5,2 bis 19,3) |
 | A4 mit ihr: 1 von 3 240; Lücke mit Deckel 5 % für ein Maß in jedem Seed über 10 % | Tabelle 3, Zeile A4; Tabelle 5, Liste der Ja-Fälle |
-| su 0,3: Ja 26 bis 34 % (τ 1 bis 2 %); sonst 74 bis 98 % | Tabelle 6, Spalten su 0,30 und su 0,05/0,15 |
+| su 0,3: Ja 25 bis 34 % (τ 1 bis 2 %); sonst 73 bis 96 % | Tabelle 6, Spalten su 0,30 und su 0,05/0,15 (33,6 / 25,3; 96,4 / 93,6 / 81,1 / 73,1; 2e1c46b: 26 bis 34 und 74 bis 98) |
 | das verrauschtere Maß besteht den Rückgewinn selten | Tabelle 6, Spalten M* = {KA, KN} und R_KN(8) |
 | N3: richtiges Nein in 0 bis 6 % | Tabelle 7, Spalte Nein (0,0 bis 5,6) |
 | dafür: jeder gelaufene Rang „kann nicht tragen“ und kein Vorsprung ab der halben Lücke in einem Seed | Präregistrierung, Abschnitt 5, Kapazität „widerlegt“; `endpoints.py` (`capa = FAIL`) |
 | das Erste in 0 bis 6 % der Fälle mit belegter Lücke, das Zweite bei τ 1 bis 2 % in 82 bis 94 %, bei τ 5 % in 22 bis 38 % | Tabelle 7, die letzten zwei Spalten (5/108, 6/108, 2/108, 4/108, 0/100, 3/96; 96, 101, 89, 97 von 108, 38/100, 21/96) |
 | L_m < 0 belegt bei wahrer Lücke 0, τ = 5 %: 19 bis 23 %, bei kleinem Dokument-Rauschen 42 bis 47 % | Tabelle 8b, Zeilen N1 und N2g0 bei 5 % |
 | Sperre: bis 19 von 108 je Zelle; bei τ 1 bis 2 % bis 8 von 108 | Tabelle 8c, N2g0 (19 bei 5 %; 8 bei 2 %, ohne) |
-| „nicht austrainiert“: bis 5 von 108 | Tabelle 8c, N1 und N6 bei 1 %, ohne (N5 höchstens 4: 5 %, ohne) |
-| beide machen kein Urteil falsch | Tabelle 8, H1 bis A4: 0; sie nehmen nur Widerlegungen zurück |
+| „nicht austrainiert“: bis 5 von 108 | Tabelle 8c, N1 und N6 bei 1 %, ohne, N5 bei 5 %, ohne (2e1c46b: N5 höchstens 4) |
+| beide machen kein Urteil falsch | Tabelle 8, H1 bis A4: 0 in den Spalten „verhindert ein Nein“; sie nehmen nur Widerlegungen und Erfüllungen zurück |
 | r* unbekannt: 16 von 3 240 richtigen Ja (0,5 %) | Tabelle 8, Zeile H1, und die Liste darunter |
-| Seeds, τ = 5 %, mit gemeinsamem Anteil: 9 / 13 %, VZ+t 23 / 56 %; Unterschied 9 → 13 nicht belegt | Tabelle 9, Zeile H1, 3 τ; Tabelle 9b (p = 0,45) |
+| ein nicht austrainiertes A2 nimmt weitere 24 von 3 240 richtigen Ja zurück (0,7 %), zusammen 40 (1,2 %) | Tabelle 8, Zeile H1, Spalte „„nicht austrainiert“ verhindert ein Ja“, und die Liste darunter (2e1c46b: 0). Die 24 und die 16 sind verschiedene Experimente: Die 24 haben `cf.rstar` „ne“, die 16 `cf.train` „ne“ |
+| Seeds, τ = 5 %, mit gemeinsamem Anteil: 9 / 13 %, VZ+t 19 / 56 %; Unterschied 9 → 13 nicht belegt | Tabelle 9, Zeile H1, 3 τ; Tabelle 9b (p = 0,45) (2e1c46b: VZ+t 23 / 56) |
 | über alle 540 Experimente mit drei Seeds: 7 % | Tabelle 2, τ 5 %, 3 τ (40/540) |
-| ohne gemeinsamen Anteil: 20 / 56 % | Tabelle 9, Zeile H1, ohne |
+| ohne gemeinsamen Anteil: 19 / 55 % | Tabelle 9, Zeile H1, ohne (2e1c46b: 20 / 56) |
 | Klausel (2) enthält den gemeinsamen Anteil | `stats.seed_criterion` (Klausel 2: Streuung innerhalb der Reihen) |
+| zuerst mit `2e1c46b`; der Vergleich ist vollständig und ändert 39 Urteile (drei Seeds: 24 richtige Ja in H1, 4 richtige Nein in N5; fünf Seeds: 10 richtige Ja und ein falsches in A3, in 11 von 2 592 Auswertungen), sonst nur E3, Kapazität, Unterraum und r* in Experimenten mit nicht austrainiertem A2 | `results_fest/vergleich.md`, `results_fest/geaendert.json`, `results_fest/felder.txt`; „Gegen einen späteren Codestand prüfen“, letzter Absatz |
 
-Mit dem Regelcode von Welle 3b ändern sich davon (erwartet, siehe „Gegen einen späteren Codestand
-prüfen“): H1 bei τ = 1 bis 2 % Ja in 55 bis 75 % (75,4 / 73,7 / 64,8 / 54,8), bei τ = 5 % in 7
-bis 19 % (19,4 / 7,4); su 0,3: Ja 25 bis 34 %, sonst 73 bis 96 %; „nicht austrainiert“ bis 5 von
-108 auch in N5 (τ 5 %, ohne), und es nimmt in H1 24 von 3 240 richtigen Ja zurück (Tabelle 8,
-Spalte „„nicht austrainiert“ verhindert ein Ja“), was der Absatz dann nennen sollte; Seeds mit
-gemeinsamem Anteil, „nur Vorzeichen und gepaarter t-Test“: 19 / 56 %; ohne gemeinsamen Anteil
-19 / 55 %. „Beide machen kein Urteil falsch“ bleibt: Sie nehmen nur Widerlegungen und
-Erfüllungen zurück.
+Diese Änderungen hatte „Gegen einen späteren Codestand prüfen“ vorab genannt; sie traten genau so
+ein. „Beide machen kein Urteil falsch“ gilt weiter: Sie nehmen nur Widerlegungen und Erfüllungen
+zurück.
 
 ## Andere Stellen mit Zahlen dieser Simulation
 
 Auch die Abschnitte 6 und 13 der Präregistrierung und Abschnitt 9 der Entscheidungen nennen
-Zahlen dieser Simulation. Commit `cc2acf7` (05:11 UTC) hat sie auf die neuen Zahlen gebracht.
-Die Zahl der Zeile Sperre in Abschnitt 13 zählt `tables.py` seit Welle 3b aus den gespeicherten
-Werten je Seed (Tabelle 8). Zahlen, die der Regelcode von Welle 3b ändert (erwartet, siehe „Gegen
-einen späteren Codestand prüfen“), stehen in eckigen Klammern dahinter. Ihre Quellen:
+Zahlen dieser Simulation, und zwar die des Regelcodes, der festgeschrieben wird
+(`results_fest/tables.md`). Die Zahl der Zeile Sperre in Abschnitt 13 zählt `tables.py` seit Welle
+3b aus den gespeicherten Werten je Seed (Tabelle 8). Wo `tables.md` (Regelcode `2e1c46b`) eine
+andere Zahl hat, steht sie dahinter („2e1c46b:“). Ihre Quellen:
 
 | Stelle | Zahl | Quelle |
 |---|---|---|
-| Präregistrierung, Abschnitt 6, Varianten (Deckel 5 %) | ohne die Forderung 5 bis 19 % Ja | Tabelle 5 |
+| Präregistrierung, Abschnitt 6, Varianten (Deckel 5 %) | ohne die Forderung 5 bis 19 % Ja | Tabelle 5 (5,0 bis 19,1; 2e1c46b: 5,2 bis 19,3) |
 | Präregistrierung, Abschnitt 6 (1 von 3 240) | mit der Forderung Ja in 1 von 3 240 | Tabelle 3, Zeile A4; Tabelle 5, Liste der Ja-Fälle (τ = 5 %, idx 242) |
 | Präregistrierung, Abschnitt 13, Zeile Sperre | „nur bei L_m < 0 in jedem Seed“ gab 44 der 107 richtigen Nein zurück, die die Sperre verhinderte; kein Urteil wurde falsch | 44 der 107: Tabelle 8, Spalten „Sperre … verhindert ein Nein“ und „davon zurück, wenn L_m < 0 in jedem Seed gelten muss“ und der Satz darunter (N2g0 18 von 53, N2g2 8 von 20, N2g5 1 von 3, A1 17 von 31). Kein Urteil wurde falsch: In H1, H2, A2, A3 und A4 verhinderte die Sperre der Hauptanalyse kein Nein (Tabelle 8), und der Schalter selbst (`negative_gap_lock: jeder_seed`, mit den Varianten) änderte dort auf 317 Experimenten kein Urteil und gab sonst nur die 44 Nein („Was die Regel ändert“, letzter Punkt) |
-| Präregistrierung, Abschnitt 13, Zeile Seeds | A3, τ = 5 %, fünf Seeds: 6 und 5 %, die ersten drei Seeds 1 %; H1: 20 → 56 [3b: 19 → 55] und 9 → 13 % | Tabelle 9, Zeilen A3 und H1 |
-| Präregistrierung, Abschnitt 13, Zeile Seed-Kriterium | H1, 3 τ: 56 statt 13 % (fünf Seeds), 23 [3b: 19] statt 9 % (drei); A3, 3 τ, fünf Seeds: 5 → 14 % | Tabelle 9, Zeilen H1 und A3, 3 τ |
-| Entscheidungen, Abschnitt 9, Deckel 5 % | 5 bis 19 %; mit der Forderung 1 von 3 240; H1 unverändert | Tabelle 5; Tabelle 3, A4; H1 mit und ohne die Forderung je Zelle gleich (417, 401, 360, 296, 106, 40 von 540 [3b: 407, 398, 350, 296, 105, 40]) |
-| Entscheidungen, Abschnitt 9, Seed-Kriterium nach Wortlaut | 9 / 13 %, ohne gemeinsamen Anteil 20 / 56 % [3b: 19 / 55 %] | Tabelle 9, Zeilen H1 |
+| Präregistrierung, Abschnitt 13, Zeile Seeds | A3, τ = 5 %, fünf Seeds: 6 und 5 %, die ersten drei Seeds 1 %; H1: 19 → 55 (2e1c46b: 20 → 56) und 9 → 13 % | Tabelle 9, Zeilen A3 und H1 |
+| Präregistrierung, Abschnitt 13, Zeile Seed-Kriterium | H1, 3 τ: 56 statt 13 % (fünf Seeds), 19 (2e1c46b: 23) statt 9 % (drei); A3, 3 τ, fünf Seeds: 5 → 14 % | Tabelle 9, Zeilen H1 und A3, 3 τ |
+| Entscheidungen, Abschnitt 9, Deckel 5 % | 5 bis 19 %; mit der Forderung 1 von 3 240; H1 unverändert | Tabelle 5; Tabelle 3, A4; H1 mit und ohne die Forderung je Zelle gleich (407, 398, 350, 296, 105, 40 von 540; 2e1c46b: 417, 401, 360, 296, 106, 40; gezählt mit `tables.decide_rows`) |
+| Entscheidungen, Abschnitt 9, Seed-Kriterium nach Wortlaut | 9 / 13 %, ohne gemeinsamen Anteil 19 / 55 % (2e1c46b: 20 / 56 %) | Tabelle 9, Zeilen H1 |
 
 ## Grenzen
 

@@ -1,6 +1,6 @@
 # Präregistrierung: Was steckt im Dauerfeuer?
 
-Stand: 26.12.2026. Diese Datei wird vor dem Hauptraster festgeschrieben. Ihr SHA-256 steht
+Stand: 27.12.2026. Diese Datei wird vor dem Hauptraster festgeschrieben. Ihr SHA-256 steht
 in `docs/praeregistrierung.sha256`, zusammen mit den SHA-256 von `docs/entscheidungen.md`,
 `configs/pythia410m_core.yaml` (Hauptraster und Pilot, Abschnitt `pilot`),
 `configs/qwen3_calibration.yaml` und `configs/pythia410m_characterize.yaml` und mit dem
@@ -1045,8 +1045,8 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
 
 | Punkt | Vorgabe | Alternative |
 |---|---|---|
-| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 6 % ohne und 5 % mit gemeinsamem Anteil der Arme eines Seeds; dieselben Experimente mit ihren ersten drei Seeds: 1 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. Bei wahrer Hypothese stieg die Ja-Rate bei τ = 5 % mit fünf Seeds von 20 auf 56 % ohne und von 9 auf 13 % mit gemeinsamem Anteil (Abschnitt 14). |
-| Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test (`seed_criterion: vorzeichen_t`), überall, wo das Seed-Kriterium gilt. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken: Bei einer Seed-Streuung von 5 % von KL(A1) mit gemeinsamem Anteil kam die Simulation bei wahrer Hypothese mit fünf Seeds auf 56 statt 13 % Ja, mit drei Seeds auf 23 statt 9 %. Fällt A2 in einem von fünf Seeds aus, steigt das Risiko eines falschen Ja dafür von 5 auf 14 % (Abschnitt 14). |
+| Seeds | 3 (0, 1, 2) | 5 (0 bis 4). Das Seed-Kriterium erkennt einen Unterschied von drei Seed-Standardabweichungen dann in etwa 90 % statt 51 % der Fälle. Fünf Seeds erhöhen das Risiko eines falschen Ja, wenn A2 in einem Seed ausfällt (Simulation, τ = 5 %: 6 % ohne und 5 % mit gemeinsamem Anteil der Arme eines Seeds; dieselben Experimente mit ihren ersten drei Seeds: 1 %); dagegen hilft nur eine zusätzliche, nicht vorab geprüfte Sperre für Ausreißer-Seeds. Bei wahrer Hypothese stieg die Ja-Rate bei τ = 5 % mit fünf Seeds von 19 auf 55 % ohne und von 9 auf 13 % mit gemeinsamem Anteil (Abschnitt 14). |
+| Seed-Kriterium | Wortlaut des Auftrags plus Vorzeichen und gepaarter t-Test | nur Vorzeichen und gepaarter t-Test (`seed_criterion: vorzeichen_t`), überall, wo das Seed-Kriterium gilt. Empfindlicher, wenn die Seeds sich stark unterscheiden und die Arme eines Seeds gemeinsam schwanken: Bei einer Seed-Streuung von 5 % von KL(A1) mit gemeinsamem Anteil kam die Simulation bei wahrer Hypothese mit fünf Seeds auf 56 statt 13 % Ja, mit drei Seeds auf 19 statt 9 %. Fällt A2 in einem von fünf Seeds aus, steigt das Risiko eines falschen Ja dafür von 5 auf 14 % (Abschnitt 14). |
 | Kleinster relevanter Effekt | Eine belegte Lücke unter 10 % ist ein Nein. | Wortlaut (`sesoi: wortlaut`): Jede Lücke über dem Seed-Rauschen zählt. In E2 und Kapazität entfällt dann „≥ 0,10“ in der Zeile „erfüllt“, und „widerlegt“ verlangt zusätzlich, dass die Zeile „erfüllt“ nicht gilt. |
 | Nachbarn ohne Vergleich | Ist die Spezifität nicht prüfbar, ist E4 nicht erfüllt. | Blöcke ohne Vergleichsmenge bleiben außen vor (`uncovered_blocks: vorbehalt`): Bedingung (c) unter Nachbarn entfällt, fehlende Angaben machen die Spezifität weiter unprüfbar. Der größte Anteil solcher Blöcke am dichten Credit und am Schaden S_KA(nichts) über die Seeds mit Block steht als Vorbehalt neben dem Urteil. |
 | Block und Pfad | F zwischen Block und Pfad ist ein Vorbehalt. | Teil der Bedingung (`block_path: bedingung`): Unterraum ist nur erfüllt, wenn F zwischen dem Block und dem Pfad des Arms mit Rang r* in jedem Seed mit Block als Punktschätzung bei mindestens 0,5 liegt; sonst, und wenn r* unbekannt ist, ist Unterraum unklar. Der Vorbehalt bleibt. |
@@ -1136,7 +1136,8 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
 - „Paar oder Gleichlauf“ ist eine Lesart der Vorgabe (Auslöser = Token an der
   Key-Position).
 - **Kennlinie der Regel.** Die ganze Auswertung lief vorab auf erfundenen Ergebnisdateien
-  mit bekannter Wahrheit, mit dem Regelcode von Commit `2e1c46b`: drei Seeds, 200 Dokumente,
+  mit bekannter Wahrheit, mit dem Regelcode, der festgeschrieben wird (Stand von Commit
+  `7e6c38d`; zuerst mit dem von `2e1c46b`, siehe den letzten Punkt): drei Seeds, 200 Dokumente,
   lognormales Dokument-Rauschen, eine Seed-Streuung τ von 1, 2 oder 5 % von KL(A1) je Arm, mit
   und ohne einen gemeinsamen Anteil der Arme eines Seeds (3 τ), 540 Experimente je Zelle für
   die Welten H1, A3 und A4, 108 für die übrigen, dazu je 108 Experimente mit fünf Seeds für H1,
@@ -1144,8 +1145,8 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
   Dokument-Rauschen (log-Standardabweichung 0,05, 0,15 oder 0,3) verschiebt die Seed-Mittel
   eines Arms zusätzlich, mit einer Standardabweichung von bis zu 0,7, 1,9 und 4,3 % von KL(A1);
   etwa die Hälfte der Varianz davon wechselt von Seed zu Seed. Stimmt die Hypothese (Lücke
-  25 %, Rückgewinn bis 90 %, Kontrolle bis 8 %), endet die Regel in 55 bis 77 % der Fälle mit
-  Ja bei τ = 1 bis 2 % und in 7 bis 20 % bei τ = 5 %, sonst mit „nicht entscheidbar“; ein Nein
+  25 %, Rückgewinn bis 90 %, Kontrolle bis 8 %), endet die Regel in 55 bis 75 % der Fälle mit
+  Ja bei τ = 1 bis 2 % und in 7 bis 19 % bei τ = 5 %, sonst mit „nicht entscheidbar“; ein Nein
   kam dort nicht vor. Stimmt sie nur knapp (Lücke 12 %, Rückgewinn bis 65 %, Kontrolle 10 %),
   endet die Regel fast immer mit „nicht entscheidbar“: Ja in 0 bis 5 %, ein falsches Nein in 2
   von 648 Fällen (beide bei τ = 5 %; Lücke und Rückgewinn liegen dort nahe an den Schwellen
@@ -1161,7 +1162,7 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
 
   Weitere Eigenschaften:
   - Bei starkem armeigenem Dokument-Rauschen (log-Standardabweichung 0,3) fällt die Ja-Rate
-    bei wahrer Hypothese auf 26 bis 34 % (τ = 1 bis 2 %; bei 0,05 und 0,15: 74 bis 98 %):
+    bei wahrer Hypothese auf 25 bis 34 % (τ = 1 bis 2 %; bei 0,05 und 0,15: 73 bis 96 %):
     Jedes Maß, dessen Lücke belegt ist, muss auch alle späteren Tests bestehen, und das
     verrauschtere Maß besteht den Rückgewinn dann selten.
   - Bringen Pfad und Kontrolle gleich viel, endet die Regel in 0 bis 6 % der Fälle mit dem
@@ -1181,23 +1182,35 @@ nach `dauerfeuer bench` an; eine Kürzung steht in der Konfiguration (Abschnitt 
     Abschnitt 13 eine Alternative.
   - Gilt ein Pfad- oder Kontroll-Arm eines kleineren Rangs zufällig als nicht austrainiert,
     ist r* unbekannt und der Teil „Pfad“ der Bedingung Unterraum unklar. Das nahm bei wahrer
-    Hypothese in 16 von 3 240 Fällen (0,5 %) ein richtiges Ja zurück.
+    Hypothese in 16 von 3 240 Fällen (0,5 %) ein richtiges Ja zurück. Gilt A2 zufällig als
+    nicht austrainiert, können E3 und Kapazität nicht erfüllt sein, und r* ist unbekannt
+    (Abschnitt 4); das nahm in weiteren 24 Fällen (0,7 %) ein richtiges Ja zurück, zusammen
+    in 40 von 3 240 (1,2 %).
   - Unter dem Seed-Kriterium nach Wortlaut helfen mehr Seeds kaum, wenn die Arme eines
     Seeds gemeinsam schwanken: Klausel (2) vergleicht die mittlere Differenz mit der
     Streuung innerhalb der Reihen, und diese enthält den gemeinsamen Anteil, der sich in
     der Differenz aufhebt. Bei τ = 5 % mit gemeinsamem Anteil endeten 108 Experimente mit
     fünf Seeds in 9 % der Fälle mit Ja, wenn nur ihre ersten drei Seeds zählten (über alle
     540 Experimente mit drei Seeds: 7 %), und in 13 % mit allen fünf; der Unterschied ist
-    nicht belegt. Mit „nur Vorzeichen und gepaarter t-Test“ waren es 23 und 56 %. Ohne
-    gemeinsamen Anteil helfen fünf Seeds auch nach Wortlaut (20 und 56 %).
-  - Die Kennlinie beschreibt den Regelcode von `2e1c46b`. Ein gepaarter Vergleich derselben
-    Experimente mit dem Regelcode, der festgeschrieben wird (`checks/kennlinie/rerun.sh`),
-    zeigt, ob dieser auf den simulierten Welten dieselben Urteile gibt. Er ist eine
-    Regressions- und Formatprüfung: Was die Regel nach `2e1c46b` genauer fasst (Nachbarn über
-    gedeckte Heads, der Schaden von Blöcken ohne Vergleichsmenge, Credit über Links mit
-    positiver Masse, geplante Kürzungen, die Rauschschwelle der dichten Seite in E4, ein Seed,
-    dessen starke Links nicht die der Baselines sind), lösen die simulierten Bündel nicht aus;
-    diese Teile prüfen nur die Szenario-Tests in `tests/`. Vorbehalte stehen nicht in den
-    Zeilen der Simulation und werden nicht verglichen.
+    nicht belegt. Mit „nur Vorzeichen und gepaarter t-Test“ waren es 19 und 56 %. Ohne
+    gemeinsamen Anteil helfen fünf Seeds auch nach Wortlaut (19 und 55 %).
+  - Die Kennlinie lief zuerst mit dem Regelcode von `2e1c46b`, dann mit dem, der
+    festgeschrieben wird (`checks/kennlinie/rerun.sh`); die Zahlen oben sind die des zweiten
+    Laufs. Der gepaarte Vergleich ist vollständig (17 496 Experimente) und ändert 39 Urteile,
+    alle vorab benannt und aus einem Grund: Ist A2 nicht austrainiert, können E3 und Kapazität
+    nicht erfüllt sein, und r* ist unbekannt (Abschnitt 4), was der Regelcode von `2e1c46b`
+    noch nicht kannte. Mit drei Seeds wurden so 24 richtige Ja (Hypothese wahr) und 4 richtige
+    Nein (Unterraum falsch, über den Teil „Pfad“ widerlegt) zu „nicht entscheidbar“, mit fünf
+    Seeds 10 richtige Ja und ein falsches in 11 von 2 592 Auswertungen. Sonst änderten sich in
+    den Zeilen nur E3, Kapazität und Unterraum (zu „unklar“), r* und was daran hängt, und nur
+    in Experimenten mit nicht austrainiertem A2. Der Vergleich ist eine Regressions- und
+    Formatprüfung: Was die
+    Regel nach `2e1c46b` sonst genauer fasst (Nachbarn über gedeckte Heads, der Schaden von
+    Blöcken ohne Vergleichsmenge, Credit über Links mit positiver Masse, geplante Kürzungen,
+    die Rauschschwelle der dichten Seite in E4, ein Seed, dessen starke Links nicht die der
+    Baselines sind, die Variante Fenster bei fehlenden Pfad- oder Kontroll-Armen), lösen die
+    simulierten Bündel nicht aus; diese Teile prüfen nur die Szenario-Tests in `tests/`. M_L
+    in E1 und E4 änderte in der Simulation nichts. Vorbehalte stehen nicht in den Zeilen der
+    Simulation und werden nicht verglichen.
 
   Die Simulation, ihre Befehle und Tabellen liegen in `checks/kennlinie/`.

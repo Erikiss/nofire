@@ -411,7 +411,9 @@ nicht im Repo.
     den ein Pfad zurückholt, damit nur größer. Aus demselben Grund kann E3 oder die
     Kapazität nicht erfüllt sein, solange A2 nicht austrainiert ist oder das unbekannt ist:
     Ein Erfüllen wird dann unklar, und r* ist unbekannt. Ein Ja wird so nicht leichter,
-    weil A2 zu langsam trainiert.
+    weil A2 zu langsam trainiert. Der Preis: In der Kennlinie nahm das bei wahrer Hypothese
+    24 von 3 240 richtigen Ja zurück (0,7 %), in denen A2 zufällig als nicht austrainiert galt
+    (Präregistrierung, Abschnitt 14).
   - **r* [Entscheidung]**: Der kleinste tragende Rang steht nur fest, wenn jeder kleinere
     Rang gelaufen ist oder geplant gekürzt wurde. Sonst verschob ein fehlender Arm r* still
     auf einen größeren Rang, und der Unterraum verglich einen anderen Pfad.
@@ -437,7 +439,7 @@ nicht im Repo.
     Klausel (2) bei gemeinsam schwankenden Armen eines Seeds mit mehr Seeds kaum besser
     wird (bei wahrer Hypothese und τ = 5 %, in denselben Experimenten: Ja in 9 % mit drei
     und 13 % mit fünf Seeds;
-    ohne gemeinsamen Anteil 20 und 56 %; Präregistrierung, Abschnitt 14). Sie ist der Wortlaut des Auftrags; die
+    ohne gemeinsamen Anteil 19 und 55 %; Präregistrierung, Abschnitt 14). Sie ist der Wortlaut des Auftrags; die
     Alternative steht in Abschnitt 13 zur Wahl.
 
 ## 10. Abweichungen vom Auftrag

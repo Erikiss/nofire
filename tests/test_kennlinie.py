@@ -19,6 +19,8 @@
 - ``tables.py`` counts, from the stored per-seed values, the experiments in which the alternative
   "Sperre nur bei L_m < 0 in jedem Seed" of section 13 gives back a Nein that the lock prevented,
   and says so in words also without 3-seed rows; ``tables.md`` is what it makes of ``results/``.
+- ``results_fest/`` holds the rows of the rule code that is frozen (``rerun.sh``), its
+  ``tables.md`` is what ``tables.py`` makes of them, and its rule code is the package's.
 - ``compare.py`` names every experiment that both sides asked for and that lacks a verdict on a
   side, and ends with status 1 then.
 """
@@ -760,3 +762,31 @@ def test_the_stored_tables_are_those_of_the_stored_rows():
     first = next((i for i, (a, b) in enumerate(zip(stored, made)) if a != b), min(len(stored), len(made)))
     assert stored == made, (f"tables.md differs from what tables.py makes of results/ from line {first + 1} "
                             f"on; run python checks/kennlinie/tables.py")
+
+
+def test_the_tables_of_the_frozen_rule_code_are_those_of_its_rows():
+    """``results_fest/`` is what ``rerun.sh`` wrote with the rule code that is frozen (README, "Gegen
+    einen späteren Codestand prüfen"), and section 14 of the preregistration cites its tables:
+    ``results_fest/tables.md`` is what ``tables.py`` makes of the rows there."""
+    made = tables.build([str(KL / "results_fest")]).splitlines()
+    stored = (KL / "results_fest" / "tables.md").read_text(encoding="utf-8").splitlines()
+    first = next((i for i, (a, b) in enumerate(zip(stored, made)) if a != b), min(len(stored), len(made)))
+    assert stored == made, (f"results_fest/tables.md differs from what tables.py makes of results_fest/ from "
+                            f"line {first + 1} on; run python checks/kennlinie/tables.py "
+                            f"checks/kennlinie/results_fest --out checks/kennlinie/results_fest/tables.md")
+
+
+def test_the_rows_of_results_fest_are_those_of_the_rule_code_of_the_package():
+    """Section 14 gives the operating characteristic of the rule code that is frozen.  Every row of
+    ``results_fest/`` carries the ``cv`` of the four rule files of the package, and every start row
+    their SHA-256.  After a change of a rule file the numbers there no longer describe the rule: run
+    ``checks/kennlinie/rerun.sh`` with the new code, replace ``results_fest/`` and, once the
+    preregistration is frozen, name the change in the Nachtrag."""
+    cv = run.code_version(str(ROOT / "dauerfeuer"))
+    got = tables.load([str(KL / "results_fest")])
+    assert len(got["rows"]) == 17496 and not got["errors"] and not got["conflicts"]
+    assert {r["cv"] for r in got["rows"].values()} == {cv["cv"]}, (
+        "the rule code of the package is not the one of results_fest/; run checks/kennlinie/rerun.sh")
+    starts = [m for _, m in got["meta"] if m.get("event") == "start"]
+    assert len(starts) == 4
+    assert all(m["cv"] == cv["cv"] and m["sha256"] == cv["sha256"] for m in starts)
