@@ -388,4 +388,78 @@ Trainingssequenzen kommt etwa zehnmal vor.
 
 Gelaufen gegen den Paketstand mit den Prüfsummen aus `sondierung5_inputs.sha256`; er rechnet wie
 der Commit, der Rezept B einführt (verschieden sind nur Kommentare und `characterize.py`, das der
-Lauf nicht benutzt). Ergebnis: steht aus, der Lauf läuft seit dem 27.12.2026.
+Lauf nicht benutzt).
+
+### Ergebnis von Lauf 5: keine Messung am Ende
+
+Der Lauf wurde am 27.12.2026 gegen 15:46 UTC nach Schritt 1 050 abgebrochen. Der Speicher des
+Containers reichte nicht, weil Lauf 6 zur selben Zeit seine Schlussmessung machte; der Kernel hat
+beide Prozesse beendet (cgroup out of memory). Die Messung am Ende, auf die sich die Kriterien
+beziehen, fehlt also. Lauf 7 wiederholt Faktor 1. Was bis dahin gemessen ist
+(`sondierung5_L10.jsonl`, je 50 Schritte auf den ersten 16 Sequenzen des zurückgehaltenen Stroms),
+nach Schritt 1 050:
+
+| Faktor | Query: Mittel | über 8,05 % | unter 1 % | dicht | Key: Mittel | über 8,05 % | dicht |
+|---|---|---|---|---|---|---|---|
+| 0,3 | 4,85 % | 16,9 % | 10,4 % | 12 | 4,04 % | 2,15 % | 0 |
+| 1 | 2,23 % | 1,71 % | 38,5 % | 0 | 3,64 % | 1,12 % | 0 |
+| 3 | 0,78 % | 0,15 % | 73,8 % | 0 | 3,31 % | 0,49 % | 0 |
+
+Die Query-Seite verstummt mit Rezept B schon bei Faktor 1, und das nimmt im Lauf zu: Bei Faktor 1
+lag der Anteil der Query-Neuronen unter 1 % nach 100 Schritten bei 14,6 %, nach 500 bei 27,4 %,
+nach 1 050 bei 38,5 %.
+
+## Lauf 6: Rezept B′, der Träger auf der Query-Seite über die Voraktivierung
+
+Anlass: Nach 150 Schritten von Lauf 5 feuerten bei Faktor 1 schon 19 % der Query-Neuronen unter
+1 %, bei Faktor 3 40 %. In Lauf 3 war A1 mit dem Träger über die Voraktivierung und zehnfacher
+Lernrate von Schwellen und Verstärkungen (`lr_vec`) nicht verstummt. Rezept B′ ist Rezept B mit dem alten Träger
+(`train.hinge_carrier: preact`): Auf der Query-Seite erreicht der Gradient der Hinge wieder
+Schwelle und Encoder-Zeilen; auf der Key-Seite trägt wie in B die Schwelle allein, weil dort die
+Standardisierung den Anteil der Gewichte entfernt. Lernrate der Schwellen und Abstand wie in B.
+`cap_probe6.py` ist `cap_probe5.py` mit den Faktoren 1 und 3 (Koeffizient 10); die Konfiguration
+des Laufs weicht von der festgeschriebenen nur in dieser Zeile ab. Daten, Batches, Seed und
+Messung wie in Lauf 5, Prüfsummen in `sondierung6_inputs.sha256`.
+
+Kriterien und Folgen, festgelegt vor dem Lauf, zusammen mit Lauf 5 bei Faktor 1. Es zählt die
+Messung am Ende.
+
+- Hält Regel 1 bei Faktor 1 in beiden Rezepten, geht das Rezept mit dem kleineren Treue-Fehler auf
+  dem zurückgehaltenen Strom auf die GPU, dem Kriterium, nach dem der Pilot wählt.
+- Hält sie in einem, geht dieses.
+- Hält sie in keinem, geht keines so auf die GPU.
+- Verstummen wie in Lauf 5 wird berichtet und hat keine Folge.
+
+### Ergebnis von Lauf 6: keine Messung am Ende
+
+Der Lauf erreichte Schritt 1 220 und wurde in der Schlussmessung aus demselben Grund beendet wie
+Lauf 5. Gemessen ist (`sondierung6_L10.jsonl`, wie oben auf 16 Sequenzen) nach Schritt 1 220:
+
+| Faktor | Query: Mittel | über 8,05 % | unter 1 % | dicht | Key: Mittel | über 8,05 % | dicht |
+|---|---|---|---|---|---|---|---|
+| 1 | 3,20 % | 0,00 % | 2,0 % | 0 | 3,83 % | 1,03 % | 0 |
+| 3 | 1,39 % | 0,00 % | 52,2 % | 0 | 3,52 % | 0,49 % | 0 |
+
+Bei Faktor 1 bleibt die Query-Seite mit B′ am Leben und unter dem Deckel. Der Anteil der
+Key-Neuronen über 8,05 % schwankte in den letzten zehn Messungen (Schritte 800 bis 1 220) zwischen
+0,68 und 1,22 %, liegt also an der Grenze von Regel 1. Die Key-Seite rechnet in B und B′ gleich;
+der Unterschied der Rezepte liegt auf der Query-Seite. Der Treue-Fehler auf den Trainingsbatches,
+gemittelt über die 50 Schritte bis Schritt 1 050 (gleiche Batches in beiden Läufen), war mit B
+kleiner als mit B′: Muster-KL 0,62 gegen 0,94, Ausgabe-NMSE 0,35 gegen 0,49.
+
+## Lauf 7: Faktor 1 beider Rezepte noch einmal, Schlussmessungen nacheinander
+
+`cap_probe7.py` ist `cap_probe5.py` mit Faktor 1 allein. Je Rezept läuft ein eigener Prozess,
+das Rezept steht in der Konfiguration: B mit der festgeschriebenen, B′ mit der von Lauf 6. Die
+Schlussmessung nimmt eine Dateisperre, damit die beiden nicht gleichzeitig laufen. Sonst wie
+Lauf 5: Paketstand, Daten, Batches, Seed und Messung. Prüfsummen in
+`sondierung7_inputs.sha256`.
+
+```
+PROBE_FINAL_LOCK=LOCKFILE python checks/sondierung_deckel/cap_probe7.py CONFIG OUT DATA_ROOT 1220 2 256 2
+```
+
+Kriterien und Folgen, festgelegt vor dem Lauf: dieselben wie in Lauf 6, angewandt auf die
+Messungen am Ende von Lauf 7.
+
+Ergebnis: steht aus, der Lauf läuft seit dem 27.12.2026, 15:53 UTC.
