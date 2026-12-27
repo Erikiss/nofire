@@ -421,6 +421,50 @@ def _carrier_grad(side, x):
     return (x - side.x_center).mean(dim=(0, 1)).expand(*W.shape[:2], -1)
 
 
+def test_hinge_carrier_modes_and_cap_margin():
+    """``train.hinge_carrier`` (docs/nachtrag.md, 27.12.2026): "preact" carries the hinge of a
+    side without pinning by the mean pre-activation, "threshold" by the threshold alone, so the
+    hinge moves no encoder row; a pinned side gets its threshold in both modes; an unknown mode
+    is refused.  ``train.cap_margin``: the cap hinge aims at ``rate_cap / cap_margin``."""
+    from dauerfeuer.adapters.base import Geometry
+
+    geometry = Geometry(arch="test", layer=0, n_layers=1, d_model=12, d_head=4, n_q_heads=3, n_k_heads=2,
+                        q_to_k=(0, 0, 1), scaling=0.5, rotary_dims=0, rope_base=10000.0, qk_norm=False,
+                        native_qk_bias=False)
+    spec = ArmSpec(name="A1", rate_cap=0.2)
+    student = neurons.QKNeurons(geometry, spec)
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for p in student.parameters():
+            p.copy_(torch.randn(p.shape, generator=gen))
+    student.train()
+    qo, ko = student(torch.randn(2, 8, 12, generator=gen))
+    q, k = student.side("q"), student.side("k")
+    assert not q.pin and k.pin
+    assert train._carrier(q, qo.pre, "threshold") is q.enc_b
+    assert train._carrier(k, ko.pre, "threshold") is k.enc_b and train._carrier(k, ko.pre, "preact") is k.enc_b
+    assert torch.equal(train._carrier(q, qo.pre, "preact"), qo.pre.mean(dim=(0, 1)))
+    with pytest.raises(ValueError):
+        train._carrier(q, qo.pre, "weights")
+    losses.cap_hinge(losses.firing_rates(qo.fired), train._carrier(q, qo.pre, "threshold"), 0.0).backward()
+    assert q.enc_w.grad is None and float(q.enc_b.grad.abs().sum()) > 0
+    arm = types.SimpleNamespace(spec=spec)
+    r = torch.tensor([[0.10, 0.17, 0.25]])
+    carrier = torch.zeros_like(r, requires_grad=True)
+    got, budget = train._side_hinge(arm, "q", r, carrier, 0, 10, cap_margin=1.25)
+    assert budget is None
+    assert float(got) == pytest.approx((0.17 - 0.16) ** 2 + (0.25 - 0.16) ** 2, rel=1e-4)
+    assert float(train._side_hinge(arm, "q", r, carrier, 0, 10)[0]) == pytest.approx((0.25 - 0.2) ** 2, rel=1e-4)
+
+
+def test_recipe_switches_are_validated():
+    TrainCfg(lr_threshold=1e-2, hinge_carrier="threshold", cap_margin=1.15)
+    for bad in (dict(lr_threshold=0.0), dict(lr_threshold=-1e-3), dict(hinge_carrier="weights"),
+                dict(cap_margin=0.9), dict(cap_margin=float("inf")), dict(cap_margin=float("nan"))):
+        with pytest.raises(ConfigError):
+            TrainCfg(**bad)
+
+
 def _reference_training(sess, seed, specs, budgets, factors):
     """The training procedure of the work-package text written out plainly, independently of
     ``train.py``, ``optim.py`` and ``losses.py``.  Shared are only the forward pass of the
@@ -434,6 +478,10 @@ def _reference_training(sess, seed, specs, budgets, factors):
     ``x - x_center``; pinned side: 0), the budget ramp, the gradient norm and clipping
     (``scale = min(1, clip / (norm + 1e-6))``), AdamW (bias-corrected moments, decoupled weight
     decay on the matrices, eps 1e-8), the retraction to the initial per-head norms and the fold.
+    Recipe switches of the config (docs/nachtrag.md, 27.12.2026): ``train.cap_margin`` divides
+    the cap the hinge aims at (the logged ``n_over`` still counts against the cap itself);
+    ``train.hinge_carrier == "threshold"`` leaves out the encoder-row part of every hinge
+    gradient; ``train.lr_threshold`` is the learning rate of the thresholds of ReLU arms.
 
     ``factors`` are the hand-computed learning-rate factors of the steps.  Returns the
     hand-folded final weights, the final ``state_dict`` (parameters and buffers) and one record
@@ -489,7 +537,7 @@ def _reference_training(sess, seed, specs, budgets, factors):
                     continue
                 r = so.fired.float().mean(dim=(0, 1))  # batch firing rates [H, M]
                 if spec.rate_cap is not None:
-                    excess = torch.relu(r - spec.rate_cap)
+                    excess = torch.relu(r - spec.rate_cap / t.cap_margin)
                     hinge[side] = float(excess.double().pow(2).sum())
                     force = 2.0 * coef * excess
                     n_over, gap_min = int((r > spec.rate_cap).sum()), math.nan
@@ -504,7 +552,8 @@ def _reference_training(sess, seed, specs, budgets, factors):
                     force = (2.0 * coef * pushed)[:, None].expand_as(r)
                     n_over, gap_min = float(gap.max()), float(gap.min())
                 params[f"{side}.enc_b"].grad += force
-                params[f"{side}.enc_w"].grad += force[..., None] * _carrier_grad(s.side(side), x)
+                if t.hinge_carrier == "preact":
+                    params[f"{side}.enc_w"].grad += force[..., None] * _carrier_grad(s.side(side), x)
                 stats[side] = {"rate_mean": float(r.mean()), "rate_max": float(r.max()), "n_over": n_over,
                                "budget_gap_min": gap_min, "n_dead": int((r == 0).sum()),
                                "n_dense": int((r >= cfg.eval.dense_primary).sum())}
@@ -517,7 +566,8 @@ def _reference_training(sess, seed, specs, budgets, factors):
             with torch.no_grad():
                 for name, p in params.items():
                     matrix = name.split(".")[-1] in MATRICES
-                    lr = (t.lr if matrix else lr_vec) * spec.lr_scale * factors[step]
+                    threshold = relu and name.split(".")[-1] == "enc_b" and t.lr_threshold is not None
+                    lr = (t.lr if matrix else t.lr_threshold if threshold else lr_vec) * spec.lr_scale * factors[step]
                     m = adam.setdefault(f"{name}.m", torch.zeros_like(p)).mul_(b1).add_((1 - b1) * p.grad)
                     v = adam.setdefault(f"{name}.v", torch.zeros_like(p)).mul_(b2).add_((1 - b2) * p.grad * p.grad)
                     p.mul_(1.0 - lr * (t.weight_decay if matrix else 0.0))
@@ -566,15 +616,18 @@ def _assert_close_weights(got, want, name, null_dims):
     assert float(diff.abs().max()) <= 1e-6 + 1e-2 * float(want.abs().max()), (name, float(diff.abs().max()))
 
 
-@pytest.mark.parametrize("arch, grad_clip, retract", [("neox", 1.0, True), ("qwen", 1.0, True),
-                                                      ("neox", 1e-7, True), ("qwen", None, False)])
-def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, tiny_qwen, arch, grad_clip, retract):
+@pytest.mark.parametrize("arch, grad_clip, retract, recipe_b", [
+    ("neox", 1.0, True, False), ("qwen", 1.0, True, False), ("neox", 1e-7, True, False), ("qwen", None, False, False),
+    ("neox", 1.0, True, True), ("qwen", 1.0, True, True)])
+def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, tiny_qwen, arch, grad_clip, retract,
+                                                           recipe_b):
     """Five steps of every kind of arm against the independent re-implementation above: data
     order, shared targets, loss weights, hinge values and straight-through gradients with the
     per-arm coefficient, two budget sources and the ramp, gradient clipping (1e-7 makes the
     Adam update depend on the clipping threshold), the schedule (hand-computed factors),
     per-group learning rates and weight decay, AdamW, retraction, folding, budgets and held-out
-    numbers."""
+    numbers.  ``recipe_b``: the recipe of docs/nachtrag.md (27.12.2026) -- hinges on the
+    thresholds only, a learning rate of their own, a cap margin."""
     arms = [
         ArmSpec(name="A1", rate_cap=0.2),
         ArmSpec(name="A1c", rate_cap=0.1, lr_scale=0.5),
@@ -592,6 +645,8 @@ def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, 
     t.lr_vec, t.weight_decay, t.w_output, t.grad_clip, t.retract = 3e-2, 0.01, 0.5, grad_clip, retract
     t.pin_momentum, t.betas, t.cap_coef, t.w_pattern = 0.3, (0.8, 0.95), 7.0, 1.5
     t.batch_seqs = 4 if arch == "neox" else 3
+    if recipe_b:
+        t.hinge_carrier, t.lr_threshold, t.cap_margin = "threshold", 5e-2, 1.3
     cfg.eval.dense_primary = 0.10
     sess = make_session(tmp_path, arch=arch, cfg=cfg, model=_model(arch, tiny_neox, tiny_qwen))
     g = sess.adapter.geometry
@@ -602,9 +657,11 @@ def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, 
     x_val = _stream_x(sess)
     n_tokens = x_val.shape[0] * x_val.shape[1]
     budgets = None
+    every_record = {}
     for phase in (1, 2):
         specs = cfg.arms_in_phase(phase)
         want_weights, want_state, want_records = _reference_training(sess, 1, specs, budgets, factors)
+        every_record.update(want_records)
         got_records = {(r["step"], r["arm"]): r for r in train.read_log(sess.paths.train_log(1, phase))}
         assert set(got_records) == set(want_records)
         for key, want in want_records.items():
@@ -638,7 +695,10 @@ def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, 
                     rate_max = as_float(meta["heldout_rates"][side]["rate_max"])
                     assert abs(rate_max - float(held[side].max())) <= 3.0 / n_tokens
             assert meta["cap_coef"] == (3.0 if spec.name == "A4" else 7.0) and meta["dense_threshold"] == 0.10
-            assert meta["lr"] == pytest.approx({"matrices": 1e-2 * spec.lr_scale, "vectors": 3e-2 * spec.lr_scale})
+            want_lr = {"matrices": 1e-2 * spec.lr_scale, "vectors": 3e-2 * spec.lr_scale}
+            if recipe_b and spec.activation == "relu":
+                want_lr["thresholds"] = 5e-2 * spec.lr_scale
+            assert meta["lr"] == pytest.approx(want_lr)
             assert meta["tokens_seen"] == 5 * t.batch_seqs * 32
         if phase == 1:  # the budgets of phase 2: held-out head rates of the reference's own A1 and A1c
             stored = read_json(sess.paths.budgets(1))
@@ -655,6 +715,8 @@ def test_training_equals_the_procedure_written_out_plainly(tmp_path, tiny_neox, 
     assert want_records[(0, "A2")]["hinge_q"] > 0.1 and want_records[(4, "A2d")]["hinge_k"] > 0.1
     assert want_records[(0, "A2c")]["hinge_q"] > 0.1 and want_records[(0, "A2c")]["hinge_k"] > 0.1
     assert want_records[(0, "A2d")]["hinge_q"] < want_records[(4, "A2d")]["hinge_q"]  # the ramp tightens
+    # the cap hinges were active in this run (otherwise the test is blind to the target they aim at)
+    assert sum(every_record[(step, "A1")]["hinge_q"] + every_record[(step, "A1")]["hinge_k"] for step in range(5)) > 0
 
 
 @pytest.mark.parametrize("arch", ["neox", "qwen"])

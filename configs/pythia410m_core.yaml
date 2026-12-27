@@ -124,7 +124,12 @@ seeds: [0, 1, 2]
 train:
   batch_seqs: 16  # ASSUMPTION: 16 x 1024 tokens per step; the firing rates of the cap are taken over this batch
   lr: 1.0e-3  # ASSUMPTION: base learning rate of encoder, decoder and low-rank maps, times the pilot's factor
-  lr_vec: null  # learning rate of thresholds, gains and the static bias; null = lr
+  lr_vec: null  # learning rate of gains, the static bias and the biases of the linear control; null = lr
+  # DEVIATION (docs/nachtrag.md, 27.12.2026): these three lines change the recipe after the pilot of the
+  # Vorstufen found no setting at which the 7 % cap holds and silenced the query neurons at high factors.
+  lr_threshold: 1.0e-2  # ASSUMPTION: the thresholds of ReLU arms learn ten times as fast as lr, times the pilot's factor
+  hinge_carrier: threshold  # the firing-rate hinges reach the thresholds only, on both sides
+  cap_margin: 1.15  # ASSUMPTION: the cap hinge aims at rate_cap / 1.15; rule 1 and every check still use rate_cap
   betas: [0.9, 0.99]  # ASSUMPTION: AdamW settings are ours, the source trains with another optimiser
   weight_decay: 0.0  # ASSUMPTION: see betas
   warmup_frac: 0.02  # SOURCE: 2 % warm-up

@@ -106,6 +106,43 @@ def test_adamw_groups_cover_every_parameter_once():
     assert [len(g["params"]) for g in plain.param_groups] == [4, 4]
 
 
+def test_thresholds_get_a_group_of_their_own_with_lr_threshold():
+    """``train.lr_threshold`` (docs/nachtrag.md, 27.12.2026): the thresholds of both sides of a
+    ReLU arm leave the vector group for a group ``"thresholds"`` with their own rate times the
+    arm's factor; the linear control has no thresholds and keeps two groups; so does every arm
+    without the setting."""
+    spec = ArmSpec(name="a3", static_bias=True, lr_scale=3.0)
+    student = _student(spec)
+    cfg = TrainCfg(lr=2e-3, lr_vec=5e-4, lr_threshold=1e-2)
+    opt = build_optimizer(student, cfg, spec)
+    assert [g["name"] for g in opt.param_groups] == ["matrices", "vectors", "thresholds"]
+    groups = {g["name"]: g for g in opt.param_groups}
+    assert sorted(map(id, groups["thresholds"]["params"])) == sorted(map(id, [student.q.enc_b, student.k.enc_b]))
+    want_vecs = [student.q.gain, student.k.gain, student.q.dp_bias, student.k.dp_bias]
+    assert sorted(map(id, groups["vectors"]["params"])) == sorted(map(id, want_vecs))
+    assert sorted(id(p) for g in opt.param_groups for p in g["params"]) == sorted(map(id, student.parameters()))
+    assert groups["thresholds"]["lr"] == pytest.approx(3e-2) and groups["thresholds"]["weight_decay"] == 0.0
+    assert groups["vectors"]["lr"] == pytest.approx(1.5e-3) and groups["matrices"]["lr"] == pytest.approx(6e-3)
+    assert all(g["initial_lr"] == g["lr"] for g in opt.param_groups)
+    set_lr(opt, 0.5)
+    assert groups["thresholds"]["lr"] == pytest.approx(1.5e-2)
+    lin = ArmSpec(name="LIN", activation="identity", init="random", rate_cap=None)
+    assert [g["name"] for g in build_optimizer(_student(lin), cfg, lin).param_groups] == ["matrices", "vectors"]
+    plain = build_optimizer(_student(spec), TrainCfg(lr=2e-3), spec)
+    assert [g["name"] for g in plain.param_groups] == ["matrices", "vectors"]
+    combined = build_optimizer(_student(spec), TrainCfg(lr=2e-3, lr_threshold=1e-2, optimizer="normuonh"), spec)
+    assert "thresholds" in [g.get("name") for g in combined.param_groups]
+    with pytest.raises(ValueError):
+        build_optimizer(_student(spec), _bad_threshold_cfg(), spec)
+
+
+def _bad_threshold_cfg():
+    """A TrainCfg with a non-positive ``lr_threshold``, past the config's own validation."""
+    cfg = TrainCfg(lr=2e-3)
+    object.__setattr__(cfg, "lr_threshold", 0.0)
+    return cfg
+
+
 def test_adamw_first_step_known_answer():
     """First Adam step with gradient g: p <- p * (1 - lr * wd) - lr * g / (|g| + eps).  With an
     all-ones gradient every matrix entry moves by lr_matrices (plus decay), every vector entry

@@ -85,7 +85,8 @@ Entscheidung. Gibt er es frei, trainieren die Arme mit Deckel 7 % mit der nächs
 Einstellung (Faktor 10, Koeffizient 10) und die Budget-Arme ohne gewählte Einstellung mit der
 Einstellung des Deckel-Arms ihrer Familie. Nach Regel 5 lohnt eine Freigabe dann nur mit einer
 Änderung am Rezept, die als Abweichung unter „Abweichungen nach dem Festschreiben“ stehen
-müsste; bisher steht dort keine. Eriks Entscheidung steht aus.
+müsste. Eriks Entscheidung vom 27.12.2026 steht unter „Entscheidungen nach Abschnitt 13“, die
+Änderung am Rezept unter „Abweichungen nach dem Festschreiben“.
 
 Lesart, beschreibend (geht nicht in die Auswertung ein):
 - Bei Koeffizient ab 1 verstummen mit steigendem Faktor die Query-Neuronen: Ihre mittlere Rate
@@ -158,7 +159,8 @@ Entscheidung. Für die Messkette zählt der letzte Kalibrierungslauf, dessen Ber
 ersten Trainingsschritt des Hauptrasters vorliegt. Bleibt es dieser, besteht die Prüfung
 „Kalibrierung“ nicht (Abschnitt 6, Messkette), und das Urteil ist nach Abschnitt 7, Regel 1,
 „nicht entscheidbar“. Startet ein Hauptraster mit diesem Lauf, kommt vorher der SHA-256 von
-`report/calibration.json` hierher. Eriks Entscheidung steht aus.
+`report/calibration.json` hierher. Eriks Entscheidung vom 27.12.2026 steht unter
+„Entscheidungen nach Abschnitt 13“.
 
 ## Schicht des Hauptrasters (Abschnitt 11)
 
@@ -207,6 +209,100 @@ main-grid`: `--accept-pilot-blockers`, `--accept-calibration`). Dass er die Prä
 gelesen hat, bestätigt er in den Notebooks 04 und 08 (`PRAEREGISTRIERUNG_GELESEN`); mit dem
 Launcher dadurch, dass er `main-grid` selbst startet.
 
+### 2026-12-27 – Rezept ändern, Vorstufen wiederholen
+Was: Erik entscheidet über die Blocker der Vorstufen (Pilot und Kalibrierung, Einträge oben):
+Das Rezept wird geändert, Pilot und Kalibrierung laufen damit neu, danach das Hauptraster,
+wenn kein Blocker bleibt. Seine Worte: „Ich will jetzt einfach nur die Lösung, die mindestens
+den ganzen Computer, der da reingesteckt ist, bestmöglich erhält. Ja, also alles macht, alle
+Anpassungen macht, alle Neukalibrierungen etc. etc. mal macht, die funktionieren.“
+Warum: Abschnitt 10, Regel 5: Hält der Deckel bei keiner Einstellung, startet das Hauptraster
+nicht ohne Eriks Entscheidung, und eine Freigabe lohnt nur mit einer Änderung des Rezepts, die
+als Abweichung im Nachtrag steht.
+Wirkung auf die Auswertung: Die Änderung steht unter „Abweichungen nach dem Festschreiben“.
+Für das Hauptraster zählen der neue Pilot und die letzte Kalibrierung, deren Bericht vor seinem
+ersten Trainingsschritt vorliegt (Abschnitt 10); der SHA-256 ihres `report/calibration.json`
+kommt vorher hierher. Die Vorabfreigabe vom 26.12. gilt weiter nur für den Weg ohne Blocker.
+
 ## Abweichungen nach dem Festschreiben
 
-Keine.
+### 2026-12-27 – Rezept B: Der Deckel wirkt nur über die Schwellen
+Was: Drei neue Einstellungen in `train` (`dauerfeuer/config.py`), gesetzt in jeder
+Konfiguration, die trainiert (`pythia410m_core`, `qwen3_calibration`, `qwen3_arm2`,
+`pythia410m_checkpoints`, `smoke_pythia70m`):
+- `hinge_carrier: threshold`: Der Straight-Through-Gradient der Feuerraten-Hinges (Deckel und
+  Budget) erreicht auf beiden Seiten nur die Schwelle. Bisher erreichte er auf der Query-Seite,
+  der Seite ohne Pinning, über das Batch-Mittel der Voraktivierung auch die Encoder-Zeilen
+  (`docs/entscheidungen.md`, Zeile „Straight-Through-Ersatzgradient“). Auf der Key-Seite
+  trug schon bisher die Schwelle allein.
+- `lr_threshold: 1.0e-2`: Die Schwellen aller ReLU-Arme, Deckel- wie Budget-Arme, lernen in
+  einer eigenen Gruppe mit dem Zehnfachen der Basis-Lernrate, mal dem Lernraten-Faktor des
+  Piloten. Verstärkungen, statischer Bias und LIN lernen weiter mit `lr` (`lr_vec` bleibt
+  null). **[Annahme]**
+- `cap_margin: 1.15`: Die Deckel-Hinge zielt auf 7 % / 1,15 ≈ 6,09 % statt auf 7 % (bei den
+  Armen mit Deckel 5 % auf 4,35 %). **[Annahme]** Geprüft wird weiter am Deckel selbst:
+  Regel 1 (höchstens 1 % der Neuronen je Seite über 1,15 × 7 % = 8,05 %, kein dichtes
+  Neuron), die Kalibrierung und jede Messung bleiben, wie sie sind. Die Budget-Arme nehmen ihr
+  Budget wie bisher von den gemessenen Raten ihres Deckel-Arms. An ihnen ändern sich Träger und
+  Lernrate der Schwellen, nicht das Ziel ihrer Hinge.
+- Unverändert bleibt die Initialisierung: Die Schwellen starten so, dass die Neuronen auf den
+  Kalibrierungseingaben mit der Rate ihres Deckels feuern (7 %, Schwelle am 93. Perzentil; 5 %
+  in den Armen mit Deckel 5 %). Die Deckel-Hinge zieht sie vom ersten Schritt an auf ihr Ziel.
+  Bei normalverteilten Voraktivierungen mit Streuung 1 verschiebt das die Schwellen um etwa
+  0,07, bei Lernrate 1e-2 ein kleiner Teil des Aufwärmens. Das ist eine Schätzung, nicht
+  gemessen.
+
+Pilotraster, Koeffizienten, Pilot-Regeln, Arme und Entscheidungsregel bleiben. Ohne die drei
+Zeilen rechnet der Code wie vorher; das Trainingsformat (`TRAINER_FORMAT`) bleibt deshalb,
+die geänderte Konfiguration ändert ohnehin die Kennung jedes Laufs (`config_sha256`).
+Warum: In den Vorstufen hielt der Deckel in keiner Zelle des Piloten, weder an Pythia-410m
+noch an Qwen3-1.7B (Einträge oben): Ab Lernraten-Faktor 3 verstummten bei Koeffizient 1 bis 100
+die Query-Neuronen, darunter lagen zu viele Neuronen über dem 1,15-Fachen des Deckels. Jede Änderung greift eine
+Ursache an:
+- Träger: Das Verstummen trat auf der Query-Seite auf, der einzigen Seite, auf der die Hinge
+  die Encoder-Zeilen bewegt. AdamW bewegt dort jedes Gewicht um etwa die Lernrate und den
+  Versatz über das Mittel der Eingabe damit um ein Vielfaches davon (`docs/entscheidungen.md`,
+  Zeile „Eingabe der Query-Neuronen“). Dass das die Ursache ist, ist eine Annahme. Die
+  Zentrierung bleibt. Das Risiko der ersten Fassung (Schwelle allein, damals ohne Zentrierung:
+  die Gewichte bauen den Versatz wieder auf, Sondierung 1) prüft Sondierung 5
+  (`checks/sondierung_deckel/README.md`, Lauf 5); ihr Ergebnis kommt in diesen Eintrag, sobald
+  sie gelaufen ist.
+- Lernrate der Schwellen: Mit Lernrate 1e-3 kann eine Schwelle in den 1 220 Schritten des
+  Piloten nur um etwa 1 wandern; die Voraktivierungen streuen beim Start mit etwa 1
+  (`checks/sondierung_deckel/README.md`, Lauf 3). In Sondierung 3 verstummte A1 mit zehnfacher
+  Lernrate der Schwellen nicht (mittlere Query-Rate 3,7 %, 99. Perzentil 7 %, auf 6
+  zurückgehaltenen Sequenzen gemessen). Damals galt das Zehnfache über `lr_vec` für Schwellen,
+  Verstärkungen und statischen Bias zusammen, und der Träger lief noch über die Voraktivierung.
+- Abstand: Auch die Key-Seite, auf der die Schwelle schon allein trug, hielt Regel 1 nicht,
+  selbst bei Faktor 10 (Lernrate der Schwellen 1e-2): Über dem 1,15-Fachen lagen dort bei
+  Koeffizient 1 bis 100 an Pythia-410m 1,4 bis 2,6 % der Key-Neuronen, an Qwen3-1.7B 1,2 bis
+  1,5 %. Der Deckel 5 % hielt an
+  Pythia-410m bei Faktor 10 mit Koeffizient 10 und 100 (höchstens 0,78 % je Seite). Eine
+  quadratische Hinge lässt ein Neuron, das das Trainingsziel nach oben zieht, im Gleichgewicht
+  über ihrem Ziel stehen, und die Rate auf einem Batch von 16 Sequenzen streut um die Rate auf
+  dem zurückgehaltenen Strom. Der Abstand legt das Ziel so weit unter den Deckel, wie Regel 1
+  über ihm duldet.
+
+Wirkung auf die Auswertung: Abschnitt 2 der Präregistrierung beschreibt den Deckel als Hinge
+auf 7 % mit Straight-Through über die Voraktivierung; ab jetzt zielt die Hinge auf 6,09 %, und
+ihr Gradient erreicht nur die Schwellen. Was gemessen und geprüft wird, ändert sich nicht. Die
+mittlere Rate der Deckel-Arme wird niedriger liegen als 7 % und mit ihr die Budgets der
+Budget-Arme; die Parität der Arme (Regel 2) misst weiter gegen diese Budgets. Die Kalibrierung
+vergleicht mit Tabelle 7 der Quelle, die mit ihrem eigenen Rezept trainiert hat; Abweichungen
+dort können auch am geänderten Rezept liegen. Die Vorstufen laufen neu in einem leeren
+Ausgabeordner: In einem Ordner mit Ergebnissen der alten Konfiguration verweigert
+`session.record_config` jeden Lauf, auch die unveränderte Charakterisierung, weil die neuen
+Einstellungen mit ihren Standardwerten in jede gespeicherte Konfiguration eingehen.
+
+### 2026-12-27 – Charakterisierung: Attention der Bibliothek auf dem MATH-Kernel
+Was: In der Charakterisierung rechnet die Bibliothek ihre Attention
+(`scaled_dot_product_attention`) jetzt auf dem MATH-Kernel, dem schlichten Produkt mit Softmax
+(`characterize.exact_matmul`). Toleranz und Arithmetik des Adapters bleiben.
+Warum: Der Abbruch auf der GPU in Schicht 13 (Eintrag oben). Auf der GPU wählt die Bibliothek
+bei float32 sonst einen zusammengefassten Kernel, der in anderer Reihenfolge rechnet; das ist
+weiter eine Annahme. Auf der CPU geprüft ist nur, dass innerhalb der Messung allein der
+MATH-Kernel erlaubt ist (`tests/test_characterize.py`); ob Schicht 13 auf der GPU damit
+besteht, zeigt erst der nächste Lauf. Die Selbstprüfung beim Öffnen einer Sitzung, die nur die
+eigene Schicht prüft, läuft ohne diese Einstellung; sie hat auf der GPU in den Vorstufen
+bestanden (Schicht 10 und 12).
+Wirkung auf die Auswertung: keine auf das Urteil. Besteht der Lauf, schreibt er
+`characterize/heads.json`, und die Tabellen nach Head-Klasse (Abschnitt 9) entstehen.

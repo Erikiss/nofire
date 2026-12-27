@@ -948,16 +948,17 @@ def _native_targets(adapter: AttentionAdapter, x: torch.Tensor) -> tuple[torch.T
     return v, nat["logp"], nat["out"]
 
 
-def _side_hinge(arm: _Arm, side: str, rates: torch.Tensor, carrier: torch.Tensor, step: int, total: int
-                ) -> tuple[torch.Tensor, torch.Tensor | None]:
+def _side_hinge(arm: _Arm, side: str, rates: torch.Tensor, carrier: torch.Tensor, step: int, total: int,
+                cap_margin: float = 1.0) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Firing-rate hinge of one side and the budget in force (``None`` for arms without one):
-    ``losses.cap_hinge`` for arms with a per-neuron cap, ``losses.budget_hinge`` against
+    ``losses.cap_hinge`` against ``rate_cap / cap_margin`` (``train.cap_margin``; the cap that is
+    checked stays ``rate_cap``) for arms with a per-neuron cap, ``losses.budget_hinge`` against
     ``losses.budget_at(step, ...)`` for budget arms (two-sided for ``budget_mode`` "equal",
     one-sided for "max"), 0 for the linear control.  ``carrier`` ``[H, M]`` carries the
     straight-through gradient of the hard rates ``rates`` ``[H, M]`` (:func:`_carrier`)."""
     spec = arm.spec
     if spec.rate_cap is not None:
-        return losses.cap_hinge(rates, carrier, spec.rate_cap), None
+        return losses.cap_hinge(rates, carrier, spec.rate_cap / cap_margin), None
     if spec.budget_from is not None:
         budget = losses.budget_at(step, total, arm.budget[side], arm.budget_start[side], spec.budget_ramp_frac)
         return losses.budget_hinge(rates, carrier, budget, two_sided=spec.budget_mode == "equal"), budget
@@ -966,12 +967,18 @@ def _side_hinge(arm: _Arm, side: str, rates: torch.Tensor, carrier: torch.Tensor
     raise ValueError(f"arm {spec.name}: a ReLU arm needs rate_cap or budget_from")
 
 
-def _carrier(side: QKSide, pre: torch.Tensor) -> torch.Tensor:
+def _carrier(side: QKSide, pre: torch.Tensor, mode: str = "preact") -> torch.Tensor:
     """Straight-through carrier ``[H, M]`` of the batch firing rates of one side in training
     mode (``losses.cap_hinge`` / ``losses.budget_hinge``: only its gradient counts).  ``pre``
-    ``[B, T, H, M]`` are the side's pre-activations on the batch.
+    ``[B, T, H, M]`` are the side's pre-activations on the batch.  ``mode`` is
+    ``train.hinge_carrier``.
 
-    Side without pinning: the mean pre-activation of each neuron over all ``N = B T`` tokens of
+    ``mode == "threshold"``: the threshold ``enc_b`` on every side, so the hinges reach the
+    thresholds only and never the encoder rows (docs/nachtrag.md, 27.12.2026: on the side without
+    pinning the gradient along the batch mean of ``x - x_center`` silenced the query neurons at
+    high learning rates in the pilot).  The pinned side below gets the same carrier in both modes.
+
+    ``mode == "preact"``, side without pinning: the mean pre-activation of each neuron over all ``N = B T`` tokens of
     the batch, ``pre.mean((0, 1))``.  The derivative of a neuron's rate with respect to its
     pre-activation on a token is ``1 / N`` (docs/praeregistrierung.md, section 2), so the
     hinge's gradient reaches the threshold with derivative 1 and the encoder row along the batch
@@ -990,9 +997,13 @@ def _carrier(side: QKSide, pre: torch.Tensor) -> torch.Tensor:
     statistics of training hide and the running statistics of inference expose."""
     if pre.dim() != 4 or tuple(pre.shape[2:]) != (side.n_heads, side.n_neurons):
         raise RuntimeError(f"pre-activations must be [B, T, {side.n_heads}, {side.n_neurons}], got {tuple(pre.shape)}")
+    if mode not in ("preact", "threshold"):
+        raise ValueError(f"unknown straight-through carrier {mode!r}")
     if side.pin:
         if not side.training:
             raise RuntimeError("the carrier of a pinned side is defined in training mode (batch statistics)")
+        return side.enc_b
+    if mode == "threshold":
         return side.enc_b
     return pre.mean(dim=(0, 1))
 
@@ -1050,13 +1061,15 @@ def _arm_step(arm: _Arm, adapter: AttentionAdapter, tcfg: TrainCfg, x: torch.Ten
     ``loss = w_pattern * loss_pattern + w_output * loss_output + coef * (hinge_q + hinge_k)``
     with ``loss_pattern`` = KL(native pattern || arm pattern) averaged over batch, heads and
     query positions, ``loss_output`` = ``losses.output_nmse`` of the attention block output,
-    and the hinges of :func:`_side_hinge` on the batch firing rates.  The straight-through
-    carrier of a side is :func:`_carrier` (identity estimator, docs/entscheidungen.md, section
-    "Das Rezept: übernommen, offen, gefüllt"): the hinge's gradient reaches the threshold and,
-    on a side without pinning, the encoder weights along the batch mean of what the encoder
-    reads (``x - x_center``), so the weights cannot rebuild an offset the hinge removes from the
+    and the hinges of :func:`_side_hinge` on the batch firing rates (the cap hinge aims at
+    ``rate_cap / tcfg.cap_margin``).  The straight-through carrier of a side is :func:`_carrier`
+    with ``tcfg.hinge_carrier`` (identity estimator, docs/entscheidungen.md, section "Das Rezept:
+    übernommen, offen, gefüllt"): with "threshold" (recipe B, docs/nachtrag.md, 27.12.2026) the
+    hinge's gradient reaches only the thresholds; with "preact" it reaches the threshold and, on
+    a side without pinning, the encoder weights along the batch mean of what the encoder reads
+    (``x - x_center``), so the weights cannot rebuild an offset the hinge removes from the
     threshold; on a pinned side the batch standardisation removes it from the weights (0 up to
-    rounding).  ``grad_norm`` is the L2 norm of the gradient over all parameters of the arm
+    rounding) in both modes.  ``grad_norm`` is the L2 norm of the gradient over all parameters of the arm
     BEFORE clipping.  The record also holds ``lr_schedule`` (the multiplier of the schedule at
     this step, ``optim.lr_factor``), ``lr_scale`` and ``coef`` (the arm's learning-rate factor
     and hinge coefficient, ``coef`` None for the linear control).  The graph is local to this
@@ -1071,11 +1084,11 @@ def _arm_step(arm: _Arm, adapter: AttentionAdapter, tcfg: TrainCfg, x: torch.Ten
     rates = {"q": losses.firing_rates(qo.fired), "k": losses.firing_rates(ko.fired)}
     hinge, budget = {}, {}
     for side, out in (("q", qo), ("k", ko)):
-        carrier = _carrier(student.side(side), out.pre)
+        carrier = _carrier(student.side(side), out.pre, tcfg.hinge_carrier)
         if carrier.shape != rates[side].shape:
             raise RuntimeError(f"arm {spec.name}, side {side}: straight-through carrier {tuple(carrier.shape)} and "
                                f"rates {tuple(rates[side].shape)} differ")
-        hinge[side], budget[side] = _side_hinge(arm, side, rates[side], carrier, step, total)
+        hinge[side], budget[side] = _side_hinge(arm, side, rates[side], carrier, step, total, tcfg.cap_margin)
     loss = tcfg.w_pattern * loss_pattern + tcfg.w_output * loss_output + arm.coef * (hinge["q"] + hinge["k"])
     values = torch.stack([loss, loss_pattern, loss_output, hinge["q"], hinge["k"]]).detach().tolist()
     if not all(math.isfinite(val) for val in values):

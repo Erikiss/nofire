@@ -339,3 +339,53 @@ Was die Zahlen zeigen, mit den Grenzen oben:
   geprüft.
 - Ob der Pilot mit 16 Sequenzen je Schritt und den übrigen Einstellungen seines Rasters eine
   Einstellung findet, bei der der Deckel hält, zeigt dieser Lauf nicht.
+
+Nachrechnen: Seit Rezept B (27.12.2026, `docs/nachtrag.md`) läuft `cap_probe4.py` mit dem Paket
+nicht mehr wie damals. `train._carrier` hat ein drittes Argument, an dem der Ersatz `old_carrier`
+des Skripts scheitert, und die Konfiguration trainiert mit Rezept B. Lauf 4 lässt sich mit dem
+Paketstand vor dem Commit nachrechnen, der Rezept B einführt; Skript, Paket und Konfiguration des
+Laufs haben die Prüfsummen aus `sondierung4_inputs.sha256`.
+
+## Lauf 5: Hält A1 den Deckel mit Rezept B?
+
+Anlass: Der Pilot der Vorstufen (27.12.2026, `docs/nachtrag.md`) fand weder an Pythia-410m noch
+an Qwen3-1.7B eine Einstellung, bei der der Deckel hält. Ab Lernraten-Faktor 3 verstummten die
+Query-Neuronen. Erik hat entschieden, das Rezept zu ändern („Rezept B“, `docs/nachtrag.md`,
+Abschnitt „Abweichungen nach dem Festschreiben“):
+
+- Die Feuerraten-Hinges erreichen auf beiden Seiten nur die Schwelle (`train.hinge_carrier:
+  threshold`).
+- Die Schwellen lernen in einer eigenen Gruppe mit 1e-2 mal dem Lernraten-Faktor
+  (`train.lr_threshold`).
+- Die Deckel-Hinge zielt auf 7 % / 1,15 (`train.cap_margin`). Regel 1 prüft weiter am Deckel
+  von 7 %.
+
+Der Lauf prüft das Rezept vor dem nächsten Einsatz der GPU an A1 bei den drei Lernraten-Faktoren
+des Grundrasters des Piloten (0,3, 1 und 3), je mit Koeffizient 10. `cap_probe5.py` ist
+`cap_probe4.py` mit diesen drei Varianten. Es benutzt die Konfiguration, wie sie ist, also mit
+Rezept B. Am Ende misst es zusätzlich den Anteil der Query-Neuronen unter 1 %.
+
+Aufbau wie Lauf 4: 256 zwischengespeicherte Trainingssequenzen, 2 Sequenzen je Schritt, 1 220
+Schritte mit dem auf sie gestauchten Lernratenplan, Seed 0, CPU. Gemessen wird während des Laufs
+auf den ersten 16 Sequenzen des zurückgehaltenen Stroms, am Ende wie im Piloten auf dem ganzen
+Strom mit gefalteten Gewichten; Regel 1 prüft das Skript selbst (`gates.cap_holds`).
+
+```
+python checks/sondierung_deckel/cap_probe5.py configs/pythia410m_core.yaml OUT DATA_ROOT 1220 2 256 3
+```
+
+Kriterien und Folgen, festgelegt vor dem Lauf. Es zählt die Messung am Ende.
+
+- Hält Regel 1 bei Faktor 1, geht Rezept B so auf die GPU.
+- Hält sie bei keinem Faktor, geht Rezept B so nicht auf die GPU.
+- Ein Faktor gilt als verstummt, wenn die mittlere Query-Rate unter 2 % liegt oder mehr als
+  10 % der Query-Neuronen unter 1 % feuern. Das wird berichtet und hat keine Folge: Der Pilot
+  wählt unter den Einstellungen, bei denen der Deckel hält, nach dem Treue-Fehler, und eine
+  stumme Seite trifft schlecht.
+
+Grenzen wie in Lauf 4: ein Seed, 2 Sequenzen je Schritt statt 16, jede der 256
+Trainingssequenzen kommt etwa zehnmal vor.
+
+Gelaufen gegen den Paketstand mit den Prüfsummen aus `sondierung5_inputs.sha256`; er rechnet wie
+der Commit, der Rezept B einführt (verschieden sind nur Kommentare und `characterize.py`, das der
+Lauf nicht benutzt). Ergebnis: steht aus, der Lauf läuft seit dem 27.12.2026.

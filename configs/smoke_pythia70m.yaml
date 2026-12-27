@@ -55,6 +55,11 @@ seeds: [0, 1]
 
 # Everything not listed is the dataclass default (written out in configs/pythia410m_core.yaml).
 train:
+  # DEVIATION (docs/nachtrag.md, 27.12.2026): these three lines change the recipe after the pilot of the
+  # Vorstufen found no setting at which the 7 % cap holds and silenced the query neurons at high factors.
+  lr_threshold: 1.0e-2  # ASSUMPTION: the thresholds of ReLU arms learn ten times as fast as lr, times the pilot's factor
+  hinge_carrier: threshold  # the firing-rate hinges reach the thresholds only, on both sides
+  cap_margin: 1.15  # ASSUMPTION: the cap hinge aims at rate_cap / 1.15; rule 1 and every check still use rate_cap
   batch_seqs: 8  # 8 x 128 tokens per step
   max_steps: 8  # one pass over the 64 sequences
   ckpt_every: 4

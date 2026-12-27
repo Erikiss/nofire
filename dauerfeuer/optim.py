@@ -280,7 +280,10 @@ def build_optimizer(student: QKNeurons, cfg: TrainCfg, arm: ArmSpec) -> torch.op
     ``cfg.optimizer == "adamw"`` (default): one ``torch.optim.AdamW`` with two groups,
     ``"matrices"`` (``lr = cfg.lr * arm.lr_scale``, ``weight_decay = cfg.weight_decay``) and
     ``"vectors"`` (``lr = (cfg.lr_vec if set else cfg.lr) * arm.lr_scale``, no weight decay),
-    ``betas = cfg.betas``.
+    ``betas = cfg.betas``.  With ``cfg.lr_threshold`` set, the thresholds ``enc_b`` of both sides
+    of a ReLU arm leave ``"vectors"`` for a third AdamW group ``"thresholds"``
+    (``lr = cfg.lr_threshold * arm.lr_scale``, no weight decay); an arm with another activation
+    (the linear control) has no thresholds and keeps the two groups.
 
     ``cfg.optimizer == "normuonh"`` (EXPERIMENTAL, off by default): the sphere-constrained
     matrices ``enc_w`` and ``dec`` of both sides are updated by :class:`NorMuonH`
@@ -292,6 +295,8 @@ def build_optimizer(student: QKNeurons, cfg: TrainCfg, arm: ArmSpec) -> torch.op
         raise ValueError(f"train.lr must be positive, got {cfg.lr}")
     if cfg.lr_vec is not None and not cfg.lr_vec > 0.0:
         raise ValueError(f"train.lr_vec must be positive or unset, got {cfg.lr_vec}")
+    if cfg.lr_threshold is not None and not cfg.lr_threshold > 0.0:
+        raise ValueError(f"train.lr_threshold must be positive or unset, got {cfg.lr_threshold}")
     matrices: list[torch.nn.Parameter] = []
     vectors: list[torch.nn.Parameter] = []
     sphere: list[torch.nn.Parameter] = []
@@ -300,7 +305,14 @@ def build_optimizer(student: QKNeurons, cfg: TrainCfg, arm: ArmSpec) -> torch.op
         matrices += mats
         vectors += vecs
         sphere += [side.enc_w, side.dec]
-    grouped = sorted(id(p) for p in matrices + vectors)
+    thresholds: list[torch.nn.Parameter] = []
+    if cfg.lr_threshold is not None and arm.activation == "relu":
+        thresholds = [student.q.enc_b, student.k.enc_b]
+        moved = {id(p) for p in thresholds}
+        if not moved <= {id(p) for p in vectors}:
+            raise RuntimeError(f"arm {arm.name}: the thresholds are not in the vector group of QKSide.param_groups()")
+        vectors = [p for p in vectors if id(p) not in moved]
+    grouped = sorted(id(p) for p in matrices + vectors + thresholds)
     if grouped != sorted(id(p) for p in student.parameters()):
         raise RuntimeError(f"arm {arm.name}: QKSide.param_groups() does not cover every parameter exactly once")
     lr_matrices = cfg.lr * arm.lr_scale
@@ -308,6 +320,9 @@ def build_optimizer(student: QKNeurons, cfg: TrainCfg, arm: ArmSpec) -> torch.op
 
     def adamw(mats: list[torch.nn.Parameter]) -> torch.optim.AdamW:
         groups = [{"params": vectors, "lr": lr_vectors, "weight_decay": 0.0, "name": "vectors"}]
+        if thresholds:
+            groups.append({"params": thresholds, "lr": cfg.lr_threshold * arm.lr_scale, "weight_decay": 0.0,
+                           "name": "thresholds"})
         if mats:
             groups.insert(0, {"params": mats, "lr": lr_matrices, "weight_decay": cfg.weight_decay,
                               "name": "matrices"})

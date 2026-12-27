@@ -109,9 +109,37 @@ def exact_matmul() -> Iterator[None]:
     """IEEE float32 products for the duration of a measurement (``precision.ieee_float32``): no
     TF32 on CUDA, no bfloat16 products on CPU under the float32 matmul precision "medium", no
     enclosing autocast; a setting that still allows reduced precision stops the measurement
-    before it starts.  Gradient recording is left as it is."""
-    with ieee_float32():
+    before it starts.  Gradient recording is left as it is.
+
+    The library's own attention (``scaled_dot_product_attention``) runs on its MATH backend, the
+    plain product-softmax-product that the switches above make exact.  On the A100 of the
+    Vorstufen (docs/nachtrag.md, 27.12.2026) the adapter check of layer 13 failed (relative error
+    6.3e-4 against the tolerance 2e-4); that a fused float32 kernel of the library caused it is
+    an assumption.  The adapter's own arithmetic, the tolerance and everything measured are
+    unchanged.  The self-check of a session (``AttentionAdapter.self_check``, its own layer only)
+    does not run under this switch."""
+    with ieee_float32(), _math_attention():
         yield
+
+
+def _sdpa_kernel():
+    """``(SDPBackend, sdpa_kernel)`` of ``torch.nn.attention`` (torch 2.3 and later), else None."""
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+    except ImportError:  # torch < 2.3
+        return None
+    return SDPBackend, sdpa_kernel
+
+
+def _math_attention() -> contextlib.AbstractContextManager:
+    """``scaled_dot_product_attention`` on its MATH backend only (``torch.nn.attention`` from
+    torch 2.3 on; before that the backend switches of ``torch.backends.cuda``, as ``pyproject.toml``
+    admits torch 2.2)."""
+    found = _sdpa_kernel()
+    if found is None:
+        return torch.backends.cuda.sdp_kernel(enable_flash=False, enable_math=True, enable_mem_efficient=False)
+    backend, kernel = found
+    return kernel(backend.MATH)
 
 
 # ---------------------------------------------------------------------------- distance model

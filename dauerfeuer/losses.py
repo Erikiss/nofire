@@ -47,8 +47,10 @@ def firing_rates(fired: torch.Tensor) -> torch.Tensor:
 def cap_hinge(rates: torch.Tensor, bias: torch.Tensor, cap: float) -> torch.Tensor:
     """Per-neuron cap ``sum_j relu(r_j - cap)^2``.  ``rates`` ``[H, M]`` (hard firing rates;
     no gradient needed); ``bias`` ``[H, M]``: the tensor that carries the straight-through
-    gradient, ``d r_st / d bias := 1``.  Training passes ``train._carrier``: on a side without
-    pinning the mean pre-activation of each neuron over the tokens of the batch
+    gradient, ``d r_st / d bias := 1``.  Training passes ``train._carrier``: with
+    ``train.hinge_carrier: threshold`` (recipe B, docs/nachtrag.md, 27.12.2026) the threshold
+    ``enc_b`` on every side, so the hinge moves the thresholds only; with "preact", on a side
+    without pinning the mean pre-activation of each neuron over the tokens of the batch
     (``pre.mean((0, 1))``), the identity straight-through estimator of
     ``r_j = mean_t 1[pre_jt > 0]``, whose gradient reaches the threshold and the encoder
     weights (along the batch mean of the input), so the weights cannot rebuild an offset the

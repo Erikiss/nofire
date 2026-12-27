@@ -171,6 +171,40 @@ def distance_map(profile: torch.Tensor, T: int) -> torch.Tensor:
 
 
 # --------------------------------------------------------------------------- the accumulator, no model
+def _sdp_switches():
+    names = ["flash_sdp_enabled", "mem_efficient_sdp_enabled", "math_sdp_enabled", "cudnn_sdp_enabled"]
+    return {n: getattr(torch.backends.cuda, n)() for n in names if hasattr(torch.backends.cuda, n)}
+
+
+def test_exact_matmul_runs_the_library_attention_on_the_math_backend():
+    """Inside ``exact_matmul`` the library's ``scaled_dot_product_attention`` may use only its
+    MATH backend (docs/nachtrag.md, 27.12.2026: the adapter check of layer 13 failed on the GPU;
+    a fused float32 kernel as the cause is an assumption); afterwards the backends are as before."""
+    before = _sdp_switches()
+    with ch.exact_matmul():
+        inside = _sdp_switches()
+    assert inside.pop("math_sdp_enabled") is True
+    assert not any(inside.values()), inside  # flash, memory-efficient and (where torch has it) cuDNN are off
+    assert _sdp_switches() == before
+
+
+def test_math_attention_falls_back_to_the_backend_switches_of_torch_before_2_3(monkeypatch):
+    """``pyproject.toml`` admits torch 2.2, which has no ``torch.nn.attention.sdpa_kernel``: there
+    the switch is ``torch.backends.cuda.sdp_kernel`` with flash and memory-efficient attention off."""
+    if not hasattr(torch.backends.cuda, "sdp_kernel"):
+        pytest.skip("this torch no longer has torch.backends.cuda.sdp_kernel")
+    import warnings
+
+    monkeypatch.setattr(ch, "_sdpa_kernel", lambda: None)  # as on torch 2.2: no torch.nn.attention.sdpa_kernel
+    before = _sdp_switches()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # newer torch warns that sdp_kernel is deprecated
+        with ch._math_attention():
+            inside = _sdp_switches()
+    assert inside["math_sdp_enabled"] and not inside["flash_sdp_enabled"] and not inside["mem_efficient_sdp_enabled"]
+    assert _sdp_switches() == before
+
+
 def test_exact_matmul_gives_ieee_float32_products_whatever_the_process_has_set():
     """Under the float32 matmul precision "medium" oneDNN may multiply float32 matrices in
     bfloat16 on CPU (a deviation of about 0.2 from the float64 product of two 256 x 256 standard

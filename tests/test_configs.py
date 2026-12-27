@@ -285,10 +285,12 @@ def test_core_config_writes_every_setting_out():
     for section, cls in (("data", DataCfg), ("train", TrainCfg), ("eval", EvalCfg)):
         assert set(raw[section]) == {f.name for f in dataclasses.fields(cls)}, section
     cfg = _load("pythia410m_core.yaml")
-    # the values are the dataclass defaults, except the checkpoint interval and the precision of the
+    # the values are the dataclass defaults, except the checkpoint interval, the precision of the
     # frozen prefix (docs/entscheidungen.md, section "Messung": float16 for Pythia, bfloat16 for Qwen3)
+    # and the recipe change of docs/nachtrag.md (27.12.2026; the defaults keep the recipe before it)
     assert dataclasses.asdict(cfg.train) == {**dataclasses.asdict(TrainCfg()), "ckpt_every": 500,
-                                             "prefix_autocast": "float16"}
+                                             "prefix_autocast": "float16", "lr_threshold": 1e-2,
+                                             "hinge_carrier": "threshold", "cap_margin": 1.15}
     assert dataclasses.asdict(cfg.eval) == dataclasses.asdict(EvalCfg())
     assert dataclasses.asdict(cfg.data) == dataclasses.asdict(DataCfg(
         dataset=DATASET, revision=DATASET_REVISION, train_files=["val.jsonl.zst"], eval_files=["test.jsonl.zst"]))
@@ -489,7 +491,8 @@ def test_smoke_config():
     assert _arms(cfg) == [dataclasses.asdict(core.arm(n)) for n in names]
     assert dataclasses.asdict(cfg.train) == {
         **dataclasses.asdict(TrainCfg()), "batch_seqs": 8, "max_steps": 8, "ckpt_every": 4, "log_every": 2,
-        "calib_seqs": 16, "prefix_autocast": "float32", "lr": 1e-3}
+        "calib_seqs": 16, "prefix_autocast": "float32", "lr": 1e-3,
+        "lr_threshold": 1e-2, "hinge_carrier": "threshold", "cap_margin": 1.15}  # recipe of docs/nachtrag.md
     assert dataclasses.asdict(cfg.eval) == {
         **dataclasses.asdict(EvalCfg()), "batch_docs": 4, "link_min_query_pos": 32, "early_pos_edges": [32, 64],
         "neighbor_sets": 4, "neighbor_sets_logits": 2, "block_docs": 4, "char_docs": 4, "paircheck_links": 12,
@@ -875,3 +878,12 @@ def test_the_schedule_of_the_source_is_marked_as_our_reading():
                 assert comment.strip().startswith("ASSUMPTION: our reading of the source's schedule"), (name, line)
                 assert "SOURCE" not in comment, (name, line)
     assert marked >= 1
+
+
+@pytest.mark.parametrize("filename", ["pythia410m_core.yaml", "qwen3_calibration.yaml", "qwen3_arm2.yaml",
+                                      "pythia410m_checkpoints.yaml", "smoke_pythia70m.yaml"])
+def test_training_configs_carry_recipe_b(filename):
+    """Every config that trains uses the recipe of docs/nachtrag.md (27.12.2026): hinges on the
+    thresholds only, a threshold learning rate of 1e-2 times the pilot's factor, cap margin 1.15."""
+    t = load_config(CONFIGS / filename).train
+    assert (t.hinge_carrier, t.lr_threshold, t.cap_margin) == ("threshold", pytest.approx(1e-2), pytest.approx(1.15))

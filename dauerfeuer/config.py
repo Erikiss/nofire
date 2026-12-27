@@ -118,7 +118,7 @@ class ArmSpec:
     init_rate: float | None = None  # firing rate targeted by the quantile init (default: 0.07)
     budget_ramp_frac: float = 0.0  # anneal the budget from the initial rate to its target over this
     #                                fraction of the steps (used when starting dense, "from above")
-    # multiplier on train.lr / train.lr_vec and hinge coefficient of this arm; a config with a pilot
+    # multiplier on train.lr / train.lr_vec / train.lr_threshold and hinge coefficient of this arm; a config with a pilot
     # leaves both alone (the pilot chooses them per family, train.resolve_settings)
     lr_scale: float = 1.0
     cap_coef: float | None = None  # overrides train.cap_coef for this arm
@@ -228,7 +228,16 @@ class DataCfg:
 class TrainCfg:
     batch_seqs: int = 16  # sequences per step (x seq_len tokens = the global batch of the rate cap)
     lr: float = 1e-3  # AdamW learning rate for matrices
-    lr_vec: float | None = None  # learning rate for biases / gains / static bias (default: lr)
+    lr_vec: float | None = None  # learning rate for biases / gains / static bias (default: lr); thresholds of
+    #                                ReLU arms only while lr_threshold is null
+    # learning rate of the thresholds (``enc_b``) of ReLU arms in a group of their own; None: they
+    # stay in the vector group (lr_vec)
+    lr_threshold: float | None = None
+    # straight-through carrier of the firing-rate hinges (train._carrier): "preact" = mean
+    # pre-activation on a side without pinning (gradient into threshold and encoder rows),
+    # "threshold" = the threshold on every side (gradient into the threshold only)
+    hinge_carrier: str = "preact"
+    cap_margin: float = 1.0  # the cap hinge aims at rate_cap / cap_margin; rate_cap itself is what is checked
     betas: tuple[float, float] = (0.9, 0.99)
     weight_decay: float = 0.0
     warmup_frac: float = 0.02
@@ -260,6 +269,12 @@ class TrainCfg:
               f"train.max_steps must be an integer >= 1 or null, got {self.max_steps!r}")
         _need(_is_number(self.lr) and self.lr > 0, "train.lr must be positive")
         _need(self.lr_vec is None or (_is_number(self.lr_vec) and self.lr_vec > 0), "train.lr_vec must be positive or null")
+        _need(self.lr_threshold is None or (_is_number(self.lr_threshold) and self.lr_threshold > 0),
+              "train.lr_threshold must be positive or null")
+        _need(self.hinge_carrier in ("preact", "threshold"),
+              f"train.hinge_carrier must be 'preact' or 'threshold', got {self.hinge_carrier!r}")
+        _need(_is_number(self.cap_margin) and math.isfinite(self.cap_margin) and self.cap_margin >= 1.0,
+              f"train.cap_margin must be a finite number >= 1, got {self.cap_margin!r}")
         _need(len(self.betas) == 2 and all(_is_number(b) and 0.0 <= b < 1.0 for b in self.betas),
               "train.betas must be two numbers in [0, 1)")
         for key in ("weight_decay", "w_pattern", "w_output", "cap_coef"):

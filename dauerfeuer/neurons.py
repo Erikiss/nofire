@@ -14,7 +14,8 @@ The centre ``c`` (buffer ``QKSide.x_center``, not trained) is our own choice for
 without pinning: the queries of the default arms, both sides of the linear control.  It does
 not change the function class (``b`` absorbs ``W c``), only the optimisation.  With the
 identity straight-through estimator of the firing-rate hinge (carrier ``pre.mean((0, 1))``,
-``losses.cap_hinge``) the hinge gradient reaches the encoder weights along the batch mean of
+``losses.cap_hinge``; ``train.hinge_carrier: preact``, the recipe before recipe B of
+docs/nachtrag.md, 27.12.2026, which carries the hinge by the threshold alone) the hinge gradient reaches the encoder weights along the batch mean of
 what the encoder reads, and AdamW normalises every entry, so one step moves the offset of a
 pre-activation by about ``lr * ||mean_batch(x - c)||_1``.  The layer input has a large mean
 (Pythia-410m, layer 8: |mean x| / rms|x| = 0.45, ``||mean x||_1`` about 230).  With ``c = 0``
