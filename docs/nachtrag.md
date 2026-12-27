@@ -303,6 +303,34 @@ Wirkung auf die Auswertung: keine auf das Urteil; die Schicht des Hauptrasters (
 dem Festschreiben fest. Vollständig ist weiter nur die Charakterisierung auf der CPU vom
 25.12.2026.
 
+### 2026-12-27 – Ursache des Abbruchs der Charakterisierung: Rundung in float32
+
+Was: Die Prüfung des nachgebauten Attention-Blocks gegen die Bibliothek
+(max |Nachbau − Bibliothek| / Mittel |Bibliothek| unter 2e-4, Tabelle der Prüfungen in
+Abschnitt 6) verfehlt die Toleranz auf Pythia-410m mit dem ersten zurückgehaltenen Dokument des
+Kern-Pools auch auf der CPU, ab Schicht 13 und in allen tieferen Schichten außer 16 (Schicht 13:
+2,9e-4, Schicht 22: 1,2e-2; `checks/adapterpruefung/`). Nachbau und Bibliothek liegen dort in
+float32 gleich weit neben der exakten Rechnung in float64, die Bibliothek in Schicht 22 um
+2,95e-2. In float64 stimmen beide in allen 24 Schichten bis auf 3e-11 überein. Der Nachbau ist
+richtig; was die Prüfung in float32 in den tiefen Schichten misst, ist Rundung, und die hängt vom
+Dokument und vom Rechner ab: In der Charakterisierung vom 25.12.2026 (CPU, erstes Dokument des
+Pools der Charakterisierung) blieb die Prüfung in allen 24 Schichten unter 1,9e-5. An der
+Kennzahl liegt es nicht: Das Verhältnis von Maximum zu Mittel der Ausgabe ist in Schicht 13
+kleiner als in den Schichten 0 bis 2.
+
+Änderung: Die Prüfung der Charakterisierung rechnet in float64 (`characterize._check_adapters`).
+Eine float64-Kopie des Modells läuft das erste Dokument bis zur Attention der tiefsten Schicht,
+und eine float64-Kopie jedes Adapters rechnet nach. Kennzahl und Toleranz bleiben. Die
+Statistiken der Charakterisierung rechnen weiter in float32, und das Modell bleibt unverändert;
+ein Test prüft beides. Die Selbstprüfung der Sitzung an der Schicht des Experiments bleibt, wie
+sie ist (Schicht 10 in float32: 7,2e-5).
+
+Wirkung: Die Charakterisierung kann laufen. Sie ist beschreibend: Die Schicht ist seit dem
+25.12.2026 gewählt (Abschnitt 11), und ihre Klassen der Heads und der Stellvertreter für die
+Checkpoints dienen den explorativen Auswertungen (Abschnitt 9). Auf das Urteil wirkt sie nicht.
+Pilot, Kalibrierung und Hauptraster rechnen mit dem Code von `2a47b07`; die Änderung betrifft nur
+die Charakterisierung und ihre Tests. Wann und mit welchem Commit sie läuft, kommt hierher.
+
 ## Entscheidungen nach Abschnitt 13
 
 ### 2026-12-26 – Alle Vorgaben übernommen, Hauptraster vorab freigegeben

@@ -1358,3 +1358,28 @@ def test_checkpoint_proxy_never_mixes_distance_models(tmp_path, monkeypatch):
         assert loaded == [] and read_json(path) == stored
     write_json(path, rec)
     assert ch.run_checkpoint_proxy(cfg, tmp_path, ["step1", "step2"], device="cpu")["computed"] == ["step2"]
+
+
+@pytest.mark.parametrize("arch", ["neox", "qwen"])
+def test_adapter_check_runs_in_float64_and_leaves_the_model_unchanged(arch):
+    """The known-answer check compares the library and the adapter in float64 (in float32 they
+    round differently, which in the deep layers of Pythia-410m exceeds the tolerance on its own:
+    docs/nachtrag.md, 27.12.2026).  The model keeps its float32 weights and carries no hook
+    afterwards, and the characterisation records the precision."""
+    model = tiny_model(arch, seed=3)
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    ids = doc_ids(3, 32)
+    layers = list(range(make_adapter(model, 0).geometry.n_layers))
+    with ch.exact_matmul():
+        check = ch._check_adapters(model, layers, ids[:1], "cpu")
+    assert sorted(check) == layers
+    # Qwen3's RMSNorm and both rotations compute in float32 inside the library, even in float64
+    assert max(check.values()) < (1e-12 if arch == "neox" else 1e-5)
+    after = model.state_dict()
+    assert after.keys() == before.keys()
+    for k, v in before.items():
+        assert after[k].dtype == v.dtype and torch.equal(after[k], v), k
+    assert not any(m._forward_hooks or m._forward_pre_hooks for m in model.modules())
+    res = ch.characterize_model(model, ids, None, 8, 0.3, 2, "cpu")
+    assert res["adapter_check"]["dtype"] == "float64"
+    assert res["adapter_check"]["rel_err_attn_out"] == [check[layer] for layer in layers]

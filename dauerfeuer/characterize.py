@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import functools
 import gc
 import os
@@ -361,7 +362,8 @@ def attention_maps(adapter: AttentionAdapter, q_raw: torch.Tensor, k_raw: torch.
 def _check_adapter(adapter: AttentionAdapter, x: torch.Tensor, library_out: torch.Tensor) -> float:
     """Known-answer check of one layer on real inputs: the adapter's attention output must
     equal the library's (relative error as in ``AttentionAdapter.self_check``), and
-    :func:`attention_maps` must reproduce the adapter's own scores."""
+    :func:`attention_maps` must reproduce the adapter's own scores.  :func:`_check_adapters`
+    calls it in float64."""
     att = adapter.attend_native(x)
     layer = adapter.geometry.layer
     err = float((att["out"] - library_out).abs().max() / library_out.abs().mean().clamp_min(1e-12))
@@ -375,21 +377,59 @@ def _check_adapter(adapter: AttentionAdapter, x: torch.Tensor, library_out: torc
     return err
 
 
+ADAPTER_WEIGHTS = ("Wq", "bq", "Wk", "bk", "Wv", "bv", "Wo", "bo", "q_norm_weight", "k_norm_weight")
+
+
+def _float64_twin(adapter: AttentionAdapter) -> AttentionAdapter:
+    """A copy of ``adapter`` with its native weights in float64 and its own empty rotation
+    cache; ``adapter`` itself is unchanged."""
+    twin = copy.copy(adapter)
+    for name in ADAPTER_WEIGHTS:
+        t = getattr(twin, name, None)
+        if t is not None:
+            setattr(twin, name, t.double())
+    twin._rope_cache = {}
+    return twin
+
+
+def _check_adapters(model: nn.Module, layers: list[int], ids: torch.Tensor,
+                    device: torch.device | str) -> dict[int, float]:
+    """:func:`_check_adapter` for every layer in ``layers`` on the one document ``ids``
+    ``[1, T]``, in float64: a float64 copy of ``model`` runs the document unmodified up to the
+    attention of the deepest layer, and a float64 copy of each layer's adapter recomputes that
+    attention from the library's input.  In float32 the library and the adapter round
+    differently, and in the deep layers of Pythia-410m that alone exceeds the tolerance (on one
+    held-out document on CPU: from layer 13 on, up to 1.2e-2 at layer 22), while in float64
+    the two agree to 3e-11 in every layer (docs/nachtrag.md, 27.12.2026; checks/adapterpruefung/).
+    ``model`` is unchanged; the copy is freed before returning."""
+    twin = copy.deepcopy(model).double()
+    try:
+        adapters = {layer: _float64_twin(make_adapter(twin, layer).to(device)) for layer in layers}
+        xs, outs = _capture_layers(twin, adapters, ids, with_outputs=True, dtype=torch.float64)
+        return {layer: _check_adapter(adapters[layer], xs[layer][:1], outs[layer]) for layer in layers}
+    finally:
+        del twin
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 @torch.no_grad()
 def _capture_layers(model: nn.Module, adapters: dict[int, AttentionAdapter], ids: torch.Tensor,
-                    with_outputs: bool = False) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]:
-    """One unmodified float32 forward pass, stopped (``StopForward``) right after the attention
-    of the deepest layer in ``adapters``: later blocks and the LM head are not run.  Returns the
+                    with_outputs: bool = False, dtype: torch.dtype = torch.float32
+                    ) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]:
+    """One unmodified forward pass, stopped (``StopForward``) right after the attention of the
+    deepest layer in ``adapters``: later blocks and the LM head are not run.  Returns the
     attention input ``x`` ``[B, T, d_model]`` of every layer in ``adapters`` and, with
     ``with_outputs``, the library's attention output of the FIRST document ``[1, T, d_model]``
-    (own storage) of every layer."""
+    (own storage) of every layer, both in ``dtype``."""
     xs: dict[int, torch.Tensor] = {}
     outs: dict[int, torch.Tensor] = {}
     deepest = max(adapters)
     handles = []
     for layer, adapter in adapters.items():
         def pre_hook(_mod, args, kwargs, layer=layer, adapter=adapter):
-            xs[layer] = adapter._hook_input(args, kwargs).float()
+            xs[layer] = adapter._hook_input(args, kwargs).to(dtype)
             if layer == deepest and not with_outputs:
                 raise StopForward
 
@@ -397,7 +437,7 @@ def _capture_layers(model: nn.Module, adapters: dict[int, AttentionAdapter], ids
         if with_outputs:
             def post_hook(_mod, _args, _kwargs, output, layer=layer):
                 out = output[0] if isinstance(output, tuple) else output
-                outs[layer] = out[:1].to(torch.float32, copy=True)
+                outs[layer] = out[:1].to(dtype, copy=True)
                 if layer == deepest:
                     raise StopForward
 
@@ -575,7 +615,9 @@ def characterize_model(model: nn.Module, ids: torch.Tensor, layers: list[int] | 
     Each forward pass captures the attention input of every layer at once and stops after the
     attention of the deepest one; score maps are then built for one layer and one document at
     a time.  Memory beyond the model: the attention inputs of one batch for all given layers
-    (``len(layers) * batch * T * d_model`` float32) plus the maps of one layer and document.
+    (``len(layers) * batch * T * d_model`` float32) plus the maps of one layer and document;
+    before the passes, once, a float64 copy of the model for the adapter check
+    (:func:`_check_adapters`).
 
     Returns ``n_layers``, ``layers``, ``n_heads``, ``n_docs``, ``seq_len``, the settings,
     ``adapter_check``, ``profile`` (float32 ``[len(layers), Hq, T]``), ``raw_stats`` and
@@ -649,16 +691,13 @@ def characterize_model(model: nn.Module, ids: torch.Tensor, layers: list[int] | 
         raise ValueError(f"layers must be distinct indices in [0, {n_layers}), got {layers}")
     adapters = {layer: make_adapter(model, layer).to(device) for layer in layers}
     stats = {layer: _LayerStats(adapters[layer], T, min_query_pos, link_min_weight) for layer in layers}
-    check: dict[int, float] = {}
-
     with exact_matmul():
-        for sl, batch_ids in measure.batches(ids, batch, device):
-            first = sl.start == 0
-            xs, outs = _capture_layers(model, adapters, batch_ids, with_outputs=first)
+        # one document is enough to detect a wrong re-implementation
+        check = _check_adapters(model, layers, ids[:1].to(device), device)
+        for _sl, batch_ids in measure.batches(ids, batch, device):
+            xs, _ = _capture_layers(model, adapters, batch_ids)
             for layer in layers:
                 x = xs.pop(layer)
-                if first:  # one document is enough to detect a wrong re-implementation
-                    check[layer] = _check_adapter(adapters[layer], x[:1], outs.pop(layer))
                 stats[layer].add_means(x)
                 del x
         for layer in layers:
@@ -683,7 +722,8 @@ def characterize_model(model: nn.Module, ids: torch.Tensor, layers: list[int] | 
         "n_layers": n_layers, "layers": layers, "n_heads": geometry.n_q_heads, "n_docs": int(n_docs),
         "seq_len": int(T), "min_query_pos": int(min_query_pos), "link_min_weight": float(link_min_weight),
         "fold_rule": FOLD_RULE,
-        "adapter_check": {"rtol": ADAPTER_CHECK_RTOL, "rel_err_attn_out": [check[layer] for layer in layers]},
+        "adapter_check": {"rtol": ADAPTER_CHECK_RTOL, "dtype": "float64",
+                          "rel_err_attn_out": [check[layer] for layer in layers]},
         "table": table,
         "profile": np.stack(profiles).astype(np.float32),
         "raw_stats": raw_stats,
