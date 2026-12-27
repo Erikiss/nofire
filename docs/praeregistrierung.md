@@ -26,13 +26,13 @@ Qwen3-1.7B.
 
 Die Vorstufen (Daten, Pilot und Lauf der Kalibrierung an Qwen3-1.7B, Pilot an Pythia-410m,
 Charakterisierung) laufen seit dem 27.12.2026, 00:33 UTC, auf einer gemieteten GPU-Maschine
-mit dem Code von Commit `be290ee`. Beim Festschreiben lag keines ihrer Ergebnisse vor. Was
-die Läufe rechnen und messen, die Abschnitte 10 bis 12 und die Konfigurationen sind seit
-`be290ee` unverändert. Geändert haben sich danach Regeln der Auswertung (Abschnitte 4 bis 7:
-M_L, die Variante Fenster bei fehlenden Armen; Commit `7e6c38d`, vor dem Start der
-Vorstufen) und die Zahlen der Kennlinie (Abschnitte 13 und 14). Die Ergebnisdateien der
-Vorstufen tragen deshalb den Hash der Fassung dieser Datei von `be290ee`, und der Bericht des
-Hauptrasters kann zwei Commits nennen.
+mit dem Code von Commit `be290ee`. Keines ihrer Ergebnisse ist in diese Fassung
+eingeflossen. Was die Läufe rechnen und messen, die Abschnitte 10 bis 12 und die
+Konfigurationen sind seit `be290ee` unverändert. Geändert haben sich danach Regeln der
+Auswertung (Abschnitte 4 bis 7: M_L, die Variante Fenster bei fehlenden Armen; Commit
+`7e6c38d`, vor dem Start der Vorstufen) und die Zahlen der Kennlinie (Abschnitte 13 und 14).
+Die Ergebnisdateien der Vorstufen tragen deshalb den Hash der Fassung dieser Datei von
+`be290ee`, und der Bericht des Hauptrasters kann zwei Commits nennen.
 
 Die Entscheidungsregel ist in `dauerfeuer/endpoints.py` und `dauerfeuer/verdict.py`
 umgesetzt und dort gegen konstruierte Fälle mit bekanntem Urteil getestet. Bei einem
