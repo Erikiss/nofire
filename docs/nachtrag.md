@@ -25,7 +25,9 @@ gegen den gewählten Deckel-Arm) wurde nicht angewandt; diese Prüfungen sind ni
 bestanden. Gesichert sind alle Ergebnisdateien der
 Vorstufen, ohne Trainings-Checkpoints und Token-Pools, in `dauerfeuer_20261227T120800Z.tar.gz`
 (`python -m dauerfeuer.launch archive`, 27.12.2026, 12:08 UTC; 170 Dateien, 1 436 086 636
-Bytes, SHA-256 `11d8b72cfb5582a124b47935ba4385578cd5df5ce2fa87114d8b30cf8c2dbc1c`).
+Bytes, SHA-256 `11d8b72cfb5582a124b47935ba4385578cd5df5ce2fa87114d8b30cf8c2dbc1c`). Die
+Sicherung ist am 27.12.2026 auf Eriks Rechner heruntergeladen; ihr SHA-256 stimmt dort mit
+diesem überein.
 
 - Deckel 7 %: hält bei keiner der 16 Einstellungen; das Raster ist nach Regel 4 um Faktor 10
   und Koeffizient 0,1 erweitert. Nächstbeste Einstellung: Faktor 10, Koeffizient 10
