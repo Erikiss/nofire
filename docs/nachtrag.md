@@ -134,7 +134,12 @@ Query-Raten von 0,31 bis 0,79 %. Die Wahl des Budgets 7 % liegt nach der Erweite
 am Rand des Rasters, die von Deckel 5 %, Budget 5 % und LIN nicht. Die gewählten Werte dieser
 Familien stehen in `pilot_choice.json`; sie kommen hierher, sobald sie ausgelesen sind. Die
 Hochrechnung nach Abschnitt 12: 3 Seeds × 1,73 h = 5,20 Stunden auf A100-SXM4-40GB, unter der
-Schwelle von 48 Stunden.
+Schwelle von 48 Stunden. Gesichert sind alle Ergebnisdateien dieser Vorstufen, ohne
+Trainings-Checkpoints und Trainings-Tokens, mit Manifest, Auswertungsdokumenten und
+zurückgehaltenem Strom der zwei Token-Pools, in `dauerfeuer_20261227T224838Z.tar.gz`
+(`python -m dauerfeuer.launch archive`, 27.12.2026, 22:48 UTC; 221 Dateien, 1 907 867 381
+Bytes, SHA-256 `4612e46d801ca155efa69ed882d156a7e162717bc9db5eabc472b500e5c6cfa2`). Auf Eriks
+Rechner heruntergeladen ist sie noch nicht.
 
 Je Zelle des Piloten (Muster-KL, Output-nmse, größerer Anteil über dem 1,15-Fachen, mittlere
 Rate Query und Key; * = Regel 1 hält):
