@@ -93,8 +93,12 @@ before its first training step, and ``upstream`` and ``main-grid`` are separate 
 
 ``archive`` (sichern) writes ``OUT/sicherung/dauerfeuer_<UTC time>.tar.gz`` with every file under
 ``OUT/runs/`` and ``OUT/launch/`` except training checkpoints (``*.ckpt.pt`` and the temporary
-files of an interrupted save); the token pools (``OUT/data/``, the data root) are left out,
-weights are kept (stage 2 of the brief needs them).  It prints size and SHA-256 and writes the
+files of an interrupted save), and weights are kept (stage 2 of the brief needs them).  Of the
+token pools (``OUT/data/``, the data root) only the manifest, the evaluation documents and the
+held-out stream of each pool go in (``POOL_KEPT_FILES``, a few MB; an analysis of the weights on the
+evaluation documents needs them), under ``pools_ohne_training/<pool>/`` and not under the pool's own
+path, so that an unpacked archive never holds a pool whose manifest marks it complete without its
+training tokens; the training tokens are left out.  It prints size and SHA-256 and writes the
 SHA-256 next to the archive (``<archive>.sha256``, in the format of ``sha256sum``).
 
 GPUs (:func:`discover_gpus`).  ``--gpus`` names GPUs by index (as nvidia-smi counts them) or by
@@ -1140,6 +1144,12 @@ def _checkpoint_file(name: str) -> bool:
     return name.endswith(".ckpt.pt") or (".ckpt.pt." in name and name.endswith(".tmp"))
 
 
+# what the archive keeps of every token pool (the file names of dauerfeuer.pool: manifest, evaluation
+# documents, held-out stream; not the training tokens) and the folder it puts them in
+POOL_KEPT_FILES = ("manifest.json", "eval_docs.npy", "stream_val.npy")
+POOL_ARCHIVE_DIR = "pools_ohne_training"
+
+
 def run_archive(args: argparse.Namespace, rt: Runtime) -> int:
     """``archive`` (module docstring): the files are added sorted by their path relative to ``OUT``,
     under that path; the archive is written next to its final name and renamed when complete."""
@@ -1156,21 +1166,27 @@ def run_archive(args: argparse.Namespace, rt: Runtime) -> int:
                 dirnames[:] = []
                 continue
             files += [here / f for f in filenames if not _checkpoint_file(f)]
-    files.sort(key=lambda path: path.relative_to(out).as_posix())
+    kept = [(path, path.relative_to(out).as_posix()) for path in files]
+    pool_dirs = sorted(p for p in pools.iterdir() if (p / POOL_KEPT_FILES[0]).is_file()) if pools.is_dir() else []
+    for pool_dir in pool_dirs:
+        kept += [(pool_dir / name, f"{POOL_ARCHIVE_DIR}/{pool_dir.name}/{name}")
+                 for name in POOL_KEPT_FILES if (pool_dir / name).is_file()]
+    kept.sort(key=lambda item: item[1])
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(rt.now()))
     target = out / "sicherung" / f"dauerfeuer_{stamp}.tar.gz"
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + ".partial")
     with tarfile.open(partial, "w:gz") as tar:
-        for path in files:
-            tar.add(path, arcname=path.relative_to(out).as_posix(), recursive=False)
+        for path, arcname in kept:
+            tar.add(path, arcname=arcname, recursive=False)
     os.replace(partial, target)
     digest = sha256_file(target)
     checksum = target.with_name(target.name + ".sha256")
     checksum.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
     size = target.stat().st_size
-    print(f"Sicherung: {target}\n{len(files)} Dateien aus {out / 'runs'} und {out / 'launch'} (ohne Trainings-"
-          f"Checkpoints und Token-Pools)\nGröße: {size} Bytes ({number(size / 2**30)} GiB)\nSHA-256: {digest} "
+    print(f"Sicherung: {target}\n{len(kept)} Dateien: aus {out / 'runs'} und {out / 'launch'} ohne Trainings-"
+          f"Checkpoints, dazu von {len(pool_dirs)} Token-Pools Manifest, Auswertungsdokumente und zurückgehaltener "
+          f"Strom unter {POOL_ARCHIVE_DIR}/ (ohne Trainings-Tokens)\nGröße: {size} Bytes ({number(size / 2**30)} GiB)\nSHA-256: {digest} "
           f"(auch in {checksum})", flush=True)
     return 0
 

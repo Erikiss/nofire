@@ -1176,7 +1176,8 @@ def test_archive_keeps_results_and_weights_without_checkpoints_and_pools(tmp_pat
     assert (out / "sicherung" / f"{archive.name}.sha256").read_text() == f"{digest}  {archive.name}\n"
     text = capsys.readouterr().out
     assert f"SHA-256: {digest}" in text and f"Größe: {archive.stat().st_size} Bytes" in text
-    assert "4 Dateien" in text and not (out / "sicherung" / f"{archive.name}.partial").exists()
+    assert "4 Dateien" in text and "von 0 Token-Pools" in text
+    assert not (out / "sicherung" / f"{archive.name}.partial").exists()
 
     monkeypatch.setenv(DATA_ROOT_ENV, str(out / "runs" / "x" / "report"))  # the data root from the environment
     m.t = 1.0
@@ -1184,6 +1185,52 @@ def test_archive_keeps_results_and_weights_without_checkpoints_and_pools(tmp_pat
     with tarfile.open(out / "sicherung" / "dauerfeuer_20231114T221321Z.tar.gz") as tar:
         assert tar.getnames() == ["launch/hauptraster.log", "runs/pools/tag/tokens.bin",
                                   "runs/x/seed0/arms/A1/weights.pt"]
+
+
+def test_archive_keeps_the_evaluation_part_of_every_pool_outside_the_pool_path(tmp_path, monkeypatch, capsys):
+    """Of a complete pool (one with a manifest) the archive keeps manifest, evaluation documents and
+    held-out stream under pools_ohne_training/<pool>/, never the training tokens and never under the
+    pool's own path (an unpacked archive must not look like a complete pool)."""
+    from dauerfeuer import pool as pool_module
+
+    assert launch.POOL_KEPT_FILES == (pool_module.MANIFEST_FILE, pool_module.EVAL_DOCS_FILE,
+                                      pool_module.STREAM_VAL_FILE)
+    assert pool_module.TRAIN_FILE not in launch.POOL_KEPT_FILES
+    monkeypatch.delenv(DATA_ROOT_ENV, raising=False)
+    out = tmp_path / "out"
+    files = {
+        "runs/x/seed0/arms/A1/weights.pt": b"weights",
+        "data/pythia_tag/manifest.json": b"{}",
+        "data/pythia_tag/eval_docs.npy": b"eval documents",
+        "data/pythia_tag/stream_val.npy": b"held-out stream",
+        "data/pythia_tag/train.int32.bin": b"training tokens",
+        "data/half_built/train.int32.bin": b"a pool without manifest is not complete",
+        "data/stray.txt": b"not a pool",
+    }
+    for rel, data in files.items():
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_bytes(data)
+    assert run(Machine(None), ["archive", "--out", str(out)]) == 0
+    with tarfile.open(out / "sicherung" / "dauerfeuer_20231114T221320Z.tar.gz") as tar:
+        assert tar.getnames() == ["pools_ohne_training/pythia_tag/eval_docs.npy",
+                                  "pools_ohne_training/pythia_tag/manifest.json",
+                                  "pools_ohne_training/pythia_tag/stream_val.npy",
+                                  "runs/x/seed0/arms/A1/weights.pt"]
+        assert tar.extractfile("pools_ohne_training/pythia_tag/eval_docs.npy").read() == b"eval documents"
+    text = capsys.readouterr().out
+    assert "4 Dateien" in text and "von 1 Token-Pools" in text
+
+    elsewhere = tmp_path / "pools"  # a data root outside OUT
+    (elsewhere / "qwen_tag").mkdir(parents=True)
+    for name in launch.POOL_KEPT_FILES + (pool_module.TRAIN_FILE,):
+        (elsewhere / "qwen_tag" / name).write_bytes(name.encode())
+    m = Machine(None)
+    m.t = 1.0
+    assert run(m, ["archive", "--out", str(out), "--data-root", str(elsewhere)]) == 0
+    with tarfile.open(out / "sicherung" / "dauerfeuer_20231114T221321Z.tar.gz") as tar:
+        assert [n for n in tar.getnames() if n.startswith("pools_ohne_training/")] == [
+            "pools_ohne_training/qwen_tag/eval_docs.npy", "pools_ohne_training/qwen_tag/manifest.json",
+            "pools_ohne_training/qwen_tag/stream_val.npy"]
 
 
 def test_the_archive_is_named_by_utc_time_in_any_time_zone(tmp_path, monkeypatch, capsys):
