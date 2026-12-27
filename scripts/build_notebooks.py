@@ -14,7 +14,7 @@ from pathlib import Path
 import nbformat
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
 
-REPO = "Erikiss/dauegoodfire"
+REPO = "Erikiss/nofire"
 DEFAULT_REF = "claude/cool-thompson-krzd5p"
 NOTEBOOK_DIR = Path(__file__).resolve().parent.parent / "notebooks"
 
@@ -51,8 +51,8 @@ print(json.dumps(info))
 
 SETUP = '''# @title Repo holen und installieren
 # Auf Colab liegt das Repo unter /content/%(name)s, sonst unter $DAUERFEUER_REPO_DIR (absoluter Pfad) oder
-# ~/%(name)s; ein vorhandener Klon wird auf REF gebracht. Das Repo ist privat: Scheitert git ohne Token, holt
-# die Zelle ein GitHub-Token mit Lesezugriff, auf Colab aus dem Secret GITHUB_TOKEN, sonst aus der
+# ~/%(name)s; ein vorhandener Klon wird auf REF gebracht. Scheitert git ohne Token (etwa weil das Repo privat
+# ist), holt die Zelle ein GitHub-Token mit Lesezugriff, auf Colab aus dem Secret GITHUB_TOKEN, sonst aus der
 # Umgebungsvariable GITHUB_TOKEN oder per Abfrage. Das Token geht nur an diesen einen git-Aufruf, als HTTP-Header
 # in dessen Umgebung (GIT_CONFIG_*), nie in eine Adresse, ein Argument, eine Datei oder eine Ausgabe.
 import base64, getpass, json, os, re, shutil, subprocess, sys, sysconfig, urllib.parse
@@ -86,7 +86,7 @@ else:
     if not os.path.isabs(REPO_DIR):
         raise SystemExit(f"DAUERFEUER_REPO_DIR={REPO_DIR!r} ist kein absoluter Pfad.")
 REPO_URL = "https://github.com/%(repo)s.git"
-TOKEN_HILFE = ("Das Repo ist privat und braucht ein GitHub-Token mit Lesezugriff: auf Colab als Secret GITHUB_TOKEN "
+TOKEN_HILFE = ("Ist das Repo privat, braucht git ein GitHub-Token mit Lesezugriff: auf Colab als Secret GITHUB_TOKEN "
                "(Schlüssel-Symbol links, für dieses Notebook freigeben), sonst als Umgebungsvariable GITHUB_TOKEN "
                "oder bei der Abfrage eingeben.")
 # Umgebung der Befehle dieser Zelle: ohne das Token, ohne Ablaufprotokolle von git, ohne Passwortabfrage von git
@@ -495,8 +495,9 @@ NOTEBOOKS["08_eine_maschine.ipynb"] = notebook(
     "**Ergebnisse.** Alles bleibt auf der Maschine in `OUT`, bis die letzte Zelle es in ein Archiv packt "
     "(`OUT/sicherung/`, mit SHA-256); das Archiv herunterladen, bevor die Maschine endet. Drive ist nicht "
     "nötig; auf Colab geht `OUT` im eingehängten Drive wie in den anderen Notebooks. Außerhalb von Colab holt "
-    "die Zelle „Repo holen und installieren“ das Repo nach `$DAUERFEUER_REPO_DIR` oder `~/dauegoodfire`; das "
-    "GitHub-Token kommt dort aus der Umgebungsvariable `GITHUB_TOKEN` oder wird abgefragt. Dieses Notebook dort "
+    "die Zelle „Repo holen und installieren“ das Repo nach `$DAUERFEUER_REPO_DIR` oder `~/nofire`; ein "
+    "GitHub-Token braucht es nur, wenn das Repo privat ist (aus der Umgebungsvariable `GITHUB_TOKEN` oder "
+    "per Abfrage). Dieses Notebook dort "
     "als Kopie außerhalb des Klons öffnen, nie die Datei im Klon: Jupyter speichert in die geöffnete Datei, und "
     "jede Ergebnisdatei vermerkte den Code-Stand dann als „+dirty“.\n\n" + RESUME,
     [("code", "# @title Vorstufen\n"

@@ -20,29 +20,30 @@ und unstrukturiert ist.
 
 Jedes Notebook ist dünn: Es holt den Code, prüft die GPU und startet einen Befehl. Jeder Lauf
 setzt nach einer Unterbrechung dort fort, wo er stand; Zwischenstände und Ergebnisse liegen in
-`OUT` (z. B. ein Ordner im eingehängten Drive). Das Repo ist privat: Colab braucht Zugriff auf
-private GitHub-Repos (beim ersten Öffnen über GitHub anmelden und „Include private repos“
-wählen), und das Notebook braucht ein GitHub-Token mit Lesezugriff als Colab-Secret
+`OUT` (z. B. ein Ordner im eingehängten Drive). Das Repo ist öffentlich: Colab öffnet die
+Notebooks ohne Anmeldung, und ein GitHub-Token braucht es nicht. Wäre es wieder privat, bräuchte
+Colab Zugriff auf private GitHub-Repos (beim ersten Öffnen über GitHub anmelden und „Include
+private repos“ wählen) und das Notebook ein GitHub-Token mit Lesezugriff als Colab-Secret
 `GITHUB_TOKEN` (Schlüssel-Symbol links, für das Notebook freigeben).
 
 Die Links zeigen auf den Zweig `claude/cool-thompson-krzd5p`. Ob Colab den Schrägstrich im
 Zweignamen in einem Link richtig liest, ist nicht geprüft. Öffnet ein Link nicht, geht es über
-„Datei → Notebook öffnen → GitHub“: Repo `Erikiss/dauegoodfire`, Zweig
+„Datei → Notebook öffnen → GitHub“: Repo `Erikiss/nofire`, Zweig
 `claude/cool-thompson-krzd5p`, dann das Notebook wählen. Oder im Link den Zweig durch einen
 vollständigen Commit-SHA ersetzen (`…/blob/<40 Zeichen>/notebooks/…`). Den Code holt jedes
 Notebook selbst (Feld `REF`: Zweig oder vollständiger Commit-SHA).
 
 | Notebook | Zweck | GPU |
 |---|---|---|
-| [00 Rauchtest](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/00_rauchtest.ipynb) | die ganze Kette mit pythia-70m in Miniatur, inhaltlich wertlos | nein |
-| [01 Charakterisierung](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/01_charakterisierung.ipynb) | Heads des nativen Pythia-410m, Wahl der Schicht | ja (geht auch auf CPU, langsam) |
-| [02 Kalibrierung Qwen3](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/02_kalibrierung_qwen.ipynb) | Arm 1 auf Qwen3-1.7B, Schicht 12, gegen Tabelle 7 der Quelle | ja |
-| [03 Pilot Pythia](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/03_pilot_pythia.ipynb) | Lernraten-Faktor und Koeffizient nach der vorab festgelegten Regel | ja |
-| [04 Hauptraster Pythia](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/04_hauptraster_pythia.ipynb) | alle Arme, alle Seeds; startet erst nach Freigabe | ja |
-| [05 Auswertung](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/05_auswertung.ipynb) | Bericht und Urteil aus den Ergebnisdateien | nein |
-| [06 Checkpoints](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/06_checkpoints.ipynb) | explorativ: Trainings-Checkpoints von Pythia | ja |
-| [07 Qwen3 Arm 2](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/07_qwen_arm2.ipynb) | explorativ: Budget-Arm auf Qwen3-1.7B | ja |
-| [08 Eine Maschine](https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/claude/cool-thompson-krzd5p/notebooks/08_eine_maschine.ipynb) | alles auf einer Maschine mit mehreren GPUs: Vorstufen, Hauptraster mit Bericht, Sicherung | ja, mehrere eines Typs |
+| [00 Rauchtest](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/00_rauchtest.ipynb) | die ganze Kette mit pythia-70m in Miniatur, inhaltlich wertlos | nein |
+| [01 Charakterisierung](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/01_charakterisierung.ipynb) | Heads des nativen Pythia-410m, Wahl der Schicht | ja (geht auch auf CPU, langsam) |
+| [02 Kalibrierung Qwen3](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/02_kalibrierung_qwen.ipynb) | Arm 1 auf Qwen3-1.7B, Schicht 12, gegen Tabelle 7 der Quelle | ja |
+| [03 Pilot Pythia](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/03_pilot_pythia.ipynb) | Lernraten-Faktor und Koeffizient nach der vorab festgelegten Regel | ja |
+| [04 Hauptraster Pythia](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/04_hauptraster_pythia.ipynb) | alle Arme, alle Seeds; startet erst nach Freigabe | ja |
+| [05 Auswertung](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/05_auswertung.ipynb) | Bericht und Urteil aus den Ergebnisdateien | nein |
+| [06 Checkpoints](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/06_checkpoints.ipynb) | explorativ: Trainings-Checkpoints von Pythia | ja |
+| [07 Qwen3 Arm 2](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/07_qwen_arm2.ipynb) | explorativ: Budget-Arm auf Qwen3-1.7B | ja |
+| [08 Eine Maschine](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/08_eine_maschine.ipynb) | alles auf einer Maschine mit mehreren GPUs: Vorstufen, Hauptraster mit Bericht, Sicherung | ja, mehrere eines Typs |
 
 ## Ohne Colab: eine Maschine mit mehreren GPUs
 
@@ -56,18 +57,24 @@ hochladen (oder aus einem Klon nach `~` kopieren) und diese Kopie öffnen, nie d
 Jupyter speichert Ausgaben in die geöffnete Datei, und eine geänderte Datei im Klon lässt jede
 Ergebnisdatei den Code-Stand als „+dirty“ vermerken (der Bericht nennt das); ändert `REF` das
 Notebook, scheitert zudem der Checkout. Die Zelle „Repo holen und installieren“ klont das Repo selbst
-nach `~/dauegoodfire` (oder nach `$DAUERFEUER_REPO_DIR`, einem absoluten Pfad). Wer lieber im
-Terminal klont, ohne das Token in eine Adresse, eine Datei oder die Shell-Historie zu schreiben, setzt
-danach `DAUERFEUER_REPO_DIR` auf den Klon:
+nach `~/nofire` (oder nach `$DAUERFEUER_REPO_DIR`, einem absoluten Pfad). Wer lieber im Terminal
+klont, setzt danach `DAUERFEUER_REPO_DIR` auf den Klon:
+
+```bash
+git clone https://github.com/Erikiss/nofire.git ~/nofire
+```
+
+Wäre das Repo privat, ginge das ohne das Token in eine Adresse, eine Datei oder die
+Shell-Historie zu schreiben so:
 
 ```bash
 read -rs GITHUB_TOKEN && export GITHUB_TOKEN   # GitHub-Token mit Lesezugriff eingeben (ohne Anzeige)
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" \
-  git clone https://github.com/Erikiss/dauegoodfire.git ~/dauegoodfire
+  git clone https://github.com/Erikiss/nofire.git ~/nofire
 ```
 
-**Token.** Außerhalb von Colab nimmt die Zelle „Repo holen und installieren“ das Token aus der
+**Token.** Nur nötig, wenn das Repo privat ist. Außerhalb von Colab nimmt die Zelle „Repo holen und installieren“ das Token aus der
 Umgebungsvariable `GITHUB_TOKEN` (vor dem Start von Jupyter setzen, etwa wie oben mit `read -rs`)
 oder fragt danach. Es geht nur an den einen git-Aufruf, als Header in dessen Umgebung, nie in eine
 Adresse, eine Datei oder eine Ausgabe. `OUT` und ein gesetztes `DATA_ROOT` sind absolute Pfade (mit

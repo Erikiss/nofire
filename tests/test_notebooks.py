@@ -226,7 +226,7 @@ def test_colab_links_point_at_the_notebooks():
     mod = _builder()
     for name in mod.NOTEBOOKS:
         url = mod.colab_url(name)
-        assert url.startswith("https://colab.research.google.com/github/Erikiss/dauegoodfire/blob/")
+        assert url.startswith("https://colab.research.google.com/github/Erikiss/nofire/blob/")
         assert url.endswith(f"/notebooks/{name}")
 
 
@@ -320,7 +320,7 @@ def test_notebook_08_runs_the_launcher_after_the_guards_of_notebook_04(tmp_path,
 
 
 # --------------------------------------------------------------------------- SETUP outside and on Colab
-REPO_URL = "https://github.com/Erikiss/dauegoodfire.git"
+REPO_URL = "https://github.com/Erikiss/nofire.git"
 SECRET, ENV_TOKEN, PROMPTED = "ghp_FAKEsecret0123456789", "ghp_FAKEenv000", "ghp_FAKEprompt42"  # made up
 # AUTHORIZATION: basic base64("x-access-token:<token>"), the header of actions/checkout
 HEADERS = {SECRET: "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hwX0ZBS0VzZWNyZXQwMTIzNDU2Nzg5",
@@ -485,20 +485,20 @@ def test_setup_outside_colab_clones_with_the_prompted_token(tmp_path, monkeypatc
     shell = Shell(tokens=(PROMPTED,))
     ns, seen = _setup(tmp_path, monkeypatch, shell, colab=False)
     home = tmp_path / "home"
-    assert ns["REPO_DIR"] == str(home / "dauegoodfire") and ns["DATA_ROOT"] == str(home / "dauerfeuer_data")
+    assert ns["REPO_DIR"] == str(home / "nofire") and ns["DATA_ROOT"] == str(home / "dauerfeuer_data")
     assert ns["OUT"] == str(tmp_path / "out") and not ns["ON_COLAB"] and seen["mount"] == []
     assert seen["prompt"] == 1 and seen["secret"] == 0  # one prompt for clone and fetch
-    fetch = ["git", "-C", str(home / "dauegoodfire"), "fetch", "--quiet", "origin", "claude/cool-thompson-krzd5p"]
+    fetch = ["git", "-C", str(home / "nofire"), "fetch", "--quiet", "origin", "claude/cool-thompson-krzd5p"]
     assert shell.git() == [
-        ["git", "clone", "--quiet", REPO_URL, str(home / "dauegoodfire")], ["git", "--version"],
-        ["git", "clone", "--quiet", REPO_URL, str(home / "dauegoodfire")], fetch, ["git", "--version"], fetch,
-        ["git", "-C", str(home / "dauegoodfire"), "checkout", "--quiet", "FETCH_HEAD"],
-        ["git", "-C", str(home / "dauegoodfire"), "status", "--porcelain"], ["git", "rev-parse", "HEAD"]]
+        ["git", "clone", "--quiet", REPO_URL, str(home / "nofire")], ["git", "--version"],
+        ["git", "clone", "--quiet", REPO_URL, str(home / "nofire")], fetch, ["git", "--version"], fetch,
+        ["git", "-C", str(home / "nofire"), "checkout", "--quiet", "FETCH_HEAD"],
+        ["git", "-C", str(home / "nofire"), "status", "--porcelain"], ["git", "rev-parse", "HEAD"]]
     retried = [env for args, env in shell.calls if _headers(env)]
     assert len(retried) == 2 and all(_headers(env) == [HEADERS[PROMPTED]] and env["GIT_CONFIG_COUNT"] == "1"
                                      and env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
                                      for env in retried)
-    assert seen["chdir"] == [str(home / "dauegoodfire")] and ns["_token"] == []
+    assert seen["chdir"] == [str(home / "nofire")] and ns["_token"] == []
     text = capsys.readouterr().out
     assert "Code-Stand: 0123abcd" in text and "PyTorch 2.4.0, CUDA 12.1" in text
     assert "GPU: keine sichtbar (die Befehle laufen auf der CPU)" in text and "Achtung" not in text
@@ -514,7 +514,7 @@ def test_setup_token_order_colab_secret_then_environment_then_prompt(tmp_path, m
     shell = Shell(tokens=(SECRET,))
     ns, seen = _setup(tmp_path, monkeypatch, shell, colab=True, secret=SECRET, env_token=ENV_TOKEN)
     assert (seen["secret"], seen["prompt"]) == (1, 0) and seen["mount"] == ["/content/drive"]
-    assert ns["REPO_DIR"] == "/content/dauegoodfire" and ns["DATA_ROOT"] == "/content/dauerfeuer_data"
+    assert ns["REPO_DIR"] == "/content/nofire" and ns["DATA_ROOT"] == "/content/dauerfeuer_data"
     assert "/content/dauerfeuer_data" in seen["makedirs"]
     _assert_token_kept(SECRET, shell, capsys.readouterr().out, tmp_path)
     # without a secret: the environment variable, never the prompt
@@ -560,7 +560,7 @@ def test_setup_stops_without_a_working_token_and_names_both_ways(tmp_path, monke
 def test_setup_repo_dir_data_root_and_a_clone_with_credentials_in_its_url(tmp_path, monkeypatch, capsys):
     clone = tmp_path / "klon"
     (clone / ".git").mkdir(parents=True)
-    shell = Shell(tokens=(), origin="https://x-access-token:ghp_FAKEold999@github.com/Erikiss/dauegoodfire.git")
+    shell = Shell(tokens=(), origin="https://x-access-token:ghp_FAKEold999@github.com/Erikiss/nofire.git")
     home = tmp_path / "home"
     ns, seen = _setup(tmp_path, monkeypatch, shell, colab=False, environ={"DAUERFEUER_REPO_DIR": str(clone)},
                       params={"OUT": str(home / "ergebnisse"), "DATA_ROOT": str(home / "pools")})
@@ -571,7 +571,7 @@ def test_setup_repo_dir_data_root_and_a_clone_with_credentials_in_its_url(tmp_pa
     text = capsys.readouterr().out
     assert f"Die Adresse von origin enthielt Zugangsdaten; sie ist jetzt {REPO_URL}" in text
     assert "ghp_FAKEold999" not in text
-    for origin in (REPO_URL, "git@github.com:Erikiss/dauegoodfire.git"):  # nothing to reset
+    for origin in (REPO_URL, "git@github.com:Erikiss/nofire.git"):  # nothing to reset
         shell = Shell(tokens=(), origin=origin)
         _setup(tmp_path, monkeypatch, shell, colab=False, environ={"DAUERFEUER_REPO_DIR": str(clone)})
         assert not any(args[3:5] == ["remote", "set-url"] for args in shell.git())
@@ -628,7 +628,7 @@ def test_setup_warns_about_local_changes_and_explains_a_failed_checkout(tmp_path
     shell = Shell(tokens=(), status=" M notebooks/08_eine_maschine.ipynb\n?? ergebnisse/\n")
     _setup(tmp_path, monkeypatch, shell, colab=False)
     text = capsys.readouterr().out
-    assert (f"Achtung: Der Klon {tmp_path / 'home' / 'dauegoodfire'} hat lokale Änderungen (2, z. B. "
+    assert (f"Achtung: Der Klon {tmp_path / 'home' / 'nofire'} hat lokale Änderungen (2, z. B. "
             "notebooks/08_eine_maschine.ipynb). Jede Ergebnisdatei vermerkt den Code-Stand dann als „+dirty“") in text
     error = ("error: Your local changes to the following files would be overwritten by checkout:\n"
              "\tnotebooks/08_eine_maschine.ipynb")
@@ -636,7 +636,7 @@ def test_setup_warns_about_local_changes_and_explains_a_failed_checkout(tmp_path
     with pytest.raises(SystemExit) as stop:
         _setup(tmp_path, monkeypatch, shell, colab=False)
     assert str(stop.value).startswith(f"git checkout von claude/cool-thompson-krzd5p in "
-                                      f"{tmp_path / 'home' / 'dauegoodfire'} fehlgeschlagen: {error} Meist sind es lokale "
+                                      f"{tmp_path / 'home' / 'nofire'} fehlgeschlagen: {error} Meist sind es lokale "
                                       "Änderungen im Klon")
     assert not any(args[:3] == [sys.executable, "-m", "pip"] for args, _ in shell.calls)
 

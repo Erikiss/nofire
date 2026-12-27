@@ -444,7 +444,7 @@ nicht im Repo.
 
 | Abweichung | Grund |
 |---|---|
-| Repo heißt `dauegoodfire`, nicht `dauerfeuer-pythia` | Die Sitzung war bereits an dieses private Repo gebunden; ein zweites anzulegen hätte den Stand geteilt. |
+| Repo heißt `nofire` (vorher `dauegoodfire`), nicht `dauerfeuer-pythia` | Die Sitzung war bereits an dieses Repo gebunden; ein zweites anzulegen hätte den Stand geteilt. Erik hat es vor dem Festschreiben umbenannt und öffentlich gemacht. |
 | AdamW statt NorMuonH | siehe Abschnitt 2 |
 | Query-Neuronen (und beide Seiten von LIN) lesen die zentrierte Eingabe x − c mit festem c | Ohne sie verstummt mit AdamW und Straight-Through-Gradient die Mehrheit der Query-Neuronen von Arm 1 (Abschnitt 2, gemessen auf Pythia-410m). Die Funktionsklasse ist dieselbe, die exportierten Neuronen haben die Form der Quelle. |
 | 200 statt 24 Auswertungsdokumente | Bootstrap über Dokumente braucht mehr als 24 Einheiten |
