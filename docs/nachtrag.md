@@ -494,5 +494,8 @@ laufen deshalb in einem Ausgabeordner ohne Ergebnisse von Rezept B.
 Prüfung vor dem Einsatz: Sondierung 8 (CPU, Pythia-410m, Schicht 10, A1 mit Faktor 1 und
 Koeffizient 10, 1 220 Schritte zu 2 Sequenzen auf 256 Trainingssequenzen, Seed 0; dieselben
 Daten, Batches und Messungen wie Lauf 7 mit Rezept B, `checks/sondierung_deckel/README.md`)
-läuft. Sie entscheidet nichts; der Pilot auf der GPU entscheidet nach Abschnitt 10. Ihr
-Ergebnis kommt hierher.
+lief am 27.12.2026 bis 23:07 UTC. Sie entscheidet nichts; der Pilot auf der GPU entscheidet nach
+Abschnitt 10. Ergebnis auf dem ganzen zurückgehaltenen Strom (262 144 Tokens): Regel 1 hält (Query
+über dem 1,15-Fachen des Deckels 0,00 %, Key 0,15 %, kein dichtes Neuron). Die mittlere
+Query-Rate liegt bei 3,99 %, und kein Query-Neuron feuert auf weniger als 1 % der Tokens (mit
+Rezept B in Lauf 7: 2,32 % und 32,9 %). Der Treue-Fehler liegt bei 0,954 gegen 1,191 mit B.

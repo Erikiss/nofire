@@ -515,6 +515,23 @@ Messungen, Regel 1 des Piloten, mittlere Rate und die Anteile der Neuronen unter
 beiden Seiten sowie der Treue-Fehler auf dem zurückgehaltenen Strom. Eine Folge für die GPU hat
 der Lauf nicht: Dort entscheidet der Pilot mit Rezept C nach Abschnitt 10 der Präregistrierung.
 
-### Ergebnis von Lauf 8
+### Ergebnis von Lauf 8: Die Query-Seite verstummt nicht
 
-Steht aus; der Lauf läuft seit dem 27.12.2026.
+Der Lauf ging am 27.12.2026 um 23:07 UTC zu Ende; zwischendurch war er angehalten, solange hier
+die Tests liefen. Die Schlussmessung auf dem ganzen zurückgehaltenen Strom (256 Sequenzen,
+262 144 Tokens, gefaltete Gewichte; `sondierung8_C_L10_final.json`, Verlauf in
+`sondierung8_C_L10.jsonl`), neben Rezept B aus Lauf 7:
+
+| Rezept | Regel 1 | Query über 8,05 % | Key über 8,05 % | dicht | Query: Mittel | Key: Mittel | Query unter 1 % | Key unter 1 % | Treue-Fehler |
+|---|---|---|---|---|---|---|---|---|---|
+| B (Lauf 7) | hält | 0,88 % | 0,39 % | 0 | 2,32 % | 3,98 % | 32,9 % | 0,10 % | 1,191 (Muster-KL 0,713, Ausgabe-NMSE 0,478) |
+| C | hält | 0,00 % | 0,15 % | 0 | 3,99 % | 3,93 % | 0,0 % | 0,05 % | 0,954 (Muster-KL 0,536, Ausgabe-NMSE 0,418) |
+
+Mit Rezept C feuert jedes Query-Neuron auf mindestens 1 % der Tokens; das höchste liegt bei
+6,97 %, unter dem Deckel. Regel 1 hält, und der Treue-Fehler ist kleiner als mit B. Bei 0 liegt
+auf der Query-Seite deshalb keines; auf der Key-Seite zeigt die Schlussmessung das nicht getrennt,
+in der letzten Zwischenmessung (16 Sequenzen, nach Schritt 1 220) lag keines bei 0. Eine Folge hat
+das nach den Kriterien nicht: Ob Rezept C auf der GPU so arbeitet, entscheidet der Pilot.
+
+Grenzen wie in Lauf 7: ein Seed, 2 Sequenzen je Schritt statt 16, jede der 256
+Trainingssequenzen kommt etwa zehnmal vor; 4 Threads statt 2.
