@@ -131,8 +131,9 @@ Key-Neuronen bei 4,0 %. Bei Faktor 1 lagen in jeder Spalte 1,3 bis 1,6 % der Neu
 1,15-Fachen, bei einer mittleren Query-Rate von 2,8 bis 3,0 %. Mit Deckel 5 % (A1c5) halten drei
 Zellen (Faktor 3 mit Koeffizient 10, Faktor 10 mit Koeffizient 1 und 10), mit mittleren
 Query-Raten von 0,31 bis 0,79 %. Die Wahl des Budgets 7 % liegt nach der Erweiterung ebenfalls
-am Rand des Rasters, die von Deckel 5 %, Budget 5 % und LIN nicht. Die gewählten Werte dieser
-Familien stehen in `pilot_choice.json`; sie kommen hierher, sobald sie ausgelesen sind. Die
+am Rand des Rasters, die von Deckel 5 %, Budget 5 % und LIN nicht. Gewählt sind (am 28.12.2026
+aus `pilot_choice.json` ausgelesen): Budget 7 % Faktor 10 mit Koeffizient 1, Deckel 5 % Faktor 3
+mit Koeffizient 10, Budget 5 % Faktor 3 mit Koeffizient 100, LIN Faktor 3. Die
 Hochrechnung nach Abschnitt 12: 3 Seeds × 1,73 h = 5,20 Stunden auf A100-SXM4-40GB, unter der
 Schwelle von 48 Stunden. Gesichert sind alle Ergebnisdateien dieser Vorstufen, ohne
 Trainings-Checkpoints und Trainings-Tokens, mit Manifest, Auswertungsdokumenten und
@@ -160,6 +161,53 @@ Warum: Ausgang des Piloten nach Abschnitt 10.
 Wirkung auf die Auswertung: Das Tor lässt das Hauptraster zu. Es ist mit Rezept B nicht
 gestartet, weil die Kalibrierung mit Rezept B verfehlt ist (Eintrag unter „Kalibrierung“). Mit
 Rezept C (unter „Abweichungen nach dem Festschreiben“) läuft der Pilot neu.
+
+### 2026-12-28 – Pilot mit Rezept C: Tor frei, alle Wahlen im Inneren des Rasters
+Was: Die Vorstufen liefen ein drittes Mal, ab 27.12.2026, 22:59:59 UTC, mit dem Code von
+`2a47b07` (Rezept C, unter „Abweichungen nach dem Festschreiben“), auf derselben Maschine mit
+drei der vier A100-SXM4-40GB (`python -m dauerfeuer.launch upstream --out ~/df_out_c
+--data-root ~/df_out/data --gpus 0,1,2`), in einem neuen Ausgabeordner ohne Ergebnisse von
+Rezept B; die Token-Pools der ersten Vorstufen wurden wiederverwendet. Der Pilot von
+`configs/pythia410m_core.yaml` brauchte 1 h 48 min und war am 28.12.2026 um 00:49 UTC fertig.
+Sein Tor ist frei, ohne Blocker. Gewählt sind (`pilot_choice.json`, am 28.12.2026 auf der
+Maschine ausgelesen; `eligible` ist die Zahl der Einstellungen, unter denen gewählt wurde):
+
+| Familie | Lernraten-Faktor | Koeffizient | `eligible` | am Rand |
+|---|---|---|---|---|
+| Deckel 7 % | 3 | 1 | 9 | nein |
+| Budget 7 % | 3 | 1 | 15 | nein |
+| LIN | 3 | – | 4 | nein |
+| Deckel 5 % | 3 | 1 | 9 | nein |
+| Budget 5 % | 3 | 1 | 9 | nein |
+
+Mit Deckel 7 % hält Regel 1 in neun Zellen, Faktor 1, 3 und 10 mit Koeffizient 1, 10 und 100;
+bei Faktor 0,3 und bei Koeffizient 0,1 liegen 1,1 bis 3,5 % der Neuronen einer Seite über dem
+1,15-Fachen des Deckels. Das Raster ist um Faktor 10 und Koeffizient 0,1 erweitert, und die
+Wahl liegt in seinem Inneren. Dort liegen auf dem zurückgehaltenen Strom die Muster-KL bei
+0,25, die Output-nmse bei 0,17, der größere der beiden Anteile über dem 1,15-Fachen des Deckels
+bei 0,29 % und die mittlere Rate auf beiden Seiten bei 5,0 %. In allen 16 Zellen liegen die
+mittleren Raten beider Seiten zwischen 2,8 und 5,8 %: Die Query-Seite verstummt nicht. Mit
+Deckel 5 % hält Regel 1 in denselben neun Zellen; an der Wahl liegen 0,34 % der Neuronen über
+dem 1,15-Fachen, und die mittlere Rate liegt auf beiden Seiten bei 3,4 %.
+
+Hochrechnung nach Abschnitt 12: 3 Seeds × 1,86574 h = 5,59722 Stunden auf A100-SXM4-40GB,
+unter der Schwelle von 48 Stunden. Gekürzt wird nicht.
+
+Endgültige Konfiguration (Abschnitt 2): `configs/pythia410m_core.yaml` bleibt, wie der Pilot
+sie hatte, mit den Seeds 0, 1 und 2, den Schaltern der Regel wie am 26.12.2026 übernommen und
+ohne Kürzung. `config_sha256`:
+`eeab6cee3fe79e4d92dd7f662a06ec28821708cde3eccef35018f7185aa99313` (so in `pilot_choice.json`,
+und so berechnet ihn der Code aus der Datei); SHA-256 der Datei in `2a47b07`:
+`50a822018a136d08df8d384c18cb40d595ddb39a67eaee5dc78e355c5a78bc3f`.
+
+Wirkung: Das Tor ist frei, und die Kalibrierung mit Rezept C ist bestanden (unter
+„Kalibrierung an Qwen3-1.7B“). Die gewählten Werte, die Hochrechnung mit der Entscheidung über
+Kürzungen, der Hash der endgültigen Konfiguration und der SHA-256 von `report/calibration.json`
+stehen hier und dort, wie der Eintrag „Rezept C“ es vor dem Hauptraster verlangt. Damit gilt
+Eriks Freigabe für den Weg ohne Blocker (26.12.2026). Das Hauptraster läuft mit dem Code von
+`2a47b07` im selben Ausgabeordner auf GPU 0 bis 2 (`python -m dauerfeuer.launch main-grid --out
+~/df_out_c --data-root ~/df_out/data --gpus 0,1,2 --explorative`); die Läufe der Notebooks 06
+und 07 folgen auf denselben GPUs, explorativ. Start und Ende kommen hierher.
 
 ## Kalibrierung an Qwen3-1.7B (Abschnitt 10)
 
@@ -208,8 +256,8 @@ ersten Trainingsschritt des Hauptrasters vorliegt. Bleibt es dieser, besteht die
 ### 2026-12-27 – Kalibrierung mit Rezept B verfehlt, allein an n80
 Was: Der Pilot von `configs/qwen3_calibration.yaml` (34 min 37 s) hat ein freies Tor: Sieben
 Einstellungen halten den Deckel, alle mit Faktor 3 oder 10, mit mittleren Query-Raten von 0,13
-bis 0,95 %. Arm 1 lief mit der gewählten Einstellung (sie steht in `pilot_choice.json` und kommt
-hierher, sobald sie ausgelesen ist), Seed 0, über 100 M Tokens (`run-all`
+bis 0,95 %. Arm 1 lief mit der gewählten Einstellung (Faktor 3 mit Koeffizient 1, im Inneren des
+Rasters; am 28.12.2026 aus `pilot_choice.json` ausgelesen), Seed 0, über 100 M Tokens (`run-all`
 samt Messung: 47 min 08 s); der Bericht lag am 27.12.2026 um 18:45 UTC vor. Ergebnis in
 `report/calibration.json`: verfehlt; nicht erfüllt ist allein n80; es fehlt kein Wert. SHA-256
 der Datei: `448333b868f6f518e0d24a7872590ec9f12e723ad7015c3698478d237c083f33`.
@@ -264,6 +312,55 @@ nicht gestartet. Die Vorstufen laufen mit Rezept C neu (unter „Abweichungen na
 Festschreiben“); für ein Hauptraster mit Rezept C zählt dessen eigener Kalibrierungslauf.
 „Der letzte Kalibrierungslauf“ (Abschnitt 10) heißt dabei: der letzte im Ausgabeordner des
 Hauptrasters, also mit demselben Rezept; so liest es der Code (`dauerfeuer/pins.py`).
+
+### 2026-12-28 – Kalibrierung mit Rezept C bestanden
+Was: Der Pilot von `configs/qwen3_calibration.yaml` (36 min 42 s) hat ein freies Tor: 14
+Einstellungen halten den Deckel. Gewählt ist Faktor 3 mit Koeffizient 0,1. Das Raster ist um
+Faktor 10 und Koeffizient 0,1 erweitert, und die Wahl liegt danach am Rand, beim kleinsten
+Koeffizienten; nach Abschnitt 10, Regel 4, bleibt sie, und das steht hier. An der Wahl liegen
+im Piloten 0,54 % der Neuronen über dem 1,15-Fachen des Deckels, die mittleren Raten bei 5,2
+und 5,3 %. Arm 1 lief mit dieser Einstellung, Seed 0, über 100 M Tokens (`run-all` samt
+Messung: 47 min 43 s), mit dem Code von `2a47b07` im Ausgabeordner `~/df_out_c`. Ergebnis in
+`report/calibration.json`: bestanden; kein Wert liegt außerhalb eines Faktors 3, es fehlt
+keiner. SHA-256 der Datei: `790ffb886465ccaf7ac3aae2913615e37a61583fc3faaf7943577072ba75ea92`;
+`config_sha256` der Kalibrierung:
+`57fbc5e027468f2285a69a32b7d27a0e3f4b52c3e97e94b83216c606afae18d2`, gleich dem aus der
+Konfiguration berechneten. Das ist der letzte Kalibrierungslauf im Ausgabeordner des
+Hauptrasters; nach ihm richtet sich Abschnitt 10.
+
+| Prüfung (Abschnitt 10) | Wert | Bezug | erfüllt |
+|---|---|---|---|
+| Next-Token-KL (KN) innerhalb Faktor 10 von Tabelle 7 | 0,00679 | 0,0062 | ja, 1,09-mal so hoch |
+| Attention-KL (KA) innerhalb Faktor 10 von Tabelle 7 | 0,213 | 0,200 | ja, 1,07-mal so hoch |
+| n80 innerhalb Faktor 10 von Tabelle 7 | 252 | 322 | ja, 1,28-mal so klein |
+| Cancellation zwischen 1,06 und 7,0 | 1,476 | 1,60 | ja |
+| Deckel: dichte Neuronen tragen je Seite höchstens 1 % des Credits | hält (0 und 0) | – | ja |
+| Skala: KN unter Mittelwert-Ablation, KA unter gleichverteilter Attention | 0,00679 und 0,213 | 0,0522 und 3,19 | ja |
+
+Die Cancellation hat einen Überschuss über 1 von 0,476 gegen 0,60. Im Lauf lagen 1,15 % der
+Query- und 0,83 % der Key-Neuronen über dem 1,15-Fachen des Deckels (47 von 4 096 und 17 von
+2 048), mehr als im Piloten an derselben Einstellung. Für die Kalibrierung zählt der Deckel wie
+in der Quelle über den Credit dichter Neuronen; die Grenze von Regel 1 im Hauptraster
+(höchstens 1 % je Seite) hätte dieser Lauf auf der Query-Seite knapp verfehlt.
+
+Die Neuronen auf den 200 Auswertungsdokumenten (`seed0/eval/A1.json` und `A1.npz`, am
+28.12.2026 auf der Maschine ausgelesen), neben Rezept B:
+
+| | Rezept C | Rezept B |
+|---|---|---|
+| Query-Neuronen, die auf keinem Token feuern | 178 von 4 096 | 3 564 von 4 096 |
+| Query-Neuronen aktiv je Head und Token | 13,3 | 1,33 |
+| mittlere Rate der Query-Neuronen | 5,18 % | 0,52 % |
+| Key-Neuronen, die auf keinem Token feuern | 54 von 2 048 | 33 von 2 048 |
+| Key-Neuronen aktiv je Head und Token | 13,3 | 12,5 |
+| mittlere Rate der Key-Neuronen | 5,20 % | 4,88 % |
+| starke Links mit positiver Masse (n80 definiert) | 244 523 von 244 523 | 174 516 von 244 523 |
+| n80, Median über diese Links | 252 | 25 |
+
+Mit Rezept C liegt n80 je Art des Links bei 151 (eigene Position, 20 693 Links), 246 (vorherige
+Position, 52 711) und 273 (alle anderen, 171 119), je Head zwischen 94 und 588; die Quantile 10,
+25, 50, 75 und 90 % sind 80, 146, 252, 426 und 655. Das passt zur Annahme im Eintrag „Rezept
+C“, n80 sei mit Rezept B an der fast stummen Query-Seite gescheitert.
 
 ## Schicht des Hauptrasters (Abschnitt 11)
 
