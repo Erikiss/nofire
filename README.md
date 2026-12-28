@@ -15,6 +15,7 @@ und unstrukturiert ist.
 - Nachtrag (alles nach dem Festschreiben): [`docs/nachtrag.md`](docs/nachtrag.md)
 - Befund (das Ergebnis): [`docs/befund.md`](docs/befund.md)
 - [Dauerfeuer relativ zur Entropie, Teil 2](docs/entropie.md) (explorativ)
+- Semantische Probe zum ungeklärten Rest: `python -m dauerfeuer.semantik --out OUT --data-root DATA [--offset 1024]`, Ergebnis im [Befund](docs/befund.md), Abschnitt 5 (explorativ)
 - Zweite Stufe (SPD/VPD, Centered J-Lens), erst wenn die erste steht: [`docs/stufe2_plan.md`](docs/stufe2_plan.md)
 
 ## Notebooks (Colab)

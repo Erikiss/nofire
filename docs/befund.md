@@ -373,4 +373,76 @@ Intervalle laufen nur über Dokumente.
 **Abgleiche.** H(t−1) und S stimmen exakt mit den gespeicherten Werten des Hauptrasters überein,
 die neu berechnete KA-Lücke bis auf 1,2e-7. Die dichten Mengen sind so groß wie in Abschnitt 1.
 
+**Semantische Probe zum ungeklärten Rest.** Sie ist explorativ und hat keinen Einfluss auf das
+Urteil (`python -m dauerfeuer.semantik`, Commit `1606fa6`). Gefragt ist, welche Textsorten den
+Teil der KA-Lücke tragen, den S, H(t−1) und H(t) nicht erklären. Die Probe liest die Werte der
+Entropie-Auswertung aus Fenster 0 und 1024 und rechnet kein Modell.
+
+- *Methode.*
+  - Sieben Kategorien standen vor dem ersten Ergebnis fest. Zwei folgen den Themen einer Auswahl
+    aus Eriks anderer Arbeit: Zeilen mit Linux-, Docker- oder Kubernetes-Wörtern und Zeilen mit
+    Fehlerwörtern. Dazu kommen Codezeilen, Tokens mit Ziffer, Tokens mit Nicht-ASCII-Byte, reiner
+    Leerraum und reine Satzzeichen. Die Wortlisten sind Annahmen.
+  - Je Dokument kommt die Pile-Teilmenge aus dem Manifest.
+  - Gerechnet wird wie in Punkt 4 innerhalb von Dokument und Positionsbereich, mit 2000
+    Ziehungen ganzer Dokumente je Seed. Ohne Kategorien gibt die Zerlegung die Zahlen aus Punkt 4
+    genau wieder.
+  - Der Rest teilt sich in zwei Teile. Die *Zusammensetzung* kommt daher, aus welchen Dokumenten
+    und Positionsbereichen die Tokens der Terzile stammen. Der Rest *innerhalb* bleibt innerhalb
+    der Dokumente übrig.
+- *Wo der Rest liegt (Fenster 0).*
+  - Über alle Heads ist der Rest 0,0041 / 0,0046 / 0,0045 von 0,0166 / 0,0164 / 0,0152.
+    Davon sind 0,0013 [−0,0016; 0,0040] / 0,0020 / 0,0019 Zusammensetzung, und innerhalb der
+    Dokumente bleiben 0,0027 / 0,0026 / 0,0026.
+  - In den inhaltlichen Heads ist der Rest knapp die Hälfte des Anstiegs (in Seed 0 0,027 von
+    0,058). Zwei Drittel davon sind Zusammensetzung (0,018 [0,011; 0,026]).
+  - Diese Zusammensetzung tragen fast ganz Dokumente aus Github (0,009) und Pile-CC (0,007).
+    Dort ist die Lücke stark negativ, und dort liegen viele vorhersagbare Tokens.
+- *Die vorab festgelegten Kategorien erklären fast nichts.* (Modell mit H(t), Seed 0)
+  - Über alle Heads senken sie den Rest in Fenster 0 von 0,0038 auf 0,0037 und in Fenster 1024
+    von 0,0062 auf 0,0061.
+  - Zeilen mit Fehlerwörtern (7624 Tokens in 43 Dokumenten) haben über alle Heads ein Residuum
+    von −0,0002 [−0,0021; 0,0017].
+  - Linux, Docker und Kubernetes sind in den Pile-Daten zu selten, um etwas zu tragen: 577
+    Tokens in 10 Dokumenten. Kein Residuum ist von null zu unterscheiden.
+  - Ziffern liegen über alle Heads unter der Erwartung (−0,0098 [−0,015; −0,005]),
+    Nicht-ASCII-Tokens darüber (0,0082 [0,0045; 0,013]). Das gilt in allen Seeds und beiden
+    Fenstern, trägt aber zum Rest kaum bei.
+- *Glücksrad.* Gelesen habe ich in Fenster 0 die Tokens mit dem größten Residuum, über die Seeds
+  gemittelt. Zwei Muster fielen auf, und keins davon ist ein Thema:
+  - Wo A2 viel schlechter ist als erwartet, wiederholt der Text oft etwas, das schon da war.
+    Beispiele sind dieselbe Hex-Zeichenkette dreimal, ein zitierter Absatz und eine UUID.
+  - Wo die dichten Query-Neuronen von A2 am stärksten schweigen, steht das Token fast immer
+    mitten in einem Wort („Go|alk|ickers“, „N|ank|ai“, „hex|ade|cimal“).
+  - Daraus wurden zwei Kategorien. Ein *wiederholtes Tokenpaar* liegt vor, wenn das Paar aus t−1
+    und t im Fenster schon vorkam. Dazu kommt das *Wortinnere*. Weil beide erst nach dem Lesen
+    entstanden, sind sie an Fenster 1024 geprüft. Das ist anderer Text, aber aus denselben 200
+    Dokumenten.
+- *Fenster 1024.* Beide Muster halten in allen drei Seeds, mit Intervallen ohne null.
+  - Bei wiederholten Paaren (74 009 Tokens) liegt die Lücke der inhaltlichen Heads unter der
+    Erwartung: −0,025 [−0,029; −0,022] / −0,025 / −0,023, über alle Heads −0,0076 / −0,0076 /
+    −0,0068. Die dichten Query-Neuronen feuern dort 2,7 / 2,5 / 2,8 Prozentpunkte mehr.
+  - Im Wortinneren (15 695 Tokens) liegt sie darüber: +0,023 [0,017; 0,030] / 0,022 / 0,017 in
+    den inhaltlichen Heads, +0,012 / 0,011 / 0,009 über alle. Die dichten Query-Neuronen feuern
+    dort 2,2 / 2,5 / 2,5 Prozentpunkte weniger.
+  - Diese zwei Kategorien halbieren den Rest innerhalb der Dokumente. Über alle Heads sinkt er in
+    Seed 0 von 0,0026 auf 0,0013, in den inhaltlichen Heads von 0,0086 auf 0,0037. Die Seeds 1
+    und 2 und Fenster 0 zeigen dasselbe.
+  - Die Zusammensetzung bleibt (0,0036 über alle Heads, 0,030 in den inhaltlichen). Innerhalb
+    der Dokumente lässt sie sich nicht erklären.
+- *Lesart.*
+  - Die Themen der Auswahl erklären den Rest nicht.
+  - Innerhalb der Dokumente erklärt ihn zur Hälfte Textmechanik, nicht Bedeutung: Kopieren aus
+    dem Kontext und das Fortsetzen von Wörtern. Zwischen den Dokumenten wirkt die Textsorte, vor
+    allem Code und Web-Text.
+  - Über alle Heads ist der Rest in Fenster 1024 0,0064 von 0,0204. Mit H(t) und den zwei neuen
+    Kategorien bleiben 0,0048: 0,0036 Zusammensetzung [0,0000; 0,0072] und 0,0013 innerhalb der
+    Dokumente.
+  - Eine Auffälligkeit, nicht geprüft: Je mehr die dichten Query-Neuronen in einer
+    Pile-Teilmenge feuern, desto negativer ist dort die Lücke der inhaltlichen Heads. Die
+    Spanne reicht von DM Mathematics (56 %, +0,025) bis Github (74 %, −0,050). Spearman über die
+    zehn Teilmengen ist −0,84 in Fenster 0 und −0,90 in Fenster 1024 (Seed 0, aus Abschnitt 3
+    des Berichts). Die meisten Tokenkategorien zeigen dieselbe Richtung, Leerraum nicht. Es sind
+    zehn Punkte aus einem Querschnitt.
+
 **Nicht gelaufen:** die zweite Stufe (`docs/stufe2_plan.md`).

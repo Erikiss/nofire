@@ -514,6 +514,41 @@ er Codex' Startauftrag weitergereicht.
 Wirkung auf die Auswertung: keine. Das Urteil bleibt „nicht entscheidbar“. Das Ergebnis steht als
 explorativ im Befund, Abschnitt 5.
 
+### 2026-12-28 – Explorativ: semantische Probe zum ungeklärten Rest
+Was: Erik bat, den Teil der KA-Lücke, den Surprisal und Entropie nicht erklären, über die
+Bedeutung des Textes zu prüfen. Als Material nannte er eine Auswahl aus anderer Arbeit. Deren
+Neuronen stammen aus einem anderen Modell und lassen sich nicht auf die Q/K-Neuronen hier
+abbilden; übertragbar sind nur Themen und Texte. Dafür habe ich `dauerfeuer/semantik.py` mit Tests
+gebaut. Es liest die Ergebnisse der Entropie-Auswertung und rechnet kein Modell.
+- **Vorgehen:**
+  - Sieben Kategorien standen vorab fest. Der erste Lauf auf Fenster 0 hatte den Commit
+    `5bdbae0`.
+  - Nach dem Lesen des Glücksrads kamen zwei Kategorien hinzu, geprüft an Fenster 1024 (Commit
+    `eff2e51`).
+  - Zuletzt kamen zwei Modellvarianten dazu, die den Rest nach vorab festgelegten und neuen
+    Kategorien trennen (Commit `1606fa6`). Mit diesem Stand sind beide Fenster zuletzt gerechnet.
+    Die Ziehungen sind dieselben, also enthält diese Ausgabe auch die Zahlen der früheren Läufe.
+- **Lauf:** am 28.12.2026 zwischen 14:17 und 14:26 UTC auf der CPU derselben Maschine, je Fenster
+  wenige Sekunden. Der Befehl war
+  `python -m dauerfeuer.semantik --out ~/df_out_c --data-root ~/df_out/data --offset 0`, dann
+  derselbe mit `--offset 1024`. Die Ausgabe liegt unter `~/df_out_c/explorativ/semantik/`.
+- **Abgleiche:** Ohne Kategorien gibt die Zerlegung die Werte der Entropie-Auswertung genau wieder
+  (über alle Heads 0,0166 / 0,0164 / 0,0152, Rest 0,0041 / 0,0046 / 0,0045). Ein Test prüft
+  dasselbe an Kunstdaten.
+- **Gesichert:** `semantik.tar.gz` (62 043 Bytes, SHA-256
+  `f60808cd19e80ebf60597c671ed130f0847beaeaffbec6c3e35ac82775c4e643`). Die Datei ist auf Eriks
+  Rechner heruntergeladen, ihr SHA-256 dort geprüft.
+- **Abweichungen:**
+  - Zwei Kategorien kamen erst nach dem Lesen der Ergebnisse hinzu. Geprüft sind sie an anderem
+    Text, aber an denselben Dokumenten.
+  - Die Wortlisten und die Schwelle für Themen-Dokumente (drei Treffer im Fenster) sind Annahmen.
+  - Die Lesart des Glücksrads ist meine.
+
+Warum: Erik wollte am 28.12.2026, dass der ungeklärte Rest über die Semantik geprüft wird.
+
+Wirkung auf die Auswertung: keine. Das Urteil bleibt „nicht entscheidbar“. Das Ergebnis steht als
+explorativ im Befund, Abschnitt 5.
+
 ## Entscheidungen nach Abschnitt 13
 
 ### 2026-12-26 – Alle Vorgaben übernommen, Hauptraster vorab freigegeben
