@@ -16,6 +16,7 @@ dependencies = [
     "scipy>=1.11",
     "pandas>=2.0",
     "matplotlib>=3.8",
+    "fonttools>=4.22",
     "pyyaml>=6.0",
     "safetensors>=0.4",
     "zstandard>=0.22",
