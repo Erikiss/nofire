@@ -51,7 +51,7 @@ def test_token_kinds_and_full_seed():
                                 draws(docs, 20, 0))
     rec = out["outcomes"]["gap_inhalt"]
     assert rec["rest"]["value"] is not None and set(rec["rest_by_model"]) == {
-        "basis", "mit_H", "mit_Kategorien", "mit_beidem"}
+        "basis", "mit_H", "mit_Kategorien", "mit_beidem", "mit_H_vorab", "mit_H_neu"}
     assert out["residual"]["dicht_q"].shape == (docs, length)
     res = dict(offset=0, reps=20, seeds={"0": out, "1": out}, wheel={k: [] for k in ("gap_plus", "gap_minus", "dicht_minus")})
     out.pop("residual")

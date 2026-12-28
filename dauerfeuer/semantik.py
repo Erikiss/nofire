@@ -159,10 +159,12 @@ def analyze_seed(gap_content, gap_all, dense_q, native, kinds, groups, edges, we
     base = [native["surprisal"], native["prior_h"]]
     structural = base + [native["h"]]
     dummies = [kinds[k] for k in TOKEN_KINDS]
+    pre, post = [kinds[k] for k in TOKEN_KINDS if k not in POST_HOC], [kinds[k] for k in POST_HOC]
     out = dict(tercile_edges=tercile_edges, outcomes={}, residual={})
     for name, y in (("gap_inhalt", gap_content), ("gap_alle", gap_all), ("dicht_q", dense_q)):
         models = {"basis": base, "mit_H": structural, "mit_Kategorien": base + dummies,
-                  "mit_beidem": structural + dummies}
+                  "mit_beidem": structural + dummies, "mit_H_vorab": structural + pre,
+                  "mit_H_neu": structural + post}
         fits = {m: Fit(y, xs, cells, valid, weights) for m, xs in models.items()}
         splits = {m: f.split(labels, groups if m == "basis" else None) for m, f in fits.items()}
         b = splits["basis"]
@@ -251,6 +253,10 @@ def render(res) -> str:
                            ("davon Zusammensetzung", lambda x: x["comp"]),
                            ("davon innerhalb", lambda x: x["within"]),
                            ("Rest, Modell mit H(t)", lambda x: x["rest_by_model"]["mit_H"]),
+                           ("Rest, Modell mit H(t) und den vorab festgelegten Kategorien",
+                            lambda x: x["rest_by_model"]["mit_H_vorab"]),
+                           ("Rest, Modell mit H(t) und den zwei neuen Kategorien",
+                            lambda x: x["rest_by_model"]["mit_H_neu"]),
                            ("Rest, Modell mit Kategorien", lambda x: x["rest_by_model"]["mit_Kategorien"]),
                            ("Rest, Modell mit beidem", lambda x: x["rest_by_model"]["mit_beidem"]),
                            ("Beitrag der Kategorien (mit beidem)", lambda x: x["kinds_part"].get("mit_beidem"))):
