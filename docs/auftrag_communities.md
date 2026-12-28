@@ -268,7 +268,48 @@ Daraus folgen vier Vorgaben.
      des vorigen.
    - Der Bericht nennt den Hash der Auswahl.
 
-## 6. Fragen
+## 6. Anschluss an aktuelle Arbeiten von BurnyCoder
+
+Drei öffentliche Repos von BurnyCoder aus den letzten Tagen berühren diese Frage. Baue den Auftrag
+so, dass sich die Ergebnisse in ihren Begriffen besprechen lassen. Was hier steht, ist Claudes
+Lesart der READMEs vom 28.12.2026. Lies die Repos selbst und belege jede übernommene Definition mit
+dem Commit.
+
+- **Identifizierbarkeit von ReLU-Netzen.**
+  - Quelle: `math-proof-width-one-layers-and-identifiability-in-relu-anetworks`, Commit `2997221`,
+    ein Lean-Beweis vom 27.12.2026.
+  - Kern laut README: Eine ReLU kann eine positive Verschiebung addieren, und die nächste affine
+    Abbildung nimmt sie auf. Solche Parameter sind nicht identifizierbar.
+  - Als Analogie übertragen, nicht als Beweis: Ein Neuron, das immer feuert, arbeitet linear, und
+    die nächste lineare Abbildung könnte es aufnehmen. Das ist der Dauerauftrag aus Abschnitt 5,
+    Punkt 2. Identifizierbar ist nur das Schalten.
+  - Folge für F2: Prüfe neben dem Anteil feuernder Neuronen auch die Aus-Ereignisse. Wann schweigt
+    ein dichtes Neuron? Das Wortinnere ist ein bekanntes Beispiel.
+- **Erklärungen per Simulation prüfen.**
+  - Quelle: `verifiable-mechanistic-interpretability-by-grading-explanations-using-simulations`,
+    Commit `a11184d`, Stand 22.12.2026.
+  - Kern laut README: Ein Agent baut aus einer geschriebenen Erklärung ein Netz nach und sieht
+    dabei die Gewichte nicht. Verglichen werden die Antwortwahrscheinlichkeiten und die
+    Ähnlichkeit der inneren Zustände (HS).
+  - Die Brücke von Llama zu Pythia stellt eine Frage derselben Art: Wie gut sagen die Zustände des
+    einen Netzes die des anderen voraus? Berichte dafür zusätzlich ein Maß im Sinn seiner HS. Die
+    Definition übernimmst du aus seinem Repo.
+  - Dazu kommt Frage F8 (Abschnitt 7).
+- **Frühere Schichten wiederverwenden.**
+  - Quelle: `hyperconnections-attention-residuals-diffusion-llm`, Commit `719ea93`, Stand
+    27.12.2026.
+  - Kern laut README: mHC hält mehrere Vektoren je Token. AttnRes mischt die Ausgaben früherer
+    Schichten.
+  - Das passt zum Kassenbuch. Der übliche Residualstrom zeigt nur den Kontostand; AttnRes liest
+    einzelne Buchungen früherer Schichten.
+  - Folge: Berichte die Community-Signale auch je Schicht ihrer Mitglieder, als Buchungen je
+    Schicht. Gefragt ist, ob frühe oder späte Buchungen Feuern und Rest tragen.
+- **Mehrere Auflösungen.**
+  - Quelle: `top-ai-papers-visualized-alphaxiv`. Es clustert laut Beschreibung „multiscale“;
+    gelesen hat Claude das Repo nicht.
+  - Folge: Hat das Release mehrere Auflösungen γ, berichte die bestätigten Ergebnisse je γ.
+
+## 7. Fragen
 
 - Ausgewählt wird nur auf Fenster 0, geprüft nur auf Fenster 1024.
 - Wie viele Communities du auswählst, legst du vor dem Lauf fest (Annahme). Berichte auch, wie
@@ -306,8 +347,19 @@ Daraus folgen vier Vorgaben.
   - Erklären die Verweise auf frühere Blöcke (Abschnitt 5, Punkt 3) den Rest innerhalb über das
     wiederholte Tokenpaar hinaus? Das wäre Kopieren auf der Ebene der Communities.
   - Erklärt der Kontoauszug die Zusammensetzung?
+- **F8, Erklärung als Simulation.** Der Lauf hat dafür zwei Stufen.
+  - `--stage auswahl` liest nur Fenster 0. Diese Stufe schreibt Beispiele je ausgewählter
+    Community und schreibt die Auswahl fest.
+  - Danach schreibt Claude je Community eine Erklärung in einem Satz, nur aus diesen Beispielen.
+    Dazu kommt eine Regel als regulärer Ausdruck über den Text um das Token, in einer JSON-Datei.
+    Beides geht mit Hash ins Laufbuch.
+  - `--stage pruefung` prüft die Hash-Kette und liest erst dann Fenster 1024.
+  - Gefragt ist: Sagt die Regel das Community-Signal und das Feuern besser voraus als vertauschte
+    Erklärungen?
+  - Sprengt F8 den Rahmen, baue die Stufen so, dass F8 sich später nachrüsten lässt, und sag es in
+    der Rückgabe.
 
-## 7. Kontrollen
+## 8. Kontrollen
 
 - Die Pythia-Werte werden mit der Entropie-Auswertung abgeglichen, wie in `semantik.py` und
   `sequenzen_measure._compare`.
@@ -321,7 +373,7 @@ Daraus folgen vier Vorgaben.
 - Eine Rechnung ohne die 15 Dokumente, die sich mit dem Trainingsstrom überlappen.
 - Jede Zahl steht mit Seed, Fenster und 95-%-Intervall. Ein Strich steht, wo nichts schätzbar ist.
 
-## 8. Ressourcen
+## 9. Ressourcen
 
 - Die GPU-Maschine:
   - 4× A100-40GB, rund 39 GB Platte frei.
@@ -341,10 +393,10 @@ Daraus folgen vier Vorgaben.
     prüft.
 - Release-Dateien: Nenne für jede Datei, die der Lauf braucht, Name, Größe, SHA-256 und Herkunft.
 
-## 9. Lieferung
+## 10. Lieferung
 
 - **Code:** `dauerfeuer/communities*.py`, gestartet mit
-  `python -m dauerfeuer.communities --out OUT --data-root DATA --release PFAD …`.
+  `python -m dauerfeuer.communities --out OUT --data-root DATA --release PFAD --stage auswahl|pruefung …`.
 - **Tests:** CPU-Tests ohne Netz, mit synthetischen Daten. Sie decken ab:
   - den Abgleich nach Bytes, auch Mehrbytezeichen und Tokens über eine Grenze;
   - dass es keinen Vorgriff gibt;
@@ -354,7 +406,8 @@ Daraus folgen vier Vorgaben.
   - den Abbruch, wenn eine Prüfung fehlschlägt;
   - dass die Bücher schließen;
   - dass Fenster 1024 erst nach dem festgeschriebenen Auswahl-Eintrag gelesen wird;
-  - die Hash-Kette des Laufbuchs.
+  - die Hash-Kette des Laufbuchs;
+  - den Abbruch der Prüfstufe, wenn die Hash-Kette ungültig ist oder die Auswahl fehlt.
 - **Methode:** `docs/communities.md`, auf Deutsch.
 - **Ausgabe des Laufs:**
   - Er schreibt `bericht.md`, `summary.json` und `ledger.jsonl` nach `OUT/explorativ/communities/`.
