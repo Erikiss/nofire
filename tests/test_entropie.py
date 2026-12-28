@@ -91,6 +91,8 @@ def test_archive_cli_matches_grid_and_deduplicates_switches(tmp_path, monkeypatc
     report = (dest / "bericht.md").read_text()
     assert result["exploratory"] and result["device"] == "cpu"
     assert "explorativ" in report and "KA-Lücke" in report
+    assert result["qwen"]["status"] == "missing" and "Vergleich offen" in report
+    assert "Bei gleicher Zahl" in report and "Doppelpunkt" in report
     assert ("Frage 3 bleibt" in report) == (n_docs < 10)
     assert {p: sha256_file(p) for p in inputs} == inputs
     assert np.array_equal(entropie._documents(cfg, paths, None)[0], sess.pool.eval_docs)
@@ -105,6 +107,8 @@ def test_archive_cli_matches_grid_and_deduplicates_switches(tmp_path, monkeypatc
             assert np.isnan(state["surprisal"][:, 0]).all()
             assert np.array_equal(state["h"][:, :-1], state["prior_h"][:, 1:])
             assert not state["switch_pair"][:, 0].any()
+            np.testing.assert_array_equal(state["switch_complete"], state["switch_pair"])
+            assert not state["switch_colon"].any()
             pairs[:, off:off + cfg.data.seq_len] += state["switch_pair"]
             changes.extend(np.diff(state["h"].astype(float), axis=1)[state["switch_pair"][:, 1:]])
         for seed in cfg.seeds:
@@ -127,6 +131,8 @@ def test_archive_cli_matches_grid_and_deduplicates_switches(tmp_path, monkeypatc
                         z[np.repeat(np.arange(len(rows)), rows), data[key + "neuron"]] = data[key + "relu"]
                         np.testing.assert_allclose(z.reshape(expected.shape), expected, atol=1e-5)
             res = result["seeds"][str(seed)]
+            assert res["windows"][str(off)]["fixed_count"]["A2_q"]["eligible_heads"] == 4
+            assert res["switch"]["groups"]["other"]["n"] == res["switch"]["n"]
             assert res["windows"][str(off)]["grid_abs_error"]["max"] < 1e-5
             if n_docs < 10:
                 assert res["switch"]["estimates"] == {}

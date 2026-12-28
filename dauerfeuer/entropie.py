@@ -21,11 +21,13 @@ from . import evaluate, measure, precision
 from .adapters import load_model, make_adapter
 from .config import load_config
 from .data import check_pool
+from .entropie_context import context_effects
 from .entropie_measure import native_batch, seed_batch
+from .entropie_qwen import qwen_analysis
 from .entropie_report import render
-from .entropie_script import script_onsets
+from .entropie_script import event_groups, script_events
 from .entropie_stats import (BUDGET, MIN_DOCUMENTS, MIN_SWITCHES, PATHS, SIDES, analyze_window,
-                             draws, native_states, switch_analysis)
+                             draws, native_states, switch_controls)
 from .neurons import load_folded
 from .paths import RunPaths
 from .pool import EVAL_DOCS_FILE, MANIFEST_FILE
@@ -185,7 +187,7 @@ def run(cfg, out, data_root=None, device="auto", reps=2000, batch_docs=None):
     adapter = make_adapter(model, cfg.model.layer).to(dev)
     if len(classes) != adapter.geometry.n_q_heads:
         raise ValueError("Wrong number of head classes")
-    onsets = script_onsets(tokenizer, docs)
+    onsets, split = script_events(tokenizer, docs)
     result = dict(exploratory=True, experiment=cfg.name, model=cfg.model.name, revision=cfg.model.revision,
                   layer=cfg.model.layer, head_classes=classes, heads_sha256=class_hash, config_sha256=config_sha(cfg),
                   eval_docs_sha256=digest, provenance=provenance(), device=dev.type, batch_docs=batch,
@@ -199,7 +201,7 @@ def run(cfg, out, data_root=None, device="auto", reps=2000, batch_docs=None):
         dense = {a: {s: torch.as_tensor(m, device=dev) for s, m in sides.items()}
                  for a, sides in masks[seed].items()}
         params[seed] = weights, dense
-        totals[seed] = defaultdict(lambda: np.zeros((n, 2)))
+        totals[seed] = defaultdict(lambda: defaultdict(lambda: np.zeros((n, 2))))
         sizes = {f"{a}_{s}": m.sum(-1) for a, sides in masks[seed].items() for s, m in sides.items()}
         result["seeds"][seed] = dict(sources=sources, dense_sizes=sizes, windows={})
 
@@ -209,7 +211,7 @@ def run(cfg, out, data_root=None, device="auto", reps=2000, batch_docs=None):
     for seed in cfg.seeds:
         atomic_save_npz(dest / f"seed{seed}_masks.npz",
                         **{f"{a}_{s}": m for a, sides in masks[seed].items() for s, m in sides.items()})
-    counts = np.zeros(n, dtype=np.int64)
+    counts = defaultdict(lambda: np.zeros(n, dtype=np.int64))
     covered = 0
     for oi, offset in enumerate(offsets):
         log(f"Offset {offset}")
@@ -221,8 +223,11 @@ def run(cfg, out, data_root=None, device="auto", reps=2000, batch_docs=None):
         events = state["switch"].copy()
         events[:, :max(1, covered - offset)] = False
         covered = offset + length
-        counts += events.sum(1)
-        atomic_save_npz(directory / "native.npz", **state, switch_pair=events)
+        groups = event_groups(tokenizer, docs[:, window], events, split[:, window])
+        for name, mask in groups.items():
+            counts[name] += mask.sum(1)
+        atomic_save_npz(directory / "native.npz", **state, switch_pair=events,
+                        switch_complete=groups["complete"], switch_colon=groups["colon"])
         result["windows"][offset] = dict(u_p70=threshold, n_high=int(state["high_u"].sum()),
                                          switch_pairs=int(events.sum()),
                                          native_abs_error=_native_errors(paths, oi, state))
@@ -230,7 +235,8 @@ def run(cfg, out, data_root=None, device="auto", reps=2000, batch_docs=None):
             log(f"  Seed {seed}: document bootstrap and token output")
             data = tokens.pop(seed)
             stats = analyze_window(state, data, masks[seed], classes, cfg.eval.early_pos_edges,
-                                   bootstrap, events, totals[seed])
+                                   bootstrap, groups, totals[seed])
+            stats["fixed_count"] = context_effects(state, data, masks[seed], cfg.eval.early_pos_edges, bootstrap)
             if refs[seed] is not None:
                 err = np.abs(data["ka_gap"].mean(-1, dtype=np.float64) - refs[seed][oi])
                 stats["grid_abs_error"] = dict(mean=float(err.mean()), max=float(err.max()))
@@ -238,7 +244,8 @@ def run(cfg, out, data_root=None, device="auto", reps=2000, batch_docs=None):
             _save_tokens(directory / f"seed{seed}.npz", data)
             del data
     for seed in cfg.seeds:
-        result["seeds"][seed]["switch"] = switch_analysis(totals[seed], counts, bootstrap)
+        result["seeds"][seed]["switch"] = switch_controls(totals[seed], counts, bootstrap)
+    result["qwen"] = qwen_analysis(out, reps)
     result["seconds"] = time.monotonic() - start
     report = render(result)
     write_json(dest / "summary.json", result)

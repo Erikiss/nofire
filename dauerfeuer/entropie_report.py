@@ -81,9 +81,18 @@ def _switches(lines, switch):
               f"{switch['n']} auswertbare Wechsel in {switch['documents']} Dokumenten. "
               "Jeder Wechsel geht einmal ein, im Fenster mit dem längsten verfügbaren linken Kontext. "
               "Beide Messungen eines Paares liegen im selben Fenster.", ""]
+    groups = switch["groups"]
+    complete, colon, other = (groups[name] for name in ("complete", "colon", "other"))
+    lines += [f"Bei {switch['n'] - complete['n']} Paaren liegt eine der beiden Vorhersagen mitten "
+              "in einem UTF-8-Zeichen. Die zusätzliche Auswertung lässt diese Paare weg. "
+              "Die Mindestmenge gilt für jede Gruppe getrennt.", ""]
+    _table(lines, ["Auswahl", "Paare", "Dokumente", "Δ H in Nats"],
+           [[label, g["n"], g["documents"], _ci(g["estimates"].get("h", {}).get("delta"))]
+            for label, g in (("Alle", switch), ("Intakte Grenzen", complete),
+                             ("Davon mit Doppelpunkt", colon), ("Davon ohne Doppelpunkt", other))])
     estimates = switch["estimates"]
     if not estimates:
-        lines += ["Frage 3 bleibt wegen zu weniger Wechsel oder Dokumente offen.", ""]
+        lines += ["Frage 3 bleibt offen. Es gibt zu wenige Wechsel oder zu wenige Dokumente mit Wechseln.", ""]
         return
     lines += ["Die Differenz vergleicht das erste betroffene Token mit seinem unmittelbaren Vorgänger. "
               "Ein Wechsel kann auch mit anderen Änderungen im Text zusammenfallen.", ""]
@@ -94,10 +103,20 @@ def _switches(lines, switch):
     for arm in BUDGET:
         for side in SIDES:
             for group, label in (("dense", "dicht"), ("sparse", "sparsam"), ("diff", "dicht − sparsam")):
-                keys.append((f"{arm} {side} {label} (%)", f"{arm}_{side}_{group}_rate"))
-    rows = [[label, *[_ci(estimates.get(key, {}).get(k)) for k in ("before", "onset", "delta")]]
+                unit = "Prozentpunkte" if group == "diff" else "%"
+                keys.append((f"{arm} {side} {label} ({unit})", f"{arm}_{side}_{group}_rate"))
+    rows = [[label, *[_ci(estimates.get(key, {}).get(k)) for k in ("before", "onset", "delta")],
+             _ci(complete["estimates"].get(key, {}).get("delta"))]
             for label, key in keys]
-    _table(lines, ["Größe", "Davor", "Am Wechsel", "Differenz"], rows)
+    _table(lines, ["Größe", "Davor", "Am Wechsel", "Differenz", "Differenz bei intakten Grenzen"], rows)
+    if not switch["colon_minus_other"]:
+        lines += ["Der Vergleich mit und ohne Doppelpunkt bleibt offen. "
+                  "Mindestens eine Gruppe erreicht die Mindestmenge nicht.", ""]
+    else:
+        rows = [[label, _ci(colon["estimates"][key]["delta"]), _ci(other["estimates"][key]["delta"]),
+                 _ci(switch["colon_minus_other"][key])]
+                for label, key in keys if key in switch["colon_minus_other"]]
+        _table(lines, ["Größe", "Δ mit Doppelpunkt", "Δ ohne Doppelpunkt", "Δ mit − Δ ohne"], rows)
 
 
 def _ka(lines, window):
@@ -146,6 +165,65 @@ def _ka(lines, window):
             for group, e in fits["with_current"].items()])
 
 
+def render_context(result):
+    lines = ["#### Bei gleicher Zahl aktiver Neuronen", "",
+             "Diese explorative Kontrolle greift die Idee fester Häufigkeiten aus "
+             "`neuron-communities` (`graph/census.py`) auf. Sie verwendet weder das dortige "
+             "Curveball-Verfahren noch Klassifikationen aus Llama. "
+             "Innerhalb jedes Heads und jeder Seite vergleichen wir nur Tokens im selben Dokument "
+             "und Positionsbereich mit exakt gleicher Gesamtzahl aktiver Neuronen. "
+             "Die Zielgröße ist der aktive Anteil unter den dichten minus der unter den sparsamen "
+             "Neuronen in Prozentpunkten. Bei gleicher Gesamtzahl bedeutet ein positiver Wert der "
+             "Steigung eine Verschiebung zu den dichten Neuronen.", "",
+             "Zwei getrennte Regressionen schätzen die Änderung pro Nat H(t) und den Unterschied "
+             "zwischen hohem und niedrigem u. Für u entfällt die erste Position. Es zählen nur Gruppen, "
+             "in denen der jeweilige Prädiktor variiert. Die Tabelle nennt die beitragenden Heads "
+             "unter allen mit beiden Neuronengruppen. Sie zählen gleich. Dokumente und Tokenpositionen "
+             "zählen jeweils einmal, sobald mindestens ein Head beiträgt. "
+             "Die Aufteilung bei fester Summe erlaubt keine kausale Deutung.", ""]
+    rows = []
+    for key, arm in result.items():
+        for label, field in (("β H(t)", "beta_h"), ("u hoch − niedrig", "delta_u")):
+            stat = arm[field]
+            rows.append([*key.split("_"), label, f"{stat['heads']}/{arm['eligible_heads']}",
+                         stat["documents"], stat["tokens"], _ci(stat["estimate"])])
+    _table(lines, ["Arm", "Seite", "Vergleich", "Heads", "Dokumente", "Tokens", "Effekt"], rows)
+    return lines
+
+
+def render_qwen(result):
+    """Render the optional Qwen comparison separately from all Pythia seeds."""
+    lines = ["## Qwen3-1.7B · explorativer Vergleich zu Frage 4", ""]
+    if result["status"] != "available":
+        return lines + [f"Vergleich offen. {result['reason']}", ""]
+    lines += [f"{result['model']}, Revision `{result['revision']}`, Schicht {result['layer']}, "
+              f"Seed 0. Die Lücke ist KA von A1 aus `qwen3_calibration` minus KA von A2 aus "
+              f"`qwen3_arm2`. Beide verwenden dieselben {result['documents']} Qwen-Dokumente. "
+              "Die Auswertung bleibt von Pythia getrennt.", "",
+              "Die gespeicherten KA-Werte sind über die Query-Heads gemittelt. Die nativen Werte "
+              "stammen aus der Kalibrierung, mit den Werten des A2-Laufs abgeglichen "
+              "(angenommene Toleranz 0,0001 Nat). H(t−1) und S gehen ab dem zweiten Token "
+              "bis zum Fensterende ein. Für H(t) fehlt die letzte Vorhersage. "
+              "Die mittlere Lücke umfasst alle Positionen.", ""]
+    rows = []
+    for offset, ka in result["windows"].items():
+        for key, name in (("surprisal", "S"), ("residual", "S − H(t−1)"), ("prior_h", "H(t−1)")):
+            split = ka["terciles"][key]["groups"]["all"]
+            rows.append([offset, name, *map(_ci, split["means"]), _ci(split["upper_minus_lower"])])
+    _table(lines, ["Offset", "Terzile nach", "Unten", "Mitte", "Oben", "Oben − unten"], rows)
+    lines += ["Das gemeinsame Modell und die Zerlegung des Surprisal-Trends folgen Abschnitt 4. "
+              "Die Intervalle beruhen auf gepaarten Ziehungen ganzer Qwen-Dokumente.", ""]
+    rows = []
+    for offset, ka in result["windows"].items():
+        fit = ka["fits"]["prior_and_surprisal"]["all"]
+        parts = ka["surprisal_trend"]["all"]
+        rows.append([offset, _ci(ka["mean_gap"]), _ci(fit["prior_h"]), _ci(fit["surprisal"]),
+                     *[_ci(parts[k]) for k in ("prior_h", "surprisal", "difference", "remainder")]])
+    _table(lines, ["Offset", "Mittlere Lücke", "β H(t−1)", "β S", "Über H(t−1)", "Über S",
+                   "H-Beitrag − S-Beitrag", "Rest"], rows)
+    return lines
+
+
 def render(result):
     model = result["model"]
     sizes = [f"{result['head_classes'].count(c)} {name}" for c, name in CLASSES.items()
@@ -169,7 +247,8 @@ def render(result):
              "Die Gruppen werden ausschließlich für Messgrößen der Arme verwendet.",
              "- β ist eine lineare Steigung pro Nat innerhalb desselben Dokuments und Positionsbereichs "
              f"(Grenzen bei {', '.join(map(str, result['position_edges']))}). Die beiden H-Steigungen "
-             "in Abschnitt 1 und 2 stammen aus getrennten Modellen. Mittelwerte und Δ u sind unbereinigt. "
+             "in Abschnitt 1 und 2 stammen aus getrennten Modellen. Mittelwerte und Δ u sind außer "
+             "beim Vergleich mit fester Gesamtzahl unbereinigt. "
              "Jeder berücksichtigte Head zählt gleich.",
              "- Für einen Schriftwechsel müssen zwei aufeinanderfolgende Buchstaben mit bestimmbarer "
              "Unicode-Schrift im selben Dokument verschiedene Schriften haben. Zeichen ohne solche "
@@ -182,10 +261,24 @@ def render(result):
              "berücksichtigen weder die Streuung zwischen Seeds noch Mehrfachvergleiche. "
              "Positiv oder negativ heißt, dass das Intervall vollständig auf dieser Seite von null liegt. "
              "Ein Strich steht für einen nicht schätzbaren Wert.", "",
-             "Die Tabellen verwenden Offset 0. Abschnitt 3 deckt den gesamten gespeicherten Text ab. "
+             "Die Pythia-Tabellen verwenden Offset 0. Abschnitt 3 deckt den gesamten gespeicherten Text ab. "
              "Die überlappenden Fenster werden sonst getrennt ausgewertet. "
              "`summary.json` enthält alle Fenster, Einzelheads, Gruppengrößen der Terzile und die Zahl "
-             "gültiger Bootstrap-Ziehungen je Schätzwert.", ""]
+             "gültiger Bootstrap-Ziehungen je Schätzwert.", "",
+             "## Bezug zu Neuron Atlas und Neuron Communities", "",
+             "Der Atlas beschreibt für Qwen3.6-35B-A3B einen Doppelpunkt vor einem Namen in "
+             "Originalschrift (Pol `L24_E169_N160__pos`, Modus 4 ab 0). Die Community `212167` "
+             "in Llama-3.1-8B beschreibt die Schriftwahl nach einer Sprachangabe. Wir prüfen deshalb, "
+             "ob vor dem Wechsel-Token ein ASCII-Doppelpunkt steht. Nur der bisherige Fenstertext "
+             "zählt. Wir überspringen Leerzeichen und Tabulatoren am Ende. Die Annahme, dass dieses "
+             "Merkmal einen Wechsel ankündigen kann, ist unsicher. Es erfasst auch andere Verwendungen "
+             "des Doppelpunkts.", "",
+             "Die UTF-8-Kontrolle folgt der Beobachtung im Atlas, dass ein erstes Byte die Fortsetzung "
+             "einschränkt. Die Kontrolle bei gleicher Aktivität greift eine Idee aus Neuron Communities auf. "
+             "Wir übertragen keine Neuronen-IDs. Für eine Ausrichtung der Residualzustände mit "
+             "Plato’s Key fehlen in den Katalogen gepaarte Messungen. Die Fundstellen mit "
+             "Versionsangaben sind in `docs/entropie.md` dokumentiert.", "",
+             "## Fenster und Abgleich mit dem Hauptraster", ""]
     _table(lines, ["Offset", "70. Perzentil von u", "Tokens ab Schwelle", "Neue Wechselpaare"],
            [[off, _num(w["u_p70"]), w["n_high"], w["switch_pairs"]] for off, w in result["windows"].items()])
     if all(w["native_abs_error"] for w in result["windows"].values()):
@@ -201,6 +294,8 @@ def render(result):
         _table(lines, ["Arm", "Dichte Neuronen q", "Dichte Neuronen k"],
                [[arm, sum(sizes[f"{arm}_q"]), sum(sizes[f"{arm}_k"])] for arm in BUDGET])
         _paths_and_rates(lines, primary["effects"])
+        lines.extend(render_context(primary["fixed_count"]))
         _switches(lines, analysis["switch"])
         _ka(lines, primary)
+    lines.extend(render_qwen(result["qwen"]))
     return "\n".join(lines)

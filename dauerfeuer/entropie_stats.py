@@ -142,11 +142,19 @@ def ka_analysis(state, gap, classes, edges, weights):
     """Reproduce the grid split, then separate H and S on exactly the same query positions."""
     if not np.isfinite(gap).all():
         raise ValueError("Non-finite KA gap")
-    groups = {"all": np.arange(len(classes))}
-    groups.update({c: np.flatnonzero(np.asarray(classes) == c) for c in sorted(set(classes))})
+    groups = {"all": np.arange(gap.shape[-1])}
+    if classes is not None:
+        if len(classes) != gap.shape[-1]:
+            raise ValueError("Expected one class per query head")
+        groups.update({c: np.flatnonzero(np.asarray(classes) == c) for c in sorted(set(classes))})
     y = np.stack([gap[..., idx].mean(-1, dtype=np.float64) for idx in groups.values()], axis=2)
-    predictors = {key: state[key].astype(np.float64) for key in ("prior_h", "surprisal", "h")}
-    predictors["h"][:, 0] = np.nan  # same support as S, unlike the path analysis
+    predictors = {key: state[key].astype(np.float64) for key in ("prior_h", "surprisal")}
+    # Saved grid baselines stop at H[T-2]. Do not impute H[T-1] or drop the last query.
+    models = {"prior_and_surprisal": 2}
+    if "h" in state:
+        predictors["h"] = state["h"].astype(np.float64)
+        predictors["h"][:, 0] = np.nan  # same support as S, unlike the path analysis
+        models["with_current"] = 3
     residual = predictors["surprisal"] - predictors["prior_h"]
     terciles, fits = {}, {}
     for key, x in {**predictors, "residual": residual}.items():
@@ -164,7 +172,7 @@ def ka_analysis(state, gap, classes, edges, weights):
                        upper_minus_lower=interval(means[2][:, i] - means[0][:, i]))
             for i, name in enumerate(groups)})
     x = np.stack([_center(a, edges) for a in predictors.values()], axis=2)
-    for label, p in (("prior_and_surprisal", 2), ("with_current", 3)):
+    for label, p in models.items():
         beta = _joint(x[..., :p], y, weights)
         fits[label] = {name: {key: interval(beta[:, j, i])
                               for j, key in enumerate(list(predictors)[:p])}
@@ -214,12 +222,30 @@ def switch_analysis(sums, counts, weights):
     return out
 
 
+def switch_controls(totals, counts, weights):
+    """Keep the original event comparison and bootstrap the subgroup contrast jointly."""
+    groups = {name: switch_analysis(totals[name], n, weights) for name, n in counts.items()}
+    primary = groups.pop("all")
+    contrast = {}
+    if groups["colon"]["estimates"] and groups["other"]["estimates"]:
+        for metric in totals["all"]:
+            deltas = []
+            for name in ("colon", "other"):
+                before, after = totals[name][metric].T
+                deltas.append(_ratio(weights @ (after - before), weights @ counts[name]))
+            contrast[metric] = interval(deltas[0] - deltas[1])
+    return dict(primary, groups=groups, colon_minus_other=contrast)
+
+
 def analyze_window(state, tokens, masks, classes, edges, weights, events, switch_totals):
     """Process one offset for one seed. Only the distinct event pairs span offsets."""
     design = _design(state, edges, weights)
     effects = {}
-    switch_totals["h"] += switch_sums(state["h"], events)
+    for group, mask in events.items():
+        switch_totals[group]["h"] += switch_sums(state["h"], mask)
     for key, y, heads in series(tokens, masks):
         effects[key] = _effects(y, heads, design, weights)
-        switch_totals[key] += switch_sums(y.mean(axis=2, dtype=np.float64), events)
+        head_mean = y.mean(axis=2, dtype=np.float64)
+        for group, mask in events.items():
+            switch_totals[group][key] += switch_sums(head_mean, mask)
     return dict(effects=effects, ka=ka_analysis(state, tokens["ka_gap"], classes, edges, weights))

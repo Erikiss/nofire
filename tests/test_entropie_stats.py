@@ -115,3 +115,31 @@ def test_switch_support_and_paired_document_bootstrap():
     assert result["n"] == 30 and result["documents"] == 10
     deltas = [np.repeat(docs, counts[docs]).mean() for docs in _indices(weights)]
     _check_interval(result["estimates"]["h"]["delta"], deltas)
+
+
+def test_switch_subgroup_difference_uses_paired_draws_and_separate_support():
+    from dauerfeuer.entropie_report import _switches
+
+    n = np.full(10, 3)
+    weights = es.draws(len(n), 100, 8)
+    # Changes are perfectly correlated across groups. Only paired draws
+    # yield the same difference in every bootstrap replicate.
+    by_doc = np.arange(len(n))
+    for missing in (0, 1):
+        tagged = n.copy()
+        tagged[0] -= missing
+        counts = dict(all=n + tagged, complete=n + tagged, colon=tagged, other=n)
+        a = np.column_stack([tagged, tagged * (3 + by_doc)])
+        b = np.column_stack([n, n * (1 + by_doc)])
+        totals = dict(all={"h": a + b}, complete={"h": a + b}, colon={"h": a}, other={"h": b})
+        result = es.switch_controls(totals, counts, weights)
+        lines = []
+        _switches(lines, result)
+        assert result["estimates"] == result["groups"]["complete"]["estimates"]
+        assert result["groups"]["other"]["estimates"]
+        if missing:
+            assert not result["groups"]["colon"]["estimates"]
+            assert not result["colon_minus_other"]
+        else:
+            _check_interval(result["colon_minus_other"]["h"], [2.] * len(weights))
+            assert "Δ mit − Δ ohne" in "\n".join(lines)
