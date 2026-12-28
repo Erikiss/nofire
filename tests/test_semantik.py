@@ -51,7 +51,7 @@ def test_token_kinds_and_full_seed():
                                 draws(docs, 20, 0))
     rec = out["outcomes"]["gap_inhalt"]
     assert rec["rest"]["value"] is not None and set(rec["rest_by_model"]) == {
-        "basis", "mit_H", "mit_Kategorien", "mit_beidem", "mit_H_vorab", "mit_H_neu"}
+        "basis", "mit_H", "mit_Kategorien", "mit_beidem", "mit_H_vorab", "mit_H_neu", "mit_H_codes"}
     assert out["residual"]["dicht_q"].shape == (docs, length)
     res = dict(offset=0, reps=20, seeds={"0": out, "1": out}, wheel={k: [] for k in ("gap_plus", "gap_minus", "dicht_minus")})
     out.pop("residual")
@@ -65,3 +65,30 @@ def test_post_hoc_kinds():
     assert flags["wiederholung"].tolist() == [False, False, False, False, False]
     flags = semantik.token_kinds(pieces, np.array([0, 1, 0, 1]))[0]
     assert flags["wiederholung"].tolist() == [False, False, False, True]
+
+
+def test_letter_codes():
+    pieces = {0: b" primer", 1: b" ATGCGT", 2: b"ACGTTA", 3: b" and", 4: b" MKTAYIAKQ", 5: b"RQISFVKSH",
+              6: b" DNA", 7: b" x", 8: b" CHARACTER", 9: b"ISTICS"}
+    row = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    flags = semantik.token_kinds(pieces, row)[0]
+    assert flags["gencode"].tolist() == [False, True, True] + [False] * 7
+    assert flags["aminosaeure"][4:6].all() and not flags["aminosaeure"][1:3].any()
+    assert flags["abkuerzung"][6] and not flags["abkuerzung"][7] and flags["einzelbuchstabe"][7]
+    letters = semantik.letter_counts(pieces, row[None, :])
+    assert letters.shape == (1, 10, 26) and letters[0, 6].sum() == 3 and letters[0, 1, 0] == 1
+
+    rng = np.random.default_rng(2)
+    docs, length = 24, 12
+    native = _native(rng, docs, length)
+    kinds = {k: rng.random((docs, length)) < 0.3 for k in semantik.TOKEN_KINDS}
+    out = semantik.analyze_seed(rng.normal(size=(docs, length)), rng.normal(size=(docs, length)),
+                                rng.uniform(0, 100, (docs, length)), native, kinds, {}, (4, 8),
+                                draws(docs, 20, 0), rng.poisson(1.0, (docs, length, 26)).astype(float))
+    rec = out["outcomes"]["dicht_q"]
+    assert "mit_H_buchstaben" in rec["rest_by_model"] and len(rec["buchstaben"]) == 26
+    out.pop("residual")
+    res = dict(offset=1024, reps=20, seeds={"0": out}, wheel={k: [] for k in ("gap_plus", "gap_minus", "dicht_minus")},
+               beispiele={"gencode": [dict(subset="PubMed Central", context="x⟦ATG⟧y")]})
+    text = semantik.render(res)
+    assert "## 5. Buchstaben" in text and "Buchstabentafel" in text and "x⟦ATG⟧y" in text

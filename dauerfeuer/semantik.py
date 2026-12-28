@@ -42,7 +42,15 @@ CODE = re.compile(rb"[{};]\s*$|^\s*(?:def |class |import |from \S+ import |retur
 LINE_KINDS = {"code": CODE, "fehler": ERROR, "linux": LINUX}
 # Added after reading the wheel of window 0, so they are tested on window 1024 (disjoint text).
 POST_HOC = ("wortinneres", "wiederholung")
-TOKEN_KINDS = ("code", "fehler", "linux", "zahl", "nicht_ascii", "leer", "satzzeichen", *POST_HOC)
+# Round 2, fixed before its first result: letters read as codes, after the owner's suggestion
+# (genetic code, amino acids, abbreviations). Thresholds are assumptions.
+GENCODE = re.compile(rb"(?<![A-Za-z])(?:[ACGTU]{10,}|[acgtu]{10,})(?![A-Za-z])")
+AMINO = re.compile(rb"(?<![A-Za-z])[ACDEFGHIKLMNPQRSTVWY]{15,}(?![A-Za-z])")
+ABBREV = re.compile(rb"(?<![A-Za-z0-9])[A-Z]{2,6}[0-9]{0,2}(?![A-Za-z0-9])")
+CODES = ("gencode", "aminosaeure", "abkuerzung", "einzelbuchstabe")
+ROUND1 = ("code", "fehler", "linux", "zahl", "nicht_ascii", "leer", "satzzeichen")
+TOKEN_KINDS = (*ROUND1, *POST_HOC, *CODES)
+ALPHABET = b"abcdefghijklmnopqrstuvwxyz"
 DOC_MIN = 3  # keyword matches that make a document Linux- or error-themed (assumption)
 TOP = 20
 
@@ -72,11 +80,34 @@ def token_kinds(pieces: dict[int, bytes], row: np.ndarray):
         repeat[i] = pair in seen
         seen.add(pair)
     flags["wiederholung"] = repeat
+    flags["einzelbuchstabe"] = np.array([len(p.strip()) == 1 and letter(p.strip()[0]) for p in parts])
+    not_dna = lambda m: bool(set(m.group()) - set(b"ACGTUN"))
+    for kind, pattern, keep in (("gencode", GENCODE, None), ("aminosaeure", AMINO, not_dna),
+                                ("abkuerzung", ABBREV, None)):
+        flags[kind] = _spans(raw, starts, pattern, keep)
     empty = np.array([not p for p in parts])  # special tokens carry no text
-    for k in LINE_KINDS:
+    for k in (*LINE_KINDS, "gencode", "aminosaeure", "abkuerzung"):
         flags[k] &= ~empty
     themes = {"linux": len(LINUX.findall(raw)) >= DOC_MIN, "fehler": len(ERROR.findall(raw)) >= DOC_MIN}
     return flags, themes, raw, starts
+
+
+def _spans(raw, starts, pattern, keep=None):
+    """Tokens whose bytes overlap a match of pattern."""
+    mask = np.zeros(len(starts) - 1, dtype=bool)
+    for m in pattern.finditer(raw):
+        if keep is None or keep(m):
+            mask[np.searchsorted(starts, m.start(), "right") - 1:np.searchsorted(starts, m.end(), "left")] = True
+    return mask
+
+
+def letter_counts(pieces: dict[int, bytes], ids: np.ndarray) -> np.ndarray:
+    """Count of each letter a-z in every token, case folded: [..., 26]."""
+    lut = np.zeros((int(ids.max()) + 1, len(ALPHABET)))
+    for i, p in pieces.items():
+        if i < len(lut):
+            lut[i] = [p.lower().count(c) for c in ALPHABET]
+    return lut[ids]
 
 
 def _cells(n_docs: int, length: int, edges) -> np.ndarray:
@@ -150,7 +181,7 @@ def _iv(a):
     return interval(np.asarray(a, dtype=np.float64))
 
 
-def analyze_seed(gap_content, gap_all, dense_q, native, kinds, groups, edges, weights):
+def analyze_seed(gap_content, gap_all, dense_q, native, kinds, groups, edges, weights, letters=None):
     """All numbers for one seed. kinds: token masks [D, T]; groups: document masks [D]."""
     valid = np.isfinite(native["surprisal"]) & np.isfinite(native["prior_h"])
     valid[:, 0] = False
@@ -158,24 +189,31 @@ def analyze_seed(gap_content, gap_all, dense_q, native, kinds, groups, edges, we
     labels, tercile_edges = tercile_labels(np.where(valid, native["surprisal"], np.nan))
     base = [native["surprisal"], native["prior_h"]]
     structural = base + [native["h"]]
-    dummies = [kinds[k] for k in TOKEN_KINDS]
-    pre, post = [kinds[k] for k in TOKEN_KINDS if k not in POST_HOC], [kinds[k] for k in POST_HOC]
+    dummies = [kinds[k] for k in (*ROUND1, *POST_HOC)]
+    pre, post, codes = ([kinds[k] for k in group] for group in (ROUND1, POST_HOC, CODES))
     out = dict(tercile_edges=tercile_edges, outcomes={}, residual={})
     for name, y in (("gap_inhalt", gap_content), ("gap_alle", gap_all), ("dicht_q", dense_q)):
         models = {"basis": base, "mit_H": structural, "mit_Kategorien": base + dummies,
                   "mit_beidem": structural + dummies, "mit_H_vorab": structural + pre,
-                  "mit_H_neu": structural + post}
+                  "mit_H_neu": structural + post, "mit_H_codes": structural + codes}
+        if letters is not None:
+            models["mit_H_buchstaben"] = structural + [letters[..., j] for j in range(letters.shape[-1])]
         fits = {m: Fit(y, xs, cells, valid, weights) for m, xs in models.items()}
         splits = {m: f.split(labels, groups if m == "basis" else None) for m, f in fits.items()}
         b = splits["basis"]
         rec = dict(obs=_iv(b["obs"]), via_S=_iv(b["contrib"][:, 0]), via_H=_iv(b["contrib"][:, 1]),
                    rest=_iv(b["rest"]), comp=_iv(b["comp"]), within=_iv(b["within"]),
-                   comp_by={g: _iv(v) for g, v in b["comp_by"].items()},
+                   comp_by={g: _iv(v) for g, v in b.get("comp_by", {}).items()},
                    rest_by_model={m: _iv(s["rest"]) for m, s in splits.items()},
                    kinds_part={m: _iv(s["contrib"][:, len(models[m]) - len(dummies):].sum(1))
                                for m, s in splits.items() if m in ("mit_Kategorien", "mit_beidem")
                                and fits[m].keep[-len(dummies):].all()},
                    by_kind={}, by_group={})
+        if letters is not None:
+            f = fits["mit_H_buchstaben"]
+            full = np.full(len(models["mit_H_buchstaben"]), np.nan)
+            full[f.keep] = f.beta[0]
+            rec["buchstaben"] = full[len(structural):].tolist()
         fit = fits["mit_H"]
         for k in TOKEN_KINDS:
             m = kinds[k] & valid
@@ -220,7 +258,11 @@ def _context(raw, starts, i, left=70, right=25):
 LABELS = {"code": "Codezeile", "fehler": "Zeile mit Fehlerwort", "linux": "Zeile mit Linux/Docker/K8s",
           "zahl": "Token mit Ziffer", "nicht_ascii": "Token mit Nicht-ASCII-Byte",
           "leer": "nur Leerraum", "satzzeichen": "nur Satzzeichen", "alle": "alle Tokens",
-          "wortinneres": "Wortinneres (post hoc)", "wiederholung": "wiederholtes Tokenpaar (post hoc)"}
+          "wortinneres": "Wortinneres (post hoc)", "wiederholung": "wiederholtes Tokenpaar (post hoc)",
+          "gencode": "Basenfolge, ≥ 10 aus A/C/G/T/U (Runde 2)",
+          "aminosaeure": "Aminosäurefolge, ≥ 15 Großbuchstaben (Runde 2)",
+          "abkuerzung": "Abkürzung, 2–6 Großbuchstaben (Runde 2)",
+          "einzelbuchstabe": "Token aus einem Buchstaben (Runde 2)"}
 OUTCOMES = {"gap_inhalt": "KA-Lücke, inhaltliche Heads", "gap_alle": "KA-Lücke, alle Heads",
             "dicht_q": "A2: feuernde dichte Query-Neuronen (%)"}
 
@@ -231,7 +273,8 @@ def render(res) -> str:
     L = [f"# Semantische Probe · explorativ · Fenster {res['offset']}", "",
          "Die Kategorien „Wortinneres“ und „wiederholtes Tokenpaar“ kamen erst nach dem Lesen des "
          "Glücksrads von Fenster 0 hinzu; geprüft werden sie an Fenster 1024, dessen Text sich mit "
-         "Fenster 0 nicht überschneidet.", "",
+         "Fenster 0 nicht überschneidet. Die Buchstabencodes (Abschnitt 5) kamen in einer zweiten Runde "
+         "hinzu und standen vor ihrem ersten Ergebnis fest.", "",
          "Diese Probe hat keinen Einfluss auf das Urteil. Sie liest ein Fenster der Entropie-Auswertung "
          "(`docs/entropie.md`) und rechnet kein Modell. Die Kategorien standen vor dem ersten Ergebnis fest: "
          "Linux/Docker/Kubernetes und Fehlerwörter nach den Themen der Auswahl des Auftraggebers, dazu Code, "
@@ -257,6 +300,10 @@ def render(res) -> str:
                             lambda x: x["rest_by_model"]["mit_H_vorab"]),
                            ("Rest, Modell mit H(t) und den zwei neuen Kategorien",
                             lambda x: x["rest_by_model"]["mit_H_neu"]),
+                           ("Rest, Modell mit H(t) und den Buchstabencodes (Runde 2)",
+                            lambda x: x["rest_by_model"].get("mit_H_codes")),
+                           ("Rest, Modell mit H(t) und der Buchstabentafel (26 Buchstaben)",
+                            lambda x: x["rest_by_model"].get("mit_H_buchstaben")),
                            ("Rest, Modell mit Kategorien", lambda x: x["rest_by_model"]["mit_Kategorien"]),
                            ("Rest, Modell mit beidem", lambda x: x["rest_by_model"]["mit_beidem"]),
                            ("Beitrag der Kategorien (mit beidem)", lambda x: x["kinds_part"].get("mit_beidem"))):
@@ -291,6 +338,24 @@ def render(res) -> str:
         L += [f"**{title}**", "", "| Residuum | Teilmenge | Kontext |", "|---|---|---|"]
         L += [f"| {_fmt(e['residual'])} | {e['subset']} | {e['context']} |" for e in res["wheel"][key]]
         L.append("")
+    L += ["## 5. Buchstaben (Runde 2)", "",
+          "Fest vor dem ersten Ergebnis dieser Runde: Basenfolgen (mindestens 10 aus A, C, G, T, U in einer "
+          "Schreibweise), Aminosäurefolgen (mindestens 15 Großbuchstaben aus den 20 Einbuchstaben-Codes, nicht "
+          "nur Basen), Abkürzungen (2–6 Großbuchstaben, bis zu zwei Ziffern) und Tokens aus einem einzigen "
+          "Buchstaben. Die Buchstabentafel gibt jedem Buchstaben a–z ein Gewicht je Vorkommen im Token, "
+          "ohne Groß- und Kleinschreibung, nach S, H(t−1) und H(t). Schwellen und Tafel sind Annahmen.", ""]
+    for kind in CODES:
+        L += [f"**Beispiele: {LABELS[kind]}**", ""]
+        L += [f"- {e['subset']}: {e['context']}" for e in res.get("beispiele", {}).get(kind, [])] or ["- keine"]
+        L.append("")
+    for o in ("gap_inhalt", "dicht_q"):
+        w = [r.get("buchstaben") for r in recs[o]]
+        if all(w):
+            mean = np.nanmean(np.array(w, dtype=float), axis=0)
+            order = [j for j in np.argsort(mean) if np.isfinite(mean[j])]
+            show = lambda idx: ", ".join(f"{chr(ALPHABET[j])} {_fmt(mean[j])}" for j in idx)
+            L += [f"**Buchstabentafel, {OUTCOMES[o]}** (Mittel der Seeds)", "",
+                  f"- höchste: {show(order[::-1][:6])}", f"- niedrigste: {show(order[:6])}", ""]
     return "\n".join(L) + "\n"
 
 
@@ -326,6 +391,7 @@ def run(cfg, out, data_root=None, reps=2000, offset=0):
     pieces = _token_bytes(load_tokenizer(cfg.model.name, cfg.model.revision), ids)
     per_doc = [token_kinds(pieces, row) for row in ids]
     kinds = {k: np.stack([p[0][k] for p in per_doc]) for k in TOKEN_KINDS}
+    letters = letter_counts(pieces, ids)
     groups = {f"Pile: {s}": np.array([x == s for x in subsets]) for s in sorted(set(subsets))}
     groups = {g: d for g, d in groups.items() if d.sum() >= 3}
     groups.update({f"Thema {t}": np.array([p[1][t] for p in per_doc]) for t in ("linux", "fehler")})
@@ -348,7 +414,7 @@ def run(cfg, out, data_root=None, reps=2000, offset=0):
         use = np.flatnonzero(n_dense > 0)
         dense_q = 100 * (count[..., use] / n_dense[use]).mean(-1)
         rec = analyze_seed(gap[..., content].mean(-1), gap.mean(-1), dense_q, native, kinds, groups,
-                           cfg.eval.early_pos_edges, weights)
+                           cfg.eval.early_pos_edges, weights, letters)
         residuals[seed] = rec.pop("residual")
         res["seeds"][str(seed)] = rec
     mean = {o: np.mean([residuals[s][o] for s in residuals], axis=0) for o in ("gap_inhalt", "dicht_q")}
@@ -361,6 +427,9 @@ def run(cfg, out, data_root=None, reps=2000, offset=0):
         return [dict(doc=int(d), pos=int(t), residual=float(a[d, t]), subset=subsets[d],
                      context=_context(raws[d], starts[d], t))
                 for d, t in (np.unravel_index(i, a.shape) for i in order)]
+    res["beispiele"] = {k: [dict(doc=d, subset=subsets[d], context=_context(raws[d], starts[d], int(t[0])))
+                            for d, t in ((d, np.flatnonzero(kinds[k][d])) for d in range(len(ids))) if len(t)][:6]
+                        for k in CODES}
     res["wheel"] = dict(gap_plus=pick(mean["gap_inhalt"], True), gap_minus=pick(mean["gap_inhalt"], False),
                         dicht_minus=pick(mean["dicht_q"], False))
     res["seconds"] = time.monotonic() - start
