@@ -465,6 +465,55 @@ fehlt“ zwei Auffälligkeiten auf der Key-Seite (K0, Seed 0, und A2dense, Seed 
 Rundungsfehler aus der float32-Speicherung der Credit-Summen; kein Lauf ist dadurch entwertet
 (Befund, Abschnitt 2). Der Code der Auswertung bleibt unverändert.
 
+### 2026-12-28 – Explorativ: Dauerfeuer relativ zur Entropie
+Was: Codex hat auf Eriks Auftrag die explorative Auswertung „Dauerfeuer relativ zur Entropie“
+gebaut, auf dem Branch `codex/dauerfeuer-entropie` mit dem Commit `e33537b`. Die Methode steht
+in `docs/entropie.md`. Der Code liest Gewichte, Feuerraten und native Messwerte des
+Hauptrasters und trainiert nichts.
+- **Vor dem Lauf geprüft:**
+  - Ich habe den Code gelesen. Er greift nicht aufs Netz zu, außer für den Modellabruf, und
+    löscht nur seine eigene Ausgabe vor einem neuen Lauf.
+  - Die dichte Menge bildet er wie das Hauptraster aus der gespeicherten Feuerrate im ersten
+    Fenster.
+  - Die 22 Tests von Codex laufen im Container grün. Auf der Maschine fehlt pytest, dort liefen
+    sie nicht.
+  - Seit `2a47b07` hat sich nur die Charakterisierung geändert. Konfiguration und
+    `config_sha256` sind dieselben.
+- **Lauf:** am 28.12.2026 von 13:43:06 bis 13:44:59 UTC auf GPU 0 derselben Maschine, in einem
+  eigenen Arbeitsbaum mit `e33537b`. Der Befehl war
+  `python -m dauerfeuer.entropie --out ~/df_out_c --data-root ~/df_out/data`. Laut
+  `summary.json` dauerte er 110 s. Die Ausgabe umfasst 6,3 GB unter
+  `~/df_out_c/explorativ/entropie/`.
+- **Abgleiche im Lauf:**
+  - H(t−1) und S stimmen exakt mit den gespeicherten Werten des Hauptrasters überein.
+  - Die neu berechnete KA-Lücke weicht je Token höchstens um 1,2e-7 von der gespeicherten ab.
+  - Die dichten Mengen sind so groß wie im Befund.
+- **Gesichert:** `bericht.md`, `summary.json`, die Masken und die nativen Werte in
+  `entropie_klein.tar.gz` (12 865 963 Bytes, SHA-256
+  `954bf5868b43ef5642613dd51edada734396e25adde1d81f85ca53af3ded25c2`). Die Datei ist auf Eriks
+  Rechner heruntergeladen, ihr SHA-256 dort geprüft.
+- **Nicht gesichert:** die Messwerte je Token (`offset*/seed*.npz`). Sie entstehen mit demselben
+  Befehl in rund zwei Minuten neu, aus der Sicherung `dauerfeuer_20261228T111042Z.tar.gz`. Laut
+  `docs/entropie.md` reicht dafür `--out` auf die entpackte Sicherung; ausprobiert habe ich das
+  nicht.
+- **Abweichungen:**
+  - Codex' Teil 1 belegt u für Eriks frühere Screens als Mittel der Perzentilränge von H, des
+    negativen Abstands der zwei größten Logits und der NLL. Der Code nimmt stattdessen
+    u = (z(H(t−1)) + z(S(t)))/2, ohne den Logit-Abstand; `docs/entropie.md` nennt das eine
+    Annahme. Was mit u gerechnet ist, nähert Eriks States also nur an.
+  - Zwei Kontrollen hat Codex über den Auftrag hinaus ergänzt: einen Doppelpunkt vor dem
+    Schriftwechsel und den Vergleich bei gleicher Zahl aktiver Neuronen. Die Fundstellen in
+    anderen Repos, auf die er sich dabei stützt (`docs/entropie.md`), habe ich nicht
+    nachgeprüft.
+  - Der Branch ist ohne Änderung in `claude/cool-thompson-krzd5p` übernommen, als Vorlauf ohne
+    Merge-Commit.
+
+Warum: Erik wollte die Auswertung am 27.12.2026, Teil 2 nach dem Hauptraster. Am 28.12.2026 hat
+er Codex' Startauftrag weitergereicht.
+
+Wirkung auf die Auswertung: keine. Das Urteil bleibt „nicht entscheidbar“. Das Ergebnis steht als
+explorativ im Befund, Abschnitt 5.
+
 ## Entscheidungen nach Abschnitt 13
 
 ### 2026-12-26 – Alle Vorgaben übernommen, Hauptraster vorab freigegeben

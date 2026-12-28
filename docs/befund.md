@@ -311,5 +311,66 @@ Intervalle laufen nur über Dokumente.
 - Das Muster gleicht Pythia: Dauerfeuer entsteht, die KA-Lücke ist positiv, die KN-Lücke
   negativ. Die relative KA-Lücke ist kleiner.
 
-**Nicht gelaufen:** der zweite Teil der explorativen Auswertung „Dauerfeuer relativ zur
-Entropie“ und die zweite Stufe (`docs/stufe2_plan.md`).
+**Dauerfeuer relativ zur Entropie.** Den Code hat Codex geschrieben (`e33537b`, Methode in
+`docs/entropie.md`). Er lief am 28.12.2026 auf den Gewichten des Hauptrasters (Nachtrag).
+- Gerechnet ist je Seed getrennt, mit 95-%-Intervallen aus 2 000 Ziehungen ganzer Dokumente und
+  ohne Korrektur für Mehrfachvergleiche.
+- H(t) ist die Entropie der Vorhersage nach dem Lesen von t, S(t) das Surprisal von t.
+- u = (z(H(t−1)) + z(S(t)))/2 ist eine Annahme (Nachtrag). „Hohes u“ heißt ab dem 70.
+  Perzentil.
+- Die Zahlen stammen aus Fenster 0. Die beiden anderen Fenster zeigen dieselben Vorzeichen.
+- Drei Werte stehen für die Seeds 0, 1 und 2.
+
+1. *Seitenkanal, die Norm von B(Ax) in A4r1 bis A4r8.*
+   - Mit H(t) wächst er nicht. Auf der Key-Seite ist die Steigung in allen Rängen und Seeds
+     negativ, bei A4r1 −0,30 / −0,27 / −0,28 je Nat bei einer Norm um 15,5. Auf der
+     Query-Seite ist sie negativ oder offen.
+   - Bei hohem u ist die Query-Seite von A4r1 stärker (+0,77 / +0,77 / +0,79 bei einer Norm
+     um 7,7) und die Key-Seite schwächer (−0,86 / −0,78 / −0,82).
+   - Mit höherem Rang verschwindet das; bei A4r8 liegt die Query-Seite bei −0,16 bis −0,17.
+2. *Dichte Neuronen gegen ihre Nachbarn im selben Head, A2.*
+   - Die dichten Neuronen feuern im Mittel auf 66 bis 75 % der Tokens, die übrigen Neuronen
+     desselben Heads auf 0,03 bis 0,16 %.
+   - Bei hohem u feuern die dichten Query-Neuronen seltener: 63,8 gegen 69,1 %, 63,1 gegen
+     68,3 % und 61,6 gegen 67,8 %. Ihr Abstand zu den Nachbarn sinkt um 5,25 / 5,18 /
+     6,17 Prozentpunkte.
+   - Mit H(t) selbst ändert sich dieser Abstand auf der Query-Seite nicht einheitlich (−0,07 /
+     +0,18 / +0,12 Prozentpunkte je Nat). Auf der Key-Seite fällt er mit H(t) leicht (−0,54 /
+     −0,52 / −0,35); mit u ändert er sich dort uneinheitlich.
+   - Bei gleicher Zahl aktiver Neuronen verschiebt sich das Feuern bei hohem u nur um 0,10 bis
+     0,43 Prozentpunkte zu den dichten Neuronen. Weil die Nachbarn fast nie feuern, legt die
+     Gesamtzahl die Zahl der dichten schon fast fest; diese Kontrolle sagt hier wenig.
+   - A2dense zeigt dasselbe Muster.
+3. *Schriftwechsel.*
+   - Es gibt 429 Wechsel, aber nur in 23 der 200 Dokumente.
+   - Am ersten Token der neuen Schrift sinkt H gegenüber dem Token davor um 0,87 Nat
+     [0,32; 1,19].
+   - Der Anteil feuernder dichter Key-Neuronen steigt dort in A2 um 4,2 / 3,5 / 3,3
+     Prozentpunkte, alle Intervalle über null. Die Key-Norm des Rang-1-Pfads sinkt um 0,87 /
+     0,79 / 0,83. Die Query-Seite ändert sich nicht einheitlich.
+   - Verglichen werden zwei verschiedene Tokens, und ein Wechsel fällt oft mit anderen
+     Änderungen im Text zusammen.
+   - Der Vergleich mit einem Doppelpunkt vor dem Wechsel bleibt offen: Es gibt nur 15 solche
+     Paare in 2 Dokumenten.
+4. *KA-Lücke nach Surprisal.*
+   - Die Terzile des Hauptberichts sind reproduziert: in Seed 0 0,021 / 0,031 / 0,038, flach
+     nach S − H(t−1).
+   - Der Anstieg kommt aus den inhaltlichen Heads. Dort liegt die Lücke im unteren Terzil bei
+     −0,056 / −0,055 / −0,043, A2 ist also schlechter als A1. Im oberen Terzil liegt sie bei
+     etwa null (0,003 / 0,002 / 0,004).
+   - In den gemischten und positionellen Heads liegt sie in allen Terzilen bei 0,05 bis 0,06.
+   - Im gemeinsamen Modell trägt S mehr als H(t−1). Vom Unterschied zwischen oberem und unterem
+     Terzil (0,0166 / 0,0164 / 0,0152) gehen 0,009 über S und 0,002 bis 0,003 über H(t−1).
+     Der Rest von 0,004 bis 0,005 bleibt unerklärt.
+   - Mit H(t) im Modell verschwindet der Beitrag von H(t−1) über alle Heads; in den
+     inhaltlichen Heads bleibt er positiv. H(t) und S bleiben positiv.
+5. *Qwen3-1.7B, nur zu Frage 4, Seed 0, über die Heads gemittelt.*
+   - Auch hier wächst die Lücke mit S, in Fenster 0 von 0,005 über 0,013 auf 0,016.
+   - Nach S − H(t−1) ist sie nicht flach, sondern U-förmig.
+   - Im gemeinsamen Modell tragen H(t−1) und S etwa gleich viel, und fast die Hälfte des
+     Anstiegs bleibt unerklärt.
+
+**Abgleiche.** H(t−1) und S stimmen exakt mit den gespeicherten Werten des Hauptrasters überein,
+die neu berechnete KA-Lücke bis auf 1,2e-7. Die dichten Mengen sind so groß wie in Abschnitt 1.
+
+**Nicht gelaufen:** die zweite Stufe (`docs/stufe2_plan.md`).
