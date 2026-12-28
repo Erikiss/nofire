@@ -40,7 +40,9 @@ ERROR = re.compile(rb"(?i)\b(?:error|errors|exception|traceback|fail|failed|fail
 CODE = re.compile(rb"[{};]\s*$|^\s*(?:def |class |import |from \S+ import |return\b|#include|#define|"
                   rb"public |private |static |void |var |let |const |function\b)|==|!=|=>|->|::|&&|\|\|")
 LINE_KINDS = {"code": CODE, "fehler": ERROR, "linux": LINUX}
-TOKEN_KINDS = ("code", "fehler", "linux", "zahl", "nicht_ascii", "leer", "satzzeichen")
+# Added after reading the wheel of window 0, so they are tested on window 1024 (disjoint text).
+POST_HOC = ("wortinneres", "wiederholung")
+TOKEN_KINDS = ("code", "fehler", "linux", "zahl", "nicht_ascii", "leer", "satzzeichen", *POST_HOC)
 DOC_MIN = 3  # keyword matches that make a document Linux- or error-themed (assumption)
 TOP = 20
 
@@ -61,6 +63,15 @@ def token_kinds(pieces: dict[int, bytes], row: np.ndarray):
                        ("satzzeichen", lambda p: bool(p.strip()) and max(p) < 0x80
                         and not any(chr(c).isalnum() for c in p))):
         flags[kind] = np.array([bool(p) and test(p) for p in parts])
+    letter = lambda c: 65 <= c <= 90 or 97 <= c <= 122
+    flags["wortinneres"] = np.array([i > 0 and bool(p) and bool(parts[i - 1]) and letter(p[0])
+                                      and letter(parts[i - 1][-1]) for i, p in enumerate(parts)])
+    seen, repeat = set(), np.zeros(len(parts), dtype=bool)
+    for i in range(1, len(parts)):  # the token pair (t-1, t) occurred earlier in the window
+        pair = (int(row[i - 1]), int(row[i]))
+        repeat[i] = pair in seen
+        seen.add(pair)
+    flags["wiederholung"] = repeat
     empty = np.array([not p for p in parts])  # special tokens carry no text
     for k in LINE_KINDS:
         flags[k] &= ~empty
@@ -206,7 +217,8 @@ def _context(raw, starts, i, left=70, right=25):
 
 LABELS = {"code": "Codezeile", "fehler": "Zeile mit Fehlerwort", "linux": "Zeile mit Linux/Docker/K8s",
           "zahl": "Token mit Ziffer", "nicht_ascii": "Token mit Nicht-ASCII-Byte",
-          "leer": "nur Leerraum", "satzzeichen": "nur Satzzeichen", "alle": "alle Tokens"}
+          "leer": "nur Leerraum", "satzzeichen": "nur Satzzeichen", "alle": "alle Tokens",
+          "wortinneres": "Wortinneres (post hoc)", "wiederholung": "wiederholtes Tokenpaar (post hoc)"}
 OUTCOMES = {"gap_inhalt": "KA-Lücke, inhaltliche Heads", "gap_alle": "KA-Lücke, alle Heads",
             "dicht_q": "A2: feuernde dichte Query-Neuronen (%)"}
 
@@ -214,8 +226,11 @@ OUTCOMES = {"gap_inhalt": "KA-Lücke, inhaltliche Heads", "gap_alle": "KA-Lücke
 def render(res) -> str:
     seeds = list(res["seeds"])
     recs = {o: [res["seeds"][s]["outcomes"][o] for s in seeds] for o in OUTCOMES}
-    L = ["# Semantische Probe · explorativ", "",
-         "Diese Probe hat keinen Einfluss auf das Urteil. Sie liest Fenster 0 der Entropie-Auswertung "
+    L = [f"# Semantische Probe · explorativ · Fenster {res['offset']}", "",
+         "Die Kategorien „Wortinneres“ und „wiederholtes Tokenpaar“ kamen erst nach dem Lesen des "
+         "Glücksrads von Fenster 0 hinzu; geprüft werden sie an Fenster 1024, dessen Text sich mit "
+         "Fenster 0 nicht überschneidet.", "",
+         "Diese Probe hat keinen Einfluss auf das Urteil. Sie liest ein Fenster der Entropie-Auswertung "
          "(`docs/entropie.md`) und rechnet kein Modell. Die Kategorien standen vor dem ersten Ergebnis fest: "
          "Linux/Docker/Kubernetes und Fehlerwörter nach den Themen der Auswahl des Auftraggebers, dazu Code, "
          "Ziffern, Nicht-ASCII, Leerraum und Satzzeichen; je Dokument die Pile-Teilmenge aus dem Manifest. "
@@ -285,18 +300,20 @@ def _pool(cfg, paths, data_root):
     return pool
 
 
-def run(cfg, out, data_root=None, reps=2000):
+def run(cfg, out, data_root=None, reps=2000, offset=0):
     start = time.monotonic()
     paths = RunPaths.make(out, cfg.name)
     src, dest = paths.out_root / "explorativ" / "entropie", paths.out_root / "explorativ" / "semantik"
+    if offset:
+        dest = dest / f"offset{offset}"
     summary = read_json(src / "summary.json")
     pool = _pool(cfg, paths, data_root)
     digest = sha256_file(pool / EVAL_DOCS_FILE)
-    if not summary.get("exploratory") or summary["eval_docs_sha256"] != digest or 0 not in summary["offsets"]:
+    if not summary.get("exploratory") or summary["eval_docs_sha256"] != digest or offset not in summary["offsets"]:
         raise ValueError("The entropy run does not match these evaluation documents")
     manifest = read_json(pool / MANIFEST_FILE)
     length = summary["length"]
-    ids = np.load(pool / EVAL_DOCS_FILE, allow_pickle=False)[:, :length]
+    ids = np.load(pool / EVAL_DOCS_FILE, allow_pickle=False)[:, offset:offset + length]
     subsets = [m.get("subset") or "?" for m in manifest["eval_doc_meta"]]
     if len(subsets) != len(ids):
         raise ValueError("Manifest and documents disagree")
@@ -306,18 +323,18 @@ def run(cfg, out, data_root=None, reps=2000):
     groups = {f"Pile: {s}": np.array([x == s for x in subsets]) for s in sorted(set(subsets))}
     groups = {g: d for g, d in groups.items() if d.sum() >= 3}
     groups.update({f"Thema {t}": np.array([p[1][t] for p in per_doc]) for t in ("linux", "fehler")})
-    with np.load(src / "offset0" / "native.npz", allow_pickle=False) as f:
+    with np.load(src / f"offset{offset}" / "native.npz", allow_pickle=False) as f:
         native = {k: f[k].astype(np.float64) for k in ("h", "prior_h", "surprisal")}
     classes = np.asarray(summary["head_classes"])
     content = np.flatnonzero(classes == "content")
     weights = draws(len(ids), reps, summary["bootstrap_seed"])
-    res = dict(exploratory=True, reps=reps, eval_docs_sha256=digest, doc_min=DOC_MIN, seeds={},
+    res = dict(exploratory=True, offset=offset, reps=reps, eval_docs_sha256=digest, doc_min=DOC_MIN, seeds={},
                groups={g: int(d.sum()) for g, d in groups.items()},
                subsets={str(s): int(n) for s, n in zip(*np.unique(subsets, return_counts=True))})
     residuals = {}
     for seed in cfg.seeds:
         log(f"Seed {seed}")
-        with np.load(src / "offset0" / f"seed{seed}.npz", allow_pickle=False) as f:
+        with np.load(src / f"offset{offset}" / f"seed{seed}.npz", allow_pickle=False) as f:
             gap = f["ka_gap"].astype(np.float64)
             count = f["A2_q_dense_count"].astype(np.float64)
         with np.load(src / f"seed{seed}_masks.npz", allow_pickle=False) as f:
@@ -353,6 +370,7 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="Root of the completed Pythia grid")
     parser.add_argument("--data-root", type=Path, help="Prepared pool root or pool directory")
     parser.add_argument("--reps", type=int, default=2000, help="Document bootstrap replicates")
+    parser.add_argument("--offset", type=int, default=0, help="Window of the entropy run")
     args = parser.parse_args(argv)
     if args.reps <= 0:
         parser.error("--reps must be positive")

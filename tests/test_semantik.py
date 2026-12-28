@@ -53,6 +53,15 @@ def test_token_kinds_and_full_seed():
     assert rec["rest"]["value"] is not None and set(rec["rest_by_model"]) == {
         "basis", "mit_H", "mit_Kategorien", "mit_beidem"}
     assert out["residual"]["dicht_q"].shape == (docs, length)
-    res = dict(reps=20, seeds={"0": out, "1": out}, wheel={k: [] for k in ("gap_plus", "gap_minus", "dicht_minus")})
+    res = dict(offset=0, reps=20, seeds={"0": out, "1": out}, wheel={k: [] for k in ("gap_plus", "gap_minus", "dicht_minus")})
     out.pop("residual")
     assert "## 4. Glücksrad" in semantik.render(res)
+
+
+def test_post_hoc_kinds():
+    pieces = {0: b"Go", 1: b"alk", 2: b"ickers", 3: b" Go", 4: b"alk"}
+    flags = semantik.token_kinds(pieces, np.array([0, 1, 2, 3, 4]))[0]
+    assert flags["wortinneres"].tolist() == [False, True, True, False, True]
+    assert flags["wiederholung"].tolist() == [False, False, False, False, False]
+    flags = semantik.token_kinds(pieces, np.array([0, 1, 0, 1]))[0]
+    assert flags["wiederholung"].tolist() == [False, False, False, True]
