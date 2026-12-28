@@ -397,7 +397,9 @@ Entropie-Auswertung aus Fenster 0 und 1024 und rechnet kein Modell.
   - In den inhaltlichen Heads ist der Rest knapp die Hälfte des Anstiegs (in Seed 0 0,027 von
     0,058). Zwei Drittel davon sind Zusammensetzung (0,018 [0,011; 0,026]).
   - Diese Zusammensetzung tragen fast ganz Dokumente aus Github (0,009) und Pile-CC (0,007).
-    Dort ist die Lücke stark negativ, und dort liegen viele vorhersagbare Tokens.
+    In ihnen fallen eine negative Lücke und viele vorhersagbare Tokens zusammen. Bei Github zeigt
+    das schon das Mittel der Gruppe (−0,050). Bei Pile-CC liegt es an einzelnen Dokumenten; das
+    Mittel der Gruppe (−0,023) liegt beim Mittel aller Dokumente.
 - *Die vorab festgelegten Kategorien erklären fast nichts.* (Modell mit H(t), Seed 0)
   - Über alle Heads senken sie den Rest in Fenster 0 von 0,0038 auf 0,0037 und in Fenster 1024
     von 0,0062 auf 0,0061.
@@ -433,10 +435,10 @@ Entropie-Auswertung aus Fenster 0 und 1024 und rechnet kein Modell.
 - *Lesart.*
   - Die Themen der Auswahl erklären den Rest nicht.
   - Innerhalb der Dokumente erklärt ihn zur Hälfte Textmechanik, nicht Bedeutung: Kopieren aus
-    dem Kontext und das Fortsetzen von Wörtern. Zwischen den Dokumenten wirkt die Textsorte, vor
-    allem Code und Web-Text.
+    dem Kontext und das Fortsetzen von Wörtern. Zwischen den Dokumenten zählt, welche Dokumente
+    es sind: vor allem Code (Github) und einzelne Web-Dokumente (Pile-CC).
   - Über alle Heads ist der Rest in Fenster 1024 0,0064 von 0,0204. Mit H(t) und den zwei neuen
-    Kategorien bleiben 0,0048: 0,0036 Zusammensetzung [0,0000; 0,0072] und 0,0013 innerhalb der
+    Kategorien bleiben 0,0048: 0,0036 Zusammensetzung [−0,00002; 0,0072] und 0,0013 innerhalb der
     Dokumente.
   - Eine Auffälligkeit, nicht geprüft: Je mehr die dichten Query-Neuronen in einer
     Pile-Teilmenge feuern, desto negativer ist dort die Lücke der inhaltlichen Heads. Die
