@@ -55,6 +55,11 @@ DOC_MIN = 3  # keyword matches that make a document Linux- or error-themed (assu
 TOP = 20
 
 
+def not_dna(m):
+    """Keep the original round-2 exclusion shared by both exploratory probes."""
+    return bool(set(m.group()) - set(b"ACGTUN"))
+
+
 def token_kinds(pieces: dict[int, bytes], row: np.ndarray):
     """Flags [kind][token] for one window, its document themes, its bytes and token offsets."""
     parts = [pieces[int(i)] for i in row]
@@ -81,7 +86,6 @@ def token_kinds(pieces: dict[int, bytes], row: np.ndarray):
         seen.add(pair)
     flags["wiederholung"] = repeat
     flags["einzelbuchstabe"] = np.array([len(p.strip()) == 1 and letter(p.strip()[0]) for p in parts])
-    not_dna = lambda m: bool(set(m.group()) - set(b"ACGTUN"))
     for kind, pattern, keep in (("gencode", GENCODE, None), ("aminosaeure", AMINO, not_dna),
                                 ("abkuerzung", ABBREV, None)):
         flags[kind] = _spans(raw, starts, pattern, keep)
