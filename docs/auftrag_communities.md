@@ -387,8 +387,14 @@ dem Commit.
   - Ziel: höchstens eine GPU-Stunde und höchstens 10 GB Zwischendateien.
   - Braucht dein Entwurf mehr, sag es in der Rückgabe.
 - Zugang zum Modell:
-  - Annahme: Auf der Maschine gibt es keinen Hugging-Face-Zugang für gesperrte Modelle.
-  - Ist das Modell gesperrt, schreib in die Rückgabe, was Erik freigeben muss.
+  - Erik hat Zugang zu dem gesperrten Modell auf Hugging Face. Vor dem Lauf meldet er die Maschine
+    selbst an.
+  - Der Code nutzt die gespeicherte Anmeldung von `huggingface_hub`.
+    - Er fragt nie nach einem Token und nimmt keins als Argument an.
+    - Er schreibt keins in Logs, Berichte, das Laufbuch oder Dateien im Repo.
+    - Vor dem Download prüft er, ob die Anmeldung Zugriff auf das Modell hat. Fehlt der Zugriff,
+      bricht er mit einer klaren Meldung ab.
+  - Frag Erik nicht nach seinem Token.
   - Ein Spiegel kommt nur in Frage, wenn der Code die SHA-256 der Gewichte gegen das Original
     prüft.
 - Release-Dateien: Nenne für jede Datei, die der Lauf braucht, Name, Größe, SHA-256 und Herkunft.
