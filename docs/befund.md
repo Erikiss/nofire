@@ -461,8 +461,8 @@ Entropie-Auswertung aus Fenster 0 und 1024 und rechnet kein Modell.
   - Abkürzungen (3623 Tokens in 166 Dokumenten): Die dichten Query-Neuronen feuern 2,0 / 1,8 /
     2,5 Prozentpunkte mehr. Die KA-Lücke ändert sich nicht; über alle Heads liegt das Residuum bei
     0,0009 [−0,0049; 0,0069].
-  - Tokens aus einem Buchstaben (13 626 Tokens): Das sind meist das Wort „a“, Kennbuchstaben und
-    der erste Buchstabe seltener Wörter. A2 ist dort schlechter, um −0,0145 [−0,021; −0,009] in
+  - Tokens aus einem Buchstaben (13 626 Tokens): Darunter sind das Wort „a“, Kennbuchstaben und
+    der erste Buchstabe seltener Wörter; gezählt habe ich die Arten nicht. A2 ist dort schlechter, um −0,0145 [−0,021; −0,009] in
     den inhaltlichen Heads und −0,0074 über alle. Die dichten Query-Neuronen feuern
     1,5 Prozentpunkte mehr. Fenster 1024 zeigt dasselbe.
   - Vom Rest erklären die vier Kategorien nichts. Über alle Heads bleibt er in Fenster 0 bei
