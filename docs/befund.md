@@ -1,20 +1,315 @@
 # Befund
 
-Noch kein Befund: Das Hauptraster ist nicht gelaufen.
+Stand: 28.12.2026. Hauptraster an Pythia-410m, Schicht 10, Seeds 0, 1 und 2, mit dem Code von
+`2a47b07` und `configs/pythia410m_core.yaml` (`config_sha256`
+`eeab6cee3fe79e4d92dd7f662a06ec28821708cde3eccef35018f7185aa99313`). Alle Schalter der Regel
+stehen auf der Vorgabe, gekürzt ist nichts. Wann und wie es lief, steht im Nachtrag unter
+„Hauptraster“.
 
-Diese Datei bekommt das Ergebnis, sobald es vorliegt, in dieser Reihenfolge:
+Die Zahlen stammen aus `runs/pythia410m_core/report/bericht.md` und `summary.json`. Beide
+erzeugt `dauerfeuer report` aus den Ergebnisdateien, mit dem Code von `2a47b07` in sauberem
+Arbeitsbaum. Sie liegen nicht im Repo, sondern in der Sicherung
+`dauerfeuer_20261228T111042Z.tar.gz` (SHA-256 im Nachtrag). Die Intervalle sind
+Bootstrap-Intervalle über die 200 Auswertungsdokumente (100 000 Wiederholungen). „Belegt“
+heißt: nach Holm über die Hauptfamilie (52 Tests) und, wo die Regel es verlangt, in jedem Seed.
+Abschnittsnummern ohne Zusatz verweisen auf die Präregistrierung.
 
-1. **Urteil nach der Entscheidungsregel** (Abschnitt 7 der Präregistrierung): Ja, Nein oder
-   nicht entscheidbar, mit den Bedingungen, auf denen es beruht, und den vorab festgelegten
-   Vorbehalten, die gegriffen haben.
-2. **Die Kontrollen daneben**: Messkette, Nachbarn, Kapazität, Seeds, Fensterzuschnitt,
-   Schwellen, Paar oder Gleichlauf, Kalibrierung, jeweils mit Zahl und Zustand.
-3. **Lesarten nach Wortlaut**: was die wörtliche Lesart des Auftrags ergeben hätte, wo sie
-   abweicht.
-4. **Prüfung**: Jede Aussage dieser Datei hat vorher ein Prüfer mit frischem Kontext zu
-   brechen versucht. Hier steht, was er versucht hat und was standhielt.
-5. **Explorativ**, deutlich getrennt: Positions- gegen Inhalts-Heads, Schichtung nach
-   Surprisal, Trainings-Checkpoints, Arm 2 auf Qwen3-1.7B.
+## 1. Urteil: nicht entscheidbar
 
-Die Zahlen stammen aus `report/summary.json` und `report/bericht.md` des Hauptrasters; beide
-entstehen mit `dauerfeuer report` aus den Ergebnisdateien, ohne GPU.
+Das Urteil folgt Regel 5 der Entscheidungsregel (Abschnitt 7):
+- Die Messkette besteht.
+- Alle Varianten sind gelaufen.
+- Keine Bedingung ist widerlegt.
+- Zwei Bedingungen sind unklar: „wenige Komponenten“ (E4) und „Unterraum“.
+
+Das Urteil ist überbestimmt. Auch mit erfülltem E4 und Unterraum gäbe es kein Ja, denn in der
+Variante Deckel 5 % ist E2 nicht erfüllt (Regel 4).
+
+| Bedingung | Zustand | worauf er ruht |
+|---|---|---|
+| E1 Dauerfeuer | erfüllt | Kreditanteil der dichten Neuronen in A2: Query 0,9989 [0,9988; 0,999], Key 0,8318 [0,8296; 0,8342]. Dichte Neuronen (Query, Key) je Seed: (158, 136), (161, 137), (163, 143). |
+| E2 Lücke | erfüllt, allein über KA | L_KA 0,03003 [0,02756; 0,03261], relativ 0,1461 [0,1327; 0,1599]. KN: L_KN −0,00073 [−0,00186; −0,00006], in jedem Seed negativ, Holm-p 0,17, also nicht belegt. M* = [KA]. |
+| E3 Rückgewinn | erfüllt | R_KA bei Rang 0: 1,412 [1,316; 1,527]; bei den Rängen 1, 2, 4, 8: 2,19 / 2,69 / 3,31 / 4,11. r* = 0. |
+| Kapazität | erfüllt | Vorsprung des Pfads vor der Kontrolle bei Rang 0: D_KA 0,04122 [0,03924; 0,04334], relativ zur Lücke 1,373 [1,282; 1,483] |
+| E4 wenige Komponenten | unklar | ρ_KA(8) 0,1052 [0,1037; 0,1067], belegt über 0,10; je Seed 0,049 / 0,118 / 0,149. ρ_KN(8) 0,038 [0,0348; 0,0419], belegt unter 0,10. c je Seed [8; –; –]. |
+| Unterraum | unklar | F des Blocks je Paar 0,9852 / 0,9851 / 0,9848; F des Pfads bei r* = 0: 0,9897 / 0,9903 / 0,9899. Alle Werte der Nachbarn sind unbekannt. |
+
+**Warum E4 unklar ist.** Es gibt drei Zustände, und keiner trifft zu:
+- *Erfüllt* verlangt für jedes Maß in M_D = {KA, KN} ein ρ_m(8) unter 0,10. Das muss belegt
+  sein und in jedem Seed mit dichtem Block gelten, dazu kommt die Spezifität. KN schafft das,
+  KA nicht: Gepoolt liegt ρ_KA(8) belegt über 0,10, und in den Seeds 1 und 2 ebenfalls.
+- *Widerlegt, weil nicht ersetzbar* verlangt ρ_m(8) über 0,10 für jedes Maß in M_D. KN liegt
+  belegt darunter, KA in Seed 0 auch.
+- *Widerlegt, weil verzichtbar* verlangt einen Entfernungsschaden unter 10 % der KL von A2.
+  Er ist das 21-Fache (KA) und das 26-Fache (KN).
+
+Die Spezifität gegen die Nachbarn ist außerdem nicht prüfbar (Abschnitt 2 dieser Datei,
+Nachbarn). Sie entscheidet hier nichts, weil schon ρ_KA(8) „erfüllt“ ausschließt.
+
+**Warum Unterraum unklar ist.** Block und Pfad liegen in jedem Paar mit der unteren Grenze über
+0,7; die kleinsten sind 0,9829 und 0,9887. Widerlegt wäre Unterraum erst bei oberen Grenzen von
+höchstens 0,3. Es fehlt allein der Nachweis, dass der Block über den Nachbarn liegt, gerechnet
+über dieselben Heads. Alle zehn Nachbarwerte je Paar sind unbekannt, und ein unbekannter Wert
+zählt nie für ein Bestehen. Warum sie unbekannt sind, steht unter Nachbarn: Es liegt am
+Messaufbau, nicht an den Daten.
+
+**Ausgelöste Vorbehalte** (Abschnitt 7; sie ändern das Urteil nicht):
+- *Der dichte Pfad macht den sparsamen Teil unlesbarer.*
+  - Beim Rang r* = 0 ist der sparsame Teil von A3 belegt schwerer zu lesen als A1:
+    Auslöschung oder n80 liegen mehr als 10 % höher. Auf allen Rängen heißt es „schlechter
+    lesbar“.
+  - Paarbeiträge enthalten keine Pfadterme, in A3 tragen die Paare also nur den Rest des
+    Logits. Ein Teil des Anstiegs kann daher kommen. E5 geht nicht in die Regel ein.
+- *Die lineare Ersetzung kostet mehr als die ganze Lücke.*
+  - Ersetzt man den dichten Block von A2 durch Mittel plus Regression vom Rang 8, steigt
+    KL_KA im Mittel um 0,392 (Seeds 0,183 / 0,439 / 0,554). Das ist das 13-Fache der Lücke von
+    0,030.
+  - Der so linearisierte A2 läge auf KA bei etwa 0,57, schlechter als A1 (0,2055). Für KN
+    gelingt die Ersetzung: Der Restschaden liegt bei 0,005 bis 0,011.
+  - „Nicht ersetzbar“ heißt hier: nicht durch die Regression des Auftrags. Sie minimiert den
+    quadratischen Fehler in q und k, nicht die KL (Abschnitt 14).
+- *Der Pfad-Arm ist treuer als A2.*
+  - Auf KA liegt A3 bei 0,1631, A2 bei 0,1755 und A1 bei 0,2055. R_KA(0) = 1,41 liegt in jedem
+    Seed über 1.
+  - Ein statischer Vektor in q und k (64 Werte je Head und Seite) holt also mehr als die ganze
+    Lücke zurück. Die Lücke A1 − A2 unterschätzt damit, was eine dichte Komponente wert ist.
+  - Der Pfad-Arm unterscheidet sich von A2 um mehr als die Dichte: Sein Vektor liegt außerhalb
+    von Deckel und Budget.
+- *Die Lücke schrumpft noch; mehr Training könnte sie schließen.*
+  - Die Lücke im Treue-Fehler der Trainings-Batches (A1 − A2, Mittel über die Seeds) fiel von
+    0,2033 bei 75 % der Schritte auf 0,04893 am Ende.
+  - Die beiden Messfenster liegen beiderseits des Lernraten-Abfalls: Die Lernrate ist nach dem
+    Aufwärmen bis 75 % der Schritte konstant und klingt danach auf null ab
+    (`dauerfeuer/optim.py`). Ein Teil des Rückgangs kann daher kommen. „A2 holt noch auf“ ist
+    nicht ausgelöst.
+
+## 2. Kontrollen
+
+**Messkette** (Abschnitt 4): Alle elf Prüfungen sind erfüllt.
+- Bekannte Antwort: LIN gegen KL_m(A1) ergibt KA 0,03445 und KN 0,06044, beide unter der
+  Grenze 0,10.
+- Der Deckel hält in allen Armen mit Deckel. Je Arm, Seed und Seite liegen höchstens 0,46 % der
+  Neuronen über dem 1,15-Fachen des Deckels (Grenze 1 %). Der Kreditanteil dichter Neuronen
+  ist 0.
+- A2 nutzt sein Budget. Auf den Auswertungsdokumenten hat es höchstens 105 % und mindestens
+  95 % der aktiven Neuronen von A1.
+- Adapter, Daten, Credit-Arithmetik, Skala, Rauschboden sowie die Läufe von A1 und A2 in jedem
+  Seed: erfüllt.
+- Kalibrierung an Qwen3-1.7B, Schicht 12, gegen Tabelle 7 der Quelle (Nachtrag, 28.12.2026),
+  Quellwert jeweils in Klammern: KN 0,006786 (0,0062), KA 0,2131 (0,2), n80 252 (322),
+  Auslöschung 1,476 (1,6). Alle Werte liegen innerhalb eines Faktors 3.
+
+**Was fehlt.** Der Bericht meldet zwei Auffälligkeiten, beide auf der Key-Seite: In K0, Seed 0,
+und in A2dense, Seed 2, ist die Summe der Credit-Anteile über die 1 928 024 starken Links um
+mehr als 0,001 größer als die Zahl der Links. Das sind Rundungsfehler, keine Zählfehler:
+- Die Credit-Summen je Dokument, Head und Neuron werden als float32 gespeichert
+  (`dauerfeuer/evaluate.py`, `credit_q_doc` und `credit_k_doc`). Bei etwa 410 000
+  nichtnegativen Werten gibt das einen Fehler bis etwa 0,12.
+- Die Prüfung in `dauerfeuer/collect.py` hat eine feste Toleranz von 0,001.
+- Ein falsch gezählter Link verschöbe die Summe um etwa 1. Links ohne Masse gibt es in beiden
+  Läufen auf der Key-Seite keine.
+
+Kein Lauf ist entwertet, und keine Zahl der Regel ändert sich; der Kreditanteil bewegt sich
+höchstens um 6e-8 relativ. Der Code der Auswertung ist festgeschrieben und bleibt, wie er ist.
+
+**Nachbarn** (Abschnitt 6): nicht prüfbar. Der Bericht nennt als Grund, dass c(σ) in den Seeds
+1 und 2 nicht definiert ist; das folgt aus ρ_KA(8). Zwei weitere Gründe gelten unabhängig davon:
+- *Keine Ziehung zählt* (Bedingung (a)):
+  - Ein Head gilt als gedeckt, wenn jeder dichte Block, den er liest, in der Ziehung eine
+    Nachbarmenge hat. Das sind sein Query-Block und der Key-Block des Key-Heads, den er liest
+    (`_head_coverage` in `dauerfeuer/decompose.py`).
+  - Alle 16 Heads haben auf beiden Seiten einen dichten Block. Mengen fanden sich nur für
+    Key-Head 1 und für die Query-Heads 5, 8, 11 (Seed 0), 6, 8, 10, 11 (Seed 1) und 5, 10, 11
+    (Seed 2).
+  - In Pythia liest jeder Query-Head den Key-Head mit derselben Nummer. In keiner der 40
+    Ziehungen je Seed ist deshalb ein Head gedeckt.
+- *Der Anteil ohne Vergleichsmenge liegt über der Hälfte* (Bedingung (c)): am dichten Credit
+  0,85 / 0,84 / 0,89, am Schaden S_KA(nichts) in jedem Seed 1.
+
+Keine Menge gibt es in zwei Fällen: wenn das Ziel min(c_D, ½·c_S) null ist, oder wenn kein
+Anfang einer zufälligen Reihenfolge der feuernden sparsamen Neuronen das Band ±10 % um das Ziel
+trifft. Gedeckt sind gerade die Blöcke mit winzigem Credit; ihr Zielverhältnis liegt zwischen
+6e-5 und 9e-3. Welcher der beiden Fälle für welchen Block gilt, steht in den Zerlegungsdateien
+des Budget-Arms und ist nicht ausgewertet.
+
+Das ist eine Eigenschaft der vorab festgelegten Nachbar-Regel in diesem Modell, kein
+Rechenfehler. Abschnitt 8 sagt schon, dass der Vergleich mit den Nachbarn für Unterraum wenig
+prüft, wenn der Block mehr als ein Drittel des Credits seines Heads trägt. Hier fällt er ganz
+aus.
+
+**Kapazität** (Abschnitt 6): Die Kontrollen mit gedeckelten Zusatzneuronen sind kaum besser als
+A1. Auf KA liegen K0 bei 0,2043, K1 bei 0,2036, K2 bei 0,2025 und K4 bei 0,2013, A1 bei 0,2055.
+Die Pfad-Arme sind weit besser: A3 0,1631, A4r1 0,1396, A4r2 0,1248, A4r4 0,1061, A4r8 0,0821.
+Der Vorsprung des Pfads vor der Kontrolle ist bei jedem Rang belegt.
+
+**Seeds** (Abschnitt 4):
+- Das Seed-Kriterium ist in allen 22 Zeilen erfüllt (E2, E3, Kapazität; KA und KN; Ränge 0
+  bis 8). Es verlangt gleiches Vorzeichen, eine mittlere Differenz über der SD innerhalb der
+  Seeds und einen gepaarten t-Test.
+- Die Bootstrap-Intervalle laufen nur über Dokumente. Die Streuung zwischen den Seeds erfasst
+  allein die Klausel „in jedem Seed“.
+- Bei E4 entscheidet genau diese Klausel: ρ_KA(8) streut von 0,049 bis 0,149.
+
+**Varianten** (Abschnitt 6): Alle sind gelaufen. Keine widerspricht einer Bedingung der
+Hauptanalyse (erfüllt gegen widerlegt).
+
+| Variante | Lesart | E1 | E2 | E4 | daneben |
+|---|---|---|---|---|---|
+| Deckel 5 % | `cap5` | erfüllt | unklar | erfüllt | ρ_KA(8) 0,0047, c [8; 8; 8]; l_KA 0,1215 |
+| verschobene Fenster | `windows_shifted` | – | unklar | – | E3 und Kapazität nicht auswertbar |
+| verschobene Fenster | `windows_late` (ohne Positionen 0 bis 31) | – | unklar | – | – |
+| dichte Menge nach Fenster | ab 512, ab 1 024, Strom | erfüllt | – | unklar | ρ_KA(8) 0,105 |
+| „dicht“ ab 10 % | `dense_thr10` | erfüllt | – | unklar | ρ_KA(8) 0,105 |
+| „dicht“ ab 50 % | `dense_thr50` | erfüllt | – | erfüllt | ρ_KA(8) 0,040, c [8; 8; 8] |
+| Startpunkt | A2dense statt A2 | erfüllt | unklar | unklar | ρ_KA(8) 0,248, c in keinem Seed |
+
+E2 ist in allen vier Lesarten, die E2 wiederholen, aus demselben Grund unklar:
+- Dort ist die negative KN-Lücke belegt, also greift die Sperre „L_m < 0 belegt“.
+- Die KA-Lücke ist in allen vier belegt (M_L = [KA]), auch ohne die Positionen 0 bis 31 und mit
+  A2dense als Budget-Arm.
+- In der Hauptanalyse steht E2 nur, weil die negative KN-Lücke den Holm-Test nicht besteht
+  (p 0,17), obwohl sie in jedem Seed negativ ist.
+
+Der Deckel kostet also Treue im Attention-Muster (KA), nicht in der Vorhersage des nächsten
+Tokens. Dort ist A1 etwas besser als A2.
+
+E4 hängt an der Schwelle für „dicht“: Ab 50 % Feuerrate ist der Block mit Rang 8 ersetzbar, ab
+20 % nicht. Das sagt das Ratenmodell in Abschnitt 14 voraus: Bei normalverteilter Voraktivierung
+bleiben nach Mittelwert und bester linearer Näherung bei 20 % Feuerrate etwa 51 % des
+Entfernungseffekts übrig, bei 50 % etwa 18 %. Zwei Einschränkungen:
+- In den Varianten entfällt bei E4 die Spezifität. Ein E4 „erfüllt“ dort ersetzt das der
+  Hauptanalyse nicht.
+- „Dicht ab 50 %“ kann nach Abschnitt 6 kein Ja tragen.
+
+**Paar oder Gleichlauf** (beschreibend, Abschnitt 6):
+- In A1 sind 192 bis 196 der 200 Links klassifiziert. Ihr Anteil „gemeinsamer Kontext“ liegt
+  bei 0,05 bis 0,09; der Zufallswert gegeben die Query-Seite liegt bei etwa 2e-4.
+- In A2 sind nur 70 bis 75 klassifiziert. Bei 122 bis 128 Links feuert das Key-Neuron an s
+  nicht.
+- Der Anteil in A2 liegt bei 0,63 bis 0,75. Er kommt von den Links dicht × dicht: Sie gelten
+  alle als gemeinsamer Kontext, und dort liegt schon der Zufallswert gegeben die Query-Seite
+  bei 0,93 bis 0,96. Bei dicht × sparsam liegt der Anteil bei 0 bis 0,07.
+
+## 3. Lesarten nach Wortlaut
+
+Ohne eigenes Urteil (Abschnitt 8) stehen hier die vier Nein-Fälle des Auftrags in ihrer
+einfachsten Lesart:
+- A2 ist in jedem Seed ohne dichtes Neuron: nein.
+- |L_m| ist höchstens so groß wie die gepoolte SD über die Seeds: nein, für beide Maße. Für KA
+  steht 0,03003 gegen 0,00097, für KN −0,00073 gegen 0,00011. Auch die KN-Lücke liegt also
+  außerhalb des Seed-Rauschens, mit negativem Vorzeichen.
+- D_m(r) ist für jeden Rang höchstens so groß wie diese SD: nein. Für KA liegt D bei 0,041 bis
+  0,116 gegen höchstens 0,00076, für KN bei 0,0014 bis 0,0041 gegen höchstens 0,00009.
+- F je Seed-Paar: Block 0,9852 / 0,9851 / 0,9848, Pfad 0,9897 / 0,9903 / 0,9899.
+
+Keiner der vier Nein-Fälle trifft in dieser Lesart zu.
+
+Unter den Alternativen der Schalter aus Abschnitt 13, die nur die Auswertung ändern, bliebe das
+Urteil dasselbe. Keine berührt ρ_KA(8) in den Seeds 1 und 2 oder die fehlende Deckung der
+Nachbarn. Das ist abgeleitet, nicht nachgerechnet.
+
+## 4. Prüfung
+
+Bevor diese Datei entstand, haben zwei Prüfer mit frischem Kontext versucht, die Lesart des
+Urteils zu brechen. Jeder hatte die Präregistrierung, den Code der Auswertung und einen
+wörtlichen Auszug aus `bericht.md`.
+
+| Aussage | Ergebnis |
+|---|---|
+| Das Urteil folgt der Regel (Regel 5). | bestätigt |
+| E4 ist unklar, weil ρ_KA(8) die 0,10 belegt überschreitet und die Spezifität nicht prüfbar ist. | Bestätigt, mit einer Präzisierung: Der Grund des Berichts für die fehlende Spezifität (c(σ)) folgt aus ρ_KA. Unabhängig davon gelten (a) und (c). |
+| Unterraum ist nur wegen der Nachbarn unklar. | Bestätigt. Meine erste Erklärung war falsch: Ich hatte angenommen, der dominante Block lasse keine Neuronen mit vergleichbarem Credit übrig. Die Regel verlangt aber keinen vergleichbaren Credit. Der Grund ist, dass Query- und Key-Seite nie im selben Head gedeckt sind. |
+| Mehr Seeds ändern das Urteil nicht. | Teilweise. Ein Ja ist mit den Seeds 0 bis 2 ausgeschlossen. Offen blieb ein Nein über das Pfad-F, falls ein neuer Seed r* verschiebt. Das habe ich danach nachgesehen: Das Pfad-F liegt auf jedem Rang (0, 1, 2, 4, 8) in jedem Paar zwischen 0,985 und 0,991, weit über 0,3 (Punktwerte aus `compare/subspace.json`). Damit ist auch ein Nein ausgeschlossen. Nachträgliche Seeds wären außerdem eine Abweichung, denn über die Zahl der Seeds wird vor dem Start entschieden (Abschnitt 13). |
+| Die zwei Meldungen unter „Was fehlt“ sind Rundungsfehler. | Bestätigt. Die Ursache ist korrigiert: Es liegt an der float32-Speicherung, nicht an der Summierung. |
+| Die vier Vorbehalte sind zu Recht ausgelöst. | bestätigt |
+| Kein Zustand ergibt sich allein aus dem Messaufbau. | Teilweise. Keine erfüllte Bedingung ist durch Konstruktion erfüllt. Unterraum ist allein wegen der Bauart der Nachbar-Kontrolle unklar, E4 aus inhaltlichem Grund. Das Urteil hängt an keinem von beiden allein (Regel 4, Deckel 5 %). |
+
+Danach habe ich am Original nachgeprüft:
+- die float32-Speicherung (`evaluate.py`);
+- die Deckungsregel (`decompose.py`);
+- Regel 4 im Code (`verdict.py`);
+- die Einzelheiten der Lücke in allen vier Lesarten mit E2 (Bericht, Abschnitt 6);
+- das Pfad-F aller Ränge (`compare/subspace.json` aus der Sicherung);
+- Abschnitt 13 zu den Seeds.
+
+Kein frischer Prüfer hat gesehen: diese Datei als Ganzes, die Abschnitte 7 bis 9 des Berichts
+und die explorativen Berichte. Die Zahlen daraus habe ich übertragen und gegen die Berichte
+geprüft.
+
+## 5. Explorativ
+
+Was hier steht, hat keinen Einfluss auf das Urteil (Abschnitt 9). Es ist beschreibend und
+steht ohne Intervalle, wo nichts anderes vermerkt ist.
+
+**Nach Head-Klasse.** Die Klassen stammen aus der Charakterisierung. Gemittelt ist über die
+Heads der Klasse und die Seeds.
+
+| Klasse | Heads | KA A1 | KA A2 | KA A3 | KA A4r8 | Schaden ohne Block |
+|---|---|---|---|---|---|---|
+| inhaltlich | 5 | 0,2586 | 0,2782 | 0,2202 | 0,1235 | 4,065 |
+| gemischt | 6 | 0,2208 | 0,1691 | 0,1693 | 0,0836 | 3,506 |
+| positionell | 5 | 0,1341 | 0,0804 | 0,0986 | 0,0389 | 3,649 |
+
+Die Lücke zwischen A1 und A2 entsteht in den positionellen und den gemischten Heads. In den
+inhaltlichen Heads ist A2 schlechter als A1. Die Pfad-Arme sind in allen drei Klassen besser als
+A1.
+
+**Nach Terzilen der Query-Tokens.** Geteilt wird nach Surprisal und nach Surprisal minus
+vorheriger Entropie.
+- Der dichte Block trägt in jedem Terzil 0,9996 bis 1 des zentrierten Logits der starken Links
+  im Budget-Arm. Sein Entfernungsschaden auf KA liegt in jedem Terzil bei 3,67 bis 3,80.
+- Die KA-Lücke wächst mit dem Surprisal. Vom unteren über das mittlere zum oberen Terzil
+  beträgt sie 0,021 / 0,031 / 0,038 in Seed 0, 0,021 / 0,031 / 0,037 in Seed 1 und
+  0,022 / 0,032 / 0,038 in Seed 2.
+- Nach Surprisal minus vorheriger Entropie ist sie flach: 0,028 bis 0,032.
+- Bei KN ist A2 vor allem im unteren Surprisal-Terzil schlechter als A1 (Seed 0: 0,0102 gegen
+  0,0085), im oberen gleich (0,0069 gegen 0,0069).
+- Hier schließt die explorative Auswertung „Dauerfeuer relativ zur Entropie“ an. Ihr zweiter
+  Teil ist noch nicht gelaufen.
+
+**Ohne Überlappung mit dem Trainingsstrom.** 15 der 200 Dokumente teilen eine Folge von
+mindestens 50 Tokens mit dem Trainingsstrom. Ohne sie liegt KA bei 0,2043 für A1 und 0,1743 für
+A2; mit allen Dokumenten sind es 0,2055 und 0,1755. Die Lücke bleibt bei 0,030.
+
+**Blöcke im Logit des Budget-Arms.** Gemittelt über die Heads trägt der Block dicht × dicht
+0,984 bis 0,986 der Kovarianz des Logits. Das Abstandsmodell erklärt 0,370 bis 0,372 seiner
+Varianz. Für das ganze Logit sind es 0,367, im nativen Modell 0,342.
+
+**Mittelwert statt Entfernen.** Ersetzt man den dichten Block von A2 durch seinen Mittelwert,
+ist der KA-Schaden größer als beim Entfernen: 3,91 / 3,98 / 3,95 gegen 3,72 / 3,73 / 3,73. Bei
+KN halbiert der Mittelwert den Schaden (0,10 gegen 0,215). Auf der Attention-Seite ist der Block
+also kein konstanter Versatz. Der Mittelwert ist optimal im quadratischen Fehler in q und k,
+nicht in der KL.
+
+**F der Nachbarn nach Position.** F der Nachbarn je Ziehung liegt bei 0,083 bis 0,403, F des
+Blocks bei 0,985. Die Nachbarwerte sind aber über die Heads mit gefundener Menge gerechnet, der
+Block über alle Heads. Das ist nicht der Vergleich über dieselben Heads, den Abschnitt 6
+verlangt, und kein Beleg dafür, dass der Block über den Nachbarn liegt.
+
+**Trainings-Checkpoints von Pythia.** Gelaufen sind A1 und A2, je ein Lauf mit Seed 0; die
+Intervalle laufen nur über Dokumente.
+
+| Revision | DC_q | DC_k | l_KA | L_KN | ρ_KA(8) | ρ_KN(8) |
+|---|---|---|---|---|---|---|
+| step4000 | 0,9979 | 0,9648 | 0,0856 | −0,00109, belegt | 0,253 | 0,284 |
+| step16000 | 0,9975 | 0,9351 | 0,0846 | −0,00071, belegt | 0,2375 | 0,1225 |
+| step64000 | 0,9995 | 0,8695 | 0,1019 | −0,00114, belegt | 0,146 | 0,0651 |
+| step143000 (Hauptraster, Seed 0) | 0,9992 | 0,8244 | 0,1447 | −0,00068 | 0,0492 | 0,0251 |
+
+- Dauerfeuer entsteht an jedem Checkpoint.
+- Je weiter Pythia trainiert ist, desto besser ist der Block auf der Attention-Seite mit Rang 8
+  ersetzbar und desto größer die relative KA-Lücke; der Kreditanteil auf der Key-Seite sinkt.
+- Die Checkpoint-Läufe enden mit „nicht entscheidbar“. Ohne Pfad-Arme sind E3 und Kapazität dort
+  nicht auswertbar.
+
+**Arm 2 an Qwen3-1.7B.** Schicht 12, ein Lauf mit Seed 0, ohne Intervalle.
+- A2 gegen A1 der Kalibrierung: KA 0,2018 gegen 0,2131, eine Lücke von 0,011 (relativ 5 %); KN
+  0,007876 gegen 0,006786, also ist A2 schlechter.
+- Mit Deckel 5 %, A2c5 gegen A1c5: KA 0,247 gegen 0,264 (relativ 6 %); KN 0,009645 gegen
+  0,00834.
+- In A2 sind 272 Query- und 135 Key-Neuronen dicht, mit Kreditanteilen von 0,9999 und 0,9972.
+- Das Muster gleicht Pythia: Dauerfeuer entsteht, die KA-Lücke ist positiv, die KN-Lücke
+  negativ. Die relative KA-Lücke ist kleiner.
+
+**Nicht gelaufen:** der zweite Teil der explorativen Auswertung „Dauerfeuer relativ zur
+Entropie“ und die zweite Stufe (`docs/stufe2_plan.md`).

@@ -140,7 +140,8 @@ Trainings-Checkpoints und Trainings-Tokens, mit Manifest, Auswertungsdokumenten 
 zurückgehaltenem Strom der zwei Token-Pools, in `dauerfeuer_20261227T224838Z.tar.gz`
 (`python -m dauerfeuer.launch archive`, 27.12.2026, 22:48 UTC; 221 Dateien, 1 907 867 381
 Bytes, SHA-256 `4612e46d801ca155efa69ed882d156a7e162717bc9db5eabc472b500e5c6cfa2`). Auf Eriks
-Rechner heruntergeladen ist sie noch nicht.
+Rechner heruntergeladen ist sie noch nicht. Nachgetragen am 28.12.2026: Inzwischen ist sie dort
+heruntergeladen, und ihr SHA-256 stimmt mit diesem überein.
 
 Je Zelle des Piloten (Muster-KL, Output-nmse, größerer Anteil über dem 1,15-Fachen, mittlere
 Rate Query und Key; * = Regel 1 hält):
@@ -207,7 +208,8 @@ stehen hier und dort, wie der Eintrag „Rezept C“ es vor dem Hauptraster verl
 Eriks Freigabe für den Weg ohne Blocker (26.12.2026). Das Hauptraster läuft mit dem Code von
 `2a47b07` im selben Ausgabeordner auf GPU 0 bis 2 (`python -m dauerfeuer.launch main-grid --out
 ~/df_out_c --data-root ~/df_out/data --gpus 0,1,2 --explorative`); die Läufe der Notebooks 06
-und 07 folgen auf denselben GPUs, explorativ. Start und Ende kommen hierher.
+und 07 folgen auf denselben GPUs, explorativ. Gestartet ist es am 28.12.2026 um 03:42:41 UTC;
+Ende und Sicherung stehen unter „Hauptraster“.
 
 ## Kalibrierung an Qwen3-1.7B (Abschnitt 10)
 
@@ -426,7 +428,42 @@ Wirkung: Die Charakterisierung kann laufen. Sie ist beschreibend: Die Schicht is
 25.12.2026 gewählt (Abschnitt 11), und ihre Klassen der Heads und der Stellvertreter für die
 Checkpoints dienen den explorativen Auswertungen (Abschnitt 9). Auf das Urteil wirkt sie nicht.
 Pilot, Kalibrierung und Hauptraster rechnen mit dem Code von `2a47b07`; die Änderung betrifft nur
-die Charakterisierung und ihre Tests. Wann und mit welchem Commit sie läuft, kommt hierher.
+die Charakterisierung und ihre Tests. Sie lief am 28.12.2026 nach dem Hauptraster und vor der
+Sicherung (11:10 UTC), mit dem Code von `a5e0418` in einem eigenen Arbeitsbaum auf derselben
+Maschine. Laut `heads.json` lief sie für Schicht 10 in 51 s. Die Adapter rechnet sie in float64
+nach; der größte relative Fehler liegt bei 1,72e-5, unter der Toleranz 2e-4. Die Prüfung ist
+bestanden.
+
+## Hauptraster
+
+### 2026-12-28 – Hauptraster gelaufen, Urteil „nicht entscheidbar“
+Was: Das Hauptraster startete am 28.12.2026 um 03:42:41 UTC, mit dem Code von `2a47b07` auf
+GPU 0 bis 2 der gemieteten Maschine (vier NVIDIA A100-SXM4-40GB). Der Befehl steht im Eintrag
+„Pilot mit Rezept C“. Alle 16 Arme liefen in den Seeds 0, 1 und 2.
+- Die letzte Ergebnisdatei ist um 07:20:19 UTC geschrieben, nach 3 h 38 min.
+- Die explorativen Läufe endeten um 10:24 UTC: Notebook 06 mit den Checkpoints step4000,
+  step16000 und step64000, Notebook 07 mit Arm 2 an Qwen3-1.7B.
+- Die Hochrechnung nach Abschnitt 12 lag bei 5,6 A100-Stunden. Tatsächlich liefen drei A100
+  gleichzeitig 3 h 38 min, also bis zu 10,9 A100-Stunden. Den Unterschied habe ich nicht
+  untersucht.
+
+Bericht und Urteil erzeugte `dauerfeuer report` mit `2a47b07` in sauberem Arbeitsbaum, mit dem
+`config_sha256` von oben. Das Urteil lautet „nicht entscheidbar“ (`docs/befund.md`).
+
+Gesichert ist der Ausgabeordner `~/df_out_c` ohne Trainings-Checkpoints und Trainings-Tokens,
+in `dauerfeuer_20261228T111042Z.tar.gz` (`python -m dauerfeuer.launch archive`, 28.12.2026,
+11:10 UTC; 622 Dateien, 5 549 234 109 Bytes, SHA-256
+`acb25b863165f2982083722e42975b860015f1a9a8f803fa1c68430bcff0fa34`). Die Sicherung ist am
+28.12.2026 auf Eriks Rechner heruntergeladen; Größe und SHA-256 stimmen dort mit diesen
+überein.
+
+Warum: Erik hat den Weg ohne Blocker am 26.12.2026 freigegeben, und Tor und Kalibrierung mit
+Rezept C sind bestanden (oben).
+
+Wirkung auf die Auswertung: Das Urteil steht in `docs/befund.md`. Der Bericht meldet unter „Was
+fehlt“ zwei Auffälligkeiten auf der Key-Seite (K0, Seed 0, und A2dense, Seed 2). Beide sind
+Rundungsfehler aus der float32-Speicherung der Credit-Summen; kein Lauf ist dadurch entwertet
+(Befund, Abschnitt 2). Der Code der Auswertung bleibt unverändert.
 
 ## Entscheidungen nach Abschnitt 13
 
