@@ -554,6 +554,38 @@ Warum: Erik wollte am 28.12.2026, dass der ungeklärte Rest über die Semantik g
 Wirkung auf die Auswertung: keine. Das Urteil bleibt „nicht entscheidbar“. Das Ergebnis steht als
 explorativ im Befund, Abschnitt 5.
 
+### 2026-12-28 – Explorativ: Basen- und Aminosäurefolgen
+Was: Erik regte an, Buchstabenfolgen wie genetischen Code zu prüfen. Weil die Testdokumente keine
+enthalten, hat Codex `dauerfeuer/sequenzen*.py` gebaut: Branch `codex/dauerfeuer-sequenzen`,
+Commit `281fa3b` auf der Basis `2f16f18`. Die Methode steht in `docs/sequenzen.md`.
+- **Vor dem Lauf geprüft:**
+  - Ich habe den Code gelesen. Er schreibt nur unter `explorativ/sequenzen/`. Geladen werden nur
+    das Modell und die beiden Pile-Dateien, deren SHA-256 er gegen das Manifest prüft.
+  - Die Gewichte prüft er per SHA-256 gegen die Entropie-Auswertung.
+  - 38 Tests laufen im Container grün.
+  - Präregistrierung, Befund und Nachtrag sind unverändert.
+  - Übernommen ist der Branch per Fast-Forward.
+- **Lauf:** am 28.12.2026 von 15:14:28 bis 15:16:24 UTC auf GPU 0 derselben Maschine, im
+  Arbeitsbaum mit `281fa3b`. Der Befehl war
+  `python -m dauerfeuer.sequenzen --out ~/df_out_c --data-root ~/df_out/data`.
+- **Abgleich im Lauf:** Auf drei Testdokumenten weichen native Werte, KA-Lücke und dichte
+  Zählungen um 0 von der Entropie-Auswertung ab.
+- **Gesichert:** `sequenzen.tar.gz` (20 149 Bytes, SHA-256
+  `dea69e053776f895bb0a77b98a8427d5daf10660ac3b157810407850f83ceb17`). Die Datei ist auf Eriks
+  Rechner heruntergeladen, ihr SHA-256 dort geprüft.
+- **Abweichungen:**
+  - 12 der 94 Dokumente mit Aminosäurefolgen stammen aus dem Bereich der Validierungsdatei, auf
+    dem die Arme trainiert wurden. Der Bericht kennzeichnet sie; gerechnet ist ohne Ausschluss.
+  - Die Fenster liegen um die erste Folge im Dokument, nicht am Dokumentanfang wie in der
+    Entropie-Auswertung.
+  - Die Schwellen der Folgen sind wie in der semantischen Probe Annahmen.
+
+Warum: Erik wollte am 28.12.2026 wissen, ob Buchstabenfolgen wie genetischer Code eine Rolle
+spielen. Die Testdokumente enthalten keine solchen Folgen.
+
+Wirkung auf die Auswertung: keine. Das Urteil bleibt „nicht entscheidbar“. Das Ergebnis steht als
+explorativ im Befund, Abschnitt 5.
+
 ## Entscheidungen nach Abschnitt 13
 
 ### 2026-12-26 – Alle Vorgaben übernommen, Hauptraster vorab freigegeben

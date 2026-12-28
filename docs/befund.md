@@ -474,4 +474,40 @@ Entropie-Auswertung aus Fenster 0 und 1024 und rechnet kein Modell.
     bei w, f, o, u, y und e. Das spiegelt die Identität der Tokens; zum Anstieg der Lücke mit
     Surprisal trägt es nichts bei.
 
+**Basen- und Aminosäurefolgen.** Diese Probe ist explorativ und hat keinen Einfluss auf das Urteil
+(`python -m dauerfeuer.sequenzen`, von Codex gebaut, Commit `281fa3b`).
+- *Methode.*
+  - Die Testdokumente enthalten keine solchen Folgen. Die Probe sucht sie deshalb in den Test-
+    und Validierungsdateien des Pile; die Dokumente der Auswertung sind ausgeschlossen.
+  - Gemessen wird wie in der Entropie-Auswertung. Auf drei Testdokumenten stimmt die Messung
+    genau mit ihr überein.
+  - Verglichen werden Folge-Tokens mit den übrigen Tokens derselben Dokumente, nach S, H(t−1)
+    und H(t) bereinigt, je Seed mit 2000 Ziehungen ganzer Dokumente.
+- *Material.*
+  - 100 Dokumente mit Basenfolgen: 7803 Folge-Tokens, alle aus der Testdatei.
+  - 94 Dokumente mit Aminosäurefolgen: 6691 Folge-Tokens. 12 dieser Dokumente liegen in dem
+    Bereich, auf dem die Arme trainiert wurden.
+- *Feuern.*
+  - Die dichten Query-Neuronen von A2 feuern auf Basenfolgen 2,9 / 3,3 / 3,4 Prozentpunkte mehr,
+    auf Aminosäurefolgen 4,9 / 4,7 / 4,7. Alle Intervalle liegen über null.
+  - Die dichten Key-Neuronen feuern ebenfalls mehr: bei Basen 1,1 / 2,4 / 2,8, bei Aminosäuren
+    2,4 / 3,0 / 3,0 Prozentpunkte.
+- *KA-Lücke.* Sie zeigt kein einheitliches Bild.
+  - Bei Basenfolgen wechselt das Vorzeichen zwischen den Seeds, über alle Heads +0,016 / −0,007
+    / −0,003.
+  - Bei Aminosäurefolgen ist sie über alle Heads größer, A2 dort also besser: um 0,022 / 0,022 /
+    0,010. Das dritte Intervall schließt null ein.
+  - In den inhaltlichen Heads lässt sich bei beiden Arten kein Unterschied von null trennen.
+  - Das Muster aus der semantischen Probe, nach dem A2 bei mehr dichtem Feuern schlechter ist,
+    gilt hier nicht.
+- *Kyte-Doolittle.* Die Gewichte der 20 Aminosäure-Buchstaben für das dichte Feuern hängen
+  schwach negativ mit der Skala zusammen: ρ = −0,14 [−0,42; 0,07] / −0,24 [−0,48; −0,05] /
+  −0,46 [−0,56; −0,16].
+  - Wasserliebende Buchstaben wie Q, S, P und N heben das Feuern, aber auch wasserabweisende wie
+    M, F und V.
+  - Die Gewichte einzelner Buchstaben haben breite Intervalle, und die Seeds unterscheiden sich.
+    Einen Hydrophobie-Detektor zeigt das nicht.
+- *Lesart.* Die dichten Neuronen reagieren deutlich auf Buchstabencodes. Was das Abschneiden der
+  dichten Neuronen kostet, hängt davon nicht einheitlich ab.
+
 **Nicht gelaufen:** die zweite Stufe (`docs/stufe2_plan.md`).
