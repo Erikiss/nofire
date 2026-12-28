@@ -22,7 +22,7 @@ Der [Export][export] filterte nach dem Urteil. Ein schwach trainiertes
 Entwurfsmodell lernte an 2 936 neu erzeugten Basisdialogen. 64 zurückgehaltene
 Dialoge dienten als Referenz. Die fünf höchsten Mustermittel von
 NLL(Entwurf) − NLL(Zielproxy) betrafen Sprachwechsel. Das Maß reagierte stark
-auf die Textform. An neun eigenen Antwortpräfixen ließ allein die Tabellenüberschrift
+auf die Textform. An [neun eigenen Antwortpräfixen][minimal] ließ allein die Tabellenüberschrift
 die heuristisch gemessene Wechselrate zwischen 47,9 % mit „Local Name“,
 25,7 % ohne Zusatz und 0,7 % mit „Short Name“ schwanken. Der gepaarte
 Vorzeichen-Permutationstest für den ersten gegen den zweiten Fall ergab
@@ -62,8 +62,7 @@ waren bei E228 unauffällig (maximales |z| 0,29 bei Schwelle > 2,5).
 Antwortstellen der acht Aufgaben war E228 zu 94–100 % gewählt. Die
 [Byte-Auswertung][byte] fand im Fon-Fließtext Routings an 45 von 587
 Tokens mit unfertigem UTF-8-Zeichen und an 44 von 1 476 ASCII-Tokens
-([Rohwerte][byteraw]). Das ist
-ein Hinweis auf die nächste Bytestelle, kein Sprachdetektor.
+([Rohwerte][byteraw]). Das ist ein Hinweis auf die nächste Bytestelle, kein Sprachdetektor.
 
 [03][sv3] hielt das Routing der betroffenen Schicht fest, addierte
 `w · (E′(x) − E(x))` und berechnete die Folgeschichten neu. In den
@@ -303,6 +302,17 @@ Objektlücke. Die Kontrollen blieben fehlerfrei. Das ist Satzverständnis.
 Für Auslassungen und Ersetzungen funktionaler Elemente in der Produktion
 siehe [Grodzinsky 2000, § 2.7.1][production]. Die ausdrücklich genannte
 [Arbeit von 2021][syntax] fasst 17 fMRT-Studien zur Syntax zusammen.
+Die in der Videobeschreibung an erster Stelle genannte
+[Arbeit von 2020][neg] lokalisiert ein Korrelat logischer Negation in der
+linken vorderen Insula mit Reaktionszeitmessung und fMRT.
+
+Zur Düsseldorfer Wachchirurgie ab 54:57 passt außerdem [Rapp et al.
+2026][rapp]. Bei 48 Betroffenen zeigten die komplexen Satztests vor und
+nach der Operation größere Schwierigkeiten als die Standardtests.
+Die Autoren nennen die intraoperative Validierung als noch offen.
+Das motiviert die Aufgabenbatterie und zeigt eine Grenze von V6. Eine
+Untersuchung einzelner Folgetokens kann syntaktische Ausfälle übersehen.
+
 Keines dieser Ergebnisse ist ein frequenzbereinigter Ausfall von *the*
 in einer nächsten Tokenverteilung. Sie motivieren die Frage nach selektiven
 Ausfällen und die Kontrolle der Häufigkeit. V6 entscheidet Chomskys These nicht.
@@ -352,3 +362,6 @@ für Umkodierung, Sprachwechsel oder Key 0 keinen Effekt voraus.
 [syntax]: https://doi.org/10.1016/j.cortex.2021.06.003
 [v1]: https://arxiv.org/pdf/2609.02959v1
 [v2]: https://arxiv.org/pdf/2609.02959v2
+[minimal]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/phase12_minimalpaar_v2.ipynb
+[neg]: https://doi.org/10.1007/s00429-019-01975-w
+[rapp]: https://doi.org/10.3389/fonc.2026.1762147
