@@ -39,6 +39,7 @@ def test_search_timeout_aborts_instead_of_scoring_miss(monkeypatch):
     rules = _rules(a=r"(x+)+y")
     win = SimpleNamespace(raw=[b"x" * 160], starts=np.array([[0, 160]]))
     monkeypatch.setattr(cr, "REGEX_TIMEOUT", 0)
+    monkeypatch.setattr(cr, "REGEX_RETRY_TIMEOUT", 0)
     with pytest.raises(ValueError, match="timed out"):
         cr._hits(win, np.ones((1, 1), bool), ["a"], rules)
 
@@ -65,3 +66,24 @@ def test_own_vs_reassigned_rules_and_missing_support(monkeypatch):
         assert result[cid][str(1 - seed)]["dicht_q"]["difference"]["hi"] < 0
     assert result["z"]["0"]["signal"] == dict(own=None, swapped=None, difference=None)
     assert result["z"]["0"]["dicht_k"]["difference"] is None
+
+
+def test_regex_timeout_is_retried_once_before_failing():
+    import pytest
+    from dauerfeuer import communities_rules as rules
+
+    class Flaky:
+        def __init__(self, fails):
+            self.fails, self.calls = fails, []
+
+        def search(self, text, timeout):
+            self.calls.append(timeout)
+            if len(self.calls) <= self.fails:
+                raise TimeoutError("slow")
+            return "hit"
+
+    once = Flaky(1)
+    assert rules._search(once, "x") == "hit"
+    assert once.calls == [rules.REGEX_TIMEOUT, rules.REGEX_RETRY_TIMEOUT]
+    with pytest.raises(TimeoutError):
+        rules._search(Flaky(2), "x")

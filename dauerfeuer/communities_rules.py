@@ -11,7 +11,8 @@ from .communities_stats import Partial
 from .entropie_stats import interval
 
 PREFIX_BYTES = 160
-REGEX_TIMEOUT = 0.01  # seconds per prefix
+REGEX_TIMEOUT = 0.01  # seconds per prefix on the first attempt
+REGEX_RETRY_TIMEOUT = 1.0  # one retry absorbs load spikes; real backtracking still fails
 _CHUNK = 8
 
 
@@ -40,6 +41,14 @@ def parse_rules(data: bytes, ids: list[str]) -> dict[str, dict]:
     return rules
 
 
+def _search(pattern, text):
+    """Search with a short timeout, then retry once with a long one before giving up."""
+    try:
+        return pattern.search(text, timeout=REGEX_TIMEOUT)
+    except TimeoutError:
+        return pattern.search(text, timeout=REGEX_RETRY_TIMEOUT)
+
+
 def _hits(win, valid, ids, rules):
     """Decode each visible prefix only once, using the examples' byte convention."""
     patterns = [regex.compile(rules[cid]["pattern"]) for cid in ids]
@@ -50,7 +59,7 @@ def _hits(win, valid, ids, rules):
                     for b in win.starts[d, positions + 1]]
         for j, pattern in enumerate(patterns):
             try:
-                hits[d, positions, j] = [pattern.search(s, timeout=REGEX_TIMEOUT) is not None
+                hits[d, positions, j] = [_search(pattern, s) is not None
                                           for s in prefixes]
             except TimeoutError as exc:
                 raise ValueError(f"Regular expression timed out for {ids[j]}") from exc

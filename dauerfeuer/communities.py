@@ -19,7 +19,7 @@ from .communities_io import Ledger, MANIFEST, RELEASE, release
 from .communities_model import REVISION, snapshot
 from .communities_null import REPLICATES, SWEEPS
 from .communities_pythia import CHECK_ATOL, load_window
-from .communities_rules import PREFIX_BYTES, REGEX_TIMEOUT, parse_rules
+from .communities_rules import PREFIX_BYTES, REGEX_RETRY_TIMEOUT, REGEX_TIMEOUT, parse_rules
 from .communities_selection import GAMMAS, MIN_DOCS, N_EXAMPLES, SLOTS, choose
 from .communities_stats import ALPHA, EDGES, TOL
 from .entropie_stats import draws
@@ -52,7 +52,8 @@ def settings():
                 m="max absolute partial r for m >= 2 by outcome", alpha=ALPHA,
                 matches=REPLICATES, sweeps=SWEEPS, kat_r=H_MIN, pythia_atol=CHECK_ATOL,
                 book_atol=TOL, edges=list(EDGES), reps=REPS, examples=N_EXAMPLES,
-                prefix_bytes=PREFIX_BYTES, regex_timeout=REGEX_TIMEOUT)
+                prefix_bytes=PREFIX_BYTES, regex_timeout=REGEX_TIMEOUT,
+                regex_retry_timeout=REGEX_RETRY_TIMEOUT)
 
 
 def harvest(win, model, tokenizer, groups, scale):
