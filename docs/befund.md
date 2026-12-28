@@ -447,4 +447,31 @@ Entropie-Auswertung aus Fenster 0 und 1024 und rechnet kein Modell.
     des Berichts). Die meisten Tokenkategorien zeigen dieselbe Richtung, Leerraum nicht. Es sind
     zehn Punkte aus einem Querschnitt.
 
+- *Runde 2: Buchstaben als Codes.* Auf Eriks Anregung kamen vier vorab festgelegte Kategorien
+  dazu (Commit `22a3989`):
+  - Basenfolgen: mindestens 10 Zeichen aus A, C, G, T, U.
+  - Aminosäurefolgen: mindestens 15 Großbuchstaben aus den 20 Einbuchstaben-Codes, nicht nur
+    Basen.
+  - Abkürzungen: 2–6 Großbuchstaben.
+  - Tokens aus einem einzigen Buchstaben.
+
+  Außerdem eine Buchstabentafel: ein Gewicht je Buchstabe a–z, gerechnet nach S, H(t−1) und H(t).
+  - In den 200 Testdokumenten steht in beiden Fenstern keine einzige Basen- oder
+    Aminosäurefolge. Ob genetischer Code etwas trägt, lässt sich mit diesen Daten nicht prüfen.
+  - Abkürzungen (3623 Tokens in 166 Dokumenten): Die dichten Query-Neuronen feuern 2,0 / 1,8 /
+    2,5 Prozentpunkte mehr. Die KA-Lücke ändert sich nicht; über alle Heads liegt das Residuum bei
+    0,0009 [−0,0049; 0,0069].
+  - Tokens aus einem Buchstaben (13 626 Tokens): Das sind meist das Wort „a“, Kennbuchstaben und
+    der erste Buchstabe seltener Wörter. A2 ist dort schlechter, um −0,0145 [−0,021; −0,009] in
+    den inhaltlichen Heads und −0,0074 über alle. Die dichten Query-Neuronen feuern
+    1,5 Prozentpunkte mehr. Fenster 1024 zeigt dasselbe.
+  - Vom Rest erklären die vier Kategorien nichts. Über alle Heads bleibt er in Fenster 0 bei
+    0,0038 und sinkt in Fenster 1024 von 0,0062 auf 0,0061. Die Buchstabentafel erklärt auch
+    nichts (0,0039 und 0,0063).
+  - Die Tafel selbst ist stabil. Ihre 26 Gewichte für das Feuern der dichten Query-Neuronen
+    stimmen zwischen den Fenstern mit r = 0,90 / 0,86 / 0,85 überein, für die Lücke der
+    inhaltlichen Heads mit 0,66 / 0,67 / 0,69. Die Neuronen feuern mehr bei q, x und m, weniger
+    bei w, f, o, u, y und e. Das spiegelt die Identität der Tokens; zum Anstieg der Lücke mit
+    Surprisal trägt es nichts bei.
+
 **Nicht gelaufen:** die zweite Stufe (`docs/stufe2_plan.md`).
