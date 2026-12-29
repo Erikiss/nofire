@@ -782,3 +782,28 @@ Abschnitt 10. Ergebnis auf dem ganzen zurückgehaltenen Strom (262 144 Tokens): 
 über dem 1,15-Fachen des Deckels 0,00 %, Key 0,15 %, kein dichtes Neuron). Die mittlere
 Query-Rate liegt bei 3,99 %, und kein Query-Neuron feuert auf weniger als 1 % der Tokens (mit
 Rezept B in Lauf 7: 2,32 % und 32,9 %). Der Treue-Fehler liegt bei 0,954 gegen 1,191 mit B.
+
+## Erwartungen vor den explorativen Läufen (29.12.2026)
+
+Vor dem GPU-Lauf für Nullpunkt, Läsion und Skalierung (Code-Stand `bc1997b`) hält Claude hier
+eigene Erwartungen fest. Maßgeblich bleiben die Vorhersagen V1–V7 mit ihren Regeln in den
+Laufbüchern `ledger.jsonl`. Diese Liste ändert kein Urteil, sie zeigt nur, ob die Erwartung vor
+dem Lauf stimmte.
+
+Die Annahme dahinter: Der dichte Block wirkt je Token wie ein Schalter. Null ist für die Tokens
+richtig, bei denen er aus ist. Der Mittelwert ist für jedes Token falsch, und alle parken ein
+wenig auf der Senke. Tokens, die scharf auf einen Inhalts-Key blicken, verlieren dort Masse. Dort
+liegt der Mehrschaden, nicht auf der Senke. Bei KN ist der Schaden klein und fast quadratisch,
+deshalb ist dort der Mittelwert der beste Nullpunkt.
+
+| | Festgeschrieben | Erwartung |
+|---|---|---|
+| V1 | Minimum über λ zwischen 0 und 1 | KA: bei 0 oder 0,25, höchstens 0,05 unter Null. KN: bei 0,75 oder 1. |
+| V2 | Bester Nullpunkt schlägt bei KA Null und Mittelwert | Ja, aber knapp: KA 3,2 bis 3,6 statt 3,73, weit über 0,57 (Mittelwert plus Rang 8). Der Schaden hängt von der Eingabe ab und ist kein Nullpunktproblem. |
+| V3 | Mehrschaden aus Unterzuweisung und den obersten 1 %; im Median kein Nachteil | Unterzuweisung auf Inhalts-Keys: ja. Die obersten 1 % tragen weniger als die Hälfte. Auch im Median ist der Mittelwert schlechter. |
+| V4 | Am stärksten in positionellen Heads; bei KN kein Schwanz | Am stärksten in inhaltlichen Heads. Bei KN kein Schwanz: ja. |
+| V5 | Mehr als die Hälfte auf Key 0 | Widerlegt, Anteil unter 30 %. Auf Key 0 ist der Mittelwert eher besser als Null. |
+| V6 | Drei selektive KN-Schäden nach Nullsetzen | Insgesamt offen, weil mindestens ein Teil zu wenig Daten hat. Am ehesten trägt „Umkodieren vor Kopieren“. |
+| V7 | ξ ∝ N^α mit α > 0; die Kurven fallen zusammen | α > 0: ja. Zusammenfallen: nein. Senke und ξ flachen ab 410M ab. Den Sprung von 70M zu 160M erklärt eher die Tiefe (Schicht 2 von 6) als die Größe. |
+
+Nach dem Lauf trägt Claude hier ein, welche Erwartungen stimmten.
