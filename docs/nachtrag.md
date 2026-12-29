@@ -807,3 +807,14 @@ deshalb ist dort der Mittelwert der beste Nullpunkt.
 | V7 | ξ ∝ N^α mit α > 0; die Kurven fallen zusammen | α > 0: ja. Zusammenfallen: nein. Senke und ξ flachen ab 410M ab. Den Sprung von 70M zu 160M erklärt eher die Tiefe (Schicht 2 von 6) als die Größe. |
 
 Nach dem Lauf trägt Claude hier ein, welche Erwartungen stimmten.
+
+**Korrektur nach dem Semantik-Booster (29.12.2026, vor dem Lauf).** Eine CPU-Messung am nativen
+Modell widerlegt die Annahme oben (Schicht 10, 7 936 Query-Tokens je Head aus Lizenztexten, einer
+README und Python-Code). Das Parken auf Position 0 ist kein Schalter. In 72 bis 75 % der Fälle
+liegt das Gewicht zwischen 0,1 und 0,5, nur in 5 bis 15 % unter 0,1 und in 2 bis 10 % über 0,9. Es
+hängt kaum von der Art des Tokens ab: Funktionswörter parken in inhaltlichen Heads mit 0,52,
+alle anderen Arten mit 0,41 bis 0,45. Ein Teilgewicht auf der Senke ist also schon der native
+Zustand. Damit fehlt die Begründung für die Erwartungen bei V5 und beim Median in V3. Beide sind
+jetzt offen, ohne Richtung. V4 behält eine schwache Stütze: Inhaltliche Heads parken am meisten.
+Wenn sie nicht parken, blicken sie am schärfsten auf einen Inhalts-Key (größtes Gewicht 0,47 gegen
+0,37 und 0,27). Die übrigen Erwartungen bleiben.
