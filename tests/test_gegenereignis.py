@@ -173,3 +173,50 @@ def test_only_primary_window_touched(monkeypatch):
     monkeypatch.setattr(np, "load", load)
     monkeypatch.setattr(tok, "WINDOW_SHA", hashlib.sha256(primary.tobytes()).hexdigest())
     np.testing.assert_equal(tok.window("eval_docs.npy"), primary)
+
+
+def test_llama_collection_and_verified_restart(tmp_path, monkeypatch):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from dauerfeuer import gegenereignis as gpu, gegenereignis_llama as groups
+    from dauerfeuer.gegenereignis_report import load_documents, reduce_documents
+
+    torch.manual_seed(91)
+    tokenizer = Greedy()
+    config = LlamaConfig(vocab_size=20, hidden_size=16, intermediate_size=24, num_hidden_layers=2,
+                         num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=768)
+    model = LlamaForCausalLM(config).eval().requires_grad_(False)
+    monkeypatch.setattr(groups, "N_LAYERS", 2)
+    monkeypatch.setattr(groups, "D_MLP", 24)
+    community = groups.Communities([dict(id="one", gamma=256, members=[1, 2]),
+                                     dict(id="two", gamma=256, members=[24, 25])])
+    monkeypatch.setattr(gpu.llama, "encode_window",
+                        lambda tokenizer, raw: ([0] + tokenizer.encode(raw.decode()), None))
+    r = Reader(model, tokenizer.vocab, groups=community)
+    record = ledger(tmp_path)
+    inputs = [[2, 8] * 320] * 2
+    args = (tmp_path, "llama", r, tokenizer, tokenizer.vocab, inputs, record)
+    output, (tops, risks, favorites) = gpu._collect(*args)
+    assert tops[0].shape == (640, 2, 5)
+    assert risks[0].shape == favorites[0].shape == (640,)
+    assert output["odd"]["C"]["documents"] == 1
+    assert output["odd"]["B"]["communities"]["V12"] == OPEN  # no late members
+    assert "gap" in output["odd"]["B"]["both"]["signals"]["early"]
+    assert len(record.get("messung")) == 2
+    monkeypatch.setattr(r, "document", lambda *a: pytest.fail("Unnecessary recomputation"))
+    second, _ = gpu._collect(*args)
+    assert len(record.get("messung")) == 2
+    assert second["odd"]["positions"] == 640
+    rows = []
+    for file in sorted((tmp_path / "llama").glob("0*.npz")):
+        with np.load(file) as archive:
+            rows.append({k: archive[k] for k in archive if k not in ("controls", "top", "risk", "favorite")})
+    packed = tmp_path / "reduced.npz"
+    np.savez_compressed(packed, **reduce_documents(rows))
+    check, _ = summarize(load_documents(packed))
+    for report in (output, check):
+        np.testing.assert_allclose(report["odd"]["B"]["both"]["signals"]["native"]["phi"]["value"],
+                                   second["odd"]["B"]["both"]["signals"]["native"]["phi"]["value"])
+    (tmp_path / "llama" / "000.npz").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="Changed result"):
+        gpu._collect(*args)

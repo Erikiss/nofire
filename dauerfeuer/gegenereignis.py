@@ -36,7 +36,7 @@ class Control:
         self.restore = lambda seq: reencode(tokenizer, vocab, seq)
         self.reference = self.restore(self.ids)
         # A right-edge mismatch may not change the intervention or the C observations.
-        if self.reference[:-3] != self.ids[:len(self.reference) - 3] or self.reference[:640] != self.ids[:640]:
+        if self.reference[:-3] != self.ids[:len(self.reference[:-3])] or self.reference[:640] != self.ids[:640]:
             raise ValueError("Noncanonical input before the window edge")
         self.cuts = []
         self.resets = 0
@@ -48,7 +48,8 @@ class Control:
             original = before + list(whole) + after
             phantom = before + list(split) + after
             expected = self.reference if not j else self.restore(original)
-            if expected[:i + len(whole)] != original[:i + len(whole)] or self.restore(phantom) != expected:
+            canonical = before + list(whole) + self.reference[i + target.width:]
+            if expected != canonical or self.restore(phantom) != expected:
                 raise ValueError("Failed word round trip")
             self.cuts.append(dict(row=i, kind=target.kind, replacement=bool(j), whole=whole, split=split))
 
@@ -99,6 +100,10 @@ def _collect(dest, name, reader, tokenizer, source, docs, record):
     summary, traces = summarize(rows)
     atomic_save_npz(dest / name / "traces.npz", **traces)
     write_json(dest / name / "controls.json", controls)
+    if name == "pythia" and len(rows) >= 64:
+        # Direct numerical check of the bfloat16 CPU series with the GPU float32 model.
+        matched, _ = summarize(rows[:64])
+        write_json(dest / name / "first64.json", matched)
     write_json(dest / name / "summary.json", summary)
     return summary, (tops, risks, favorites)
 
@@ -111,7 +116,8 @@ def run(out, data_root, release_path, dest, model_path=None):
     settings = dict(versions=versions(), release=RELEASE, manifest=sha256_file(MANIFEST),
                     llama_revision=REVISION, llama_files=hashes, seed=SEED,
                     code={p.name: sha256_file(p) for p in Path(__file__).parent.glob("gegenereignis*.py")})
-    pythia, tokenizer, docs, dense_reader, check = dense.prepare(out, data_root, dest)
+    check_dest = dest / "restart" if record.get("inputs") else dest
+    pythia, tokenizer, docs, dense_reader, check = dense.prepare(out, data_root, check_dest)
     model, ll_tokenizer = llama.load_model(folder)
     kat = llama.known_answer(model, ll_tokenizer, detail)
     settings["pythia"] = {key: check[key] for key in ("hashes", "weights_sha256", "summary_sha256")}
@@ -120,7 +126,7 @@ def run(out, data_root, release_path, dest, model_path=None):
         raise ValueError("Cannot resume with different inputs or code")
     if not record.get("inputs"):
         record.append("inputs", **settings)
-    record.append("checks", llama=kat, pythia=sha256_file(dest / "pythia_checks.json"))
+    record.append("checks", llama=kat, pythia=sha256_file(check_dest / "pythia_checks.json"))
     source = Vocab.from_tokenizer(tokenizer)
     with measurement_mode():
         p, _ = _collect(dest, "pythia", Reader(pythia, source, dense=dense_reader),

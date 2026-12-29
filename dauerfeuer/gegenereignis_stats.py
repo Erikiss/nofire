@@ -129,6 +129,14 @@ def b_summary(rows, traces):
     return result
 
 
+def _pilot(value):
+    """Keep the descriptive numbers but never issue verdicts on even documents."""
+    if isinstance(value, dict):
+        return {key: _pilot(v) for key, v in value.items()
+                if key not in ("V11", "V12", "V12_components", "interior", "dense", "communities")}
+    return value
+
+
 def summarize(documents):
     traces, result = {}, {}
     for parity, name in enumerate(("pilot", "odd")):
@@ -140,5 +148,7 @@ def summarize(documents):
         result[name] = dict(documents=len(rows), positions=sum(int(r["n_tokens"]) for r in rows),
                             accounts=dict(zip(("c", "p", "z", "a", "favorite_p", "favorite_z"), accounts)),
                             B=b_summary(rows, subset), C=c_summary(rows))
+        if parity == 0:
+            result[name] = _pilot(result[name])
         traces.update({name + "/" + k: v for k, v in subset.items()})
     return result, traces
