@@ -45,6 +45,7 @@ def measure(dest, models, data, limit):
     record.append("start", documents=limit, sources=sources, window0=WINDOW_SHA, precision="bfloat16",
                   torch=str(torch.__version__), transformers=__version__, threads=torch.get_num_threads(),
                   tokenizer_sha256=sha256_file(models / "410m" / "tokenizer.json"))
+    measured = {(row["model"], row["doc"]): row["file_sha256"] for row in record.get("messung")}
     for key in KEYS:
         start = time.monotonic()
         snapshot = models / key
@@ -56,7 +57,9 @@ def measure(dest, models, data, limit):
         reader = Reader(model.eval().requires_grad_(False), vocab)
         for index in range(limit):
             path = dest / "raw" / key / f"{index:03d}.npz"
-            if path.exists():
+            if path.exists() or (key, index) in measured:
+                if measured.get((key, index)) != sha256_file(path):
+                    raise ValueError(f"Untracked or altered measurement: {path}")
                 continue
             targets = list(vocab.targets(docs[index]))
             result, _ = reader.document(docs[index], choose(targets, 11212 + index), targets)

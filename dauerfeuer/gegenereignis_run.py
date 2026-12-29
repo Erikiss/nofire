@@ -13,9 +13,15 @@ from .gegenereignis_tokens import KS, TRAIL, accounts, best, branches, cells, st
 def fork(cache, count, stop):
     from transformers import DynamicCache
 
-    past = tuple(tuple(x[:, :, :stop].expand(count, -1, -1, -1) for x in kv)
-                 for kv in cache)
-    return DynamicCache.from_legacy_cache(past)
+    result = DynamicCache()
+    for index in range(len(cache)):
+        if hasattr(cache, "layers"):
+            kv = cache.layers[index].keys, cache.layers[index].values
+        else:
+            kv = cache[index]
+        key, value = (x[:, :, :stop].expand(count, -1, -1, -1) for x in kv)
+        result.update(key, value, index)
+    return result
 
 
 def batch(paths, device):
@@ -69,8 +75,7 @@ class Reader:
         if attribution:
             top = attribute(self.model, first, result.past_key_values, pos,
                             start=pos.shape[1] - keep if keep else 0, mask=mask)
-            if keep or cache is None:
-                states.update(self.groups.activity(top))
+            states.update(self.groups.activity(top))
         return result.last_hidden_state, result.past_key_values, states, top
 
     def book(self, hidden, ids, p, z, need=()):
@@ -85,7 +90,7 @@ class Reader:
         return np.concatenate(mass), scores
 
     @torch.no_grad()
-    def document(self, ids, targets, candidates):
+    def document(self, ids, targets, candidates, control=None):
         ids = list(map(int, ids))
         p, z = self.vocab.book(ids)
         options = {t.start: t for t in candidates if t.start < 512 and t.width == 1}
@@ -99,6 +104,11 @@ class Reader:
         for target in targets:
             i = target.start
             variants = cells(self.vocab, ids, target, scores[i - 1], p[i] + z[i])
+            for whole, split in zip(variants[::2], variants[1::2]):
+                if whole == split or self.vocab.raw(whole) != self.vocab.raw(split):
+                    raise ValueError("Invalid phantom")
+            if control:
+                control.word(target, variants)
             specs.append((target, len(paths)))
             paths.extend(branches(ids, target, variants))
         if paths:
@@ -110,6 +120,8 @@ class Reader:
             if any(self.vocab.raw(ids[:i] + list(seq)) != self.vocab.raw(ids[:640])
                    for i, seq, _ in paths):
                 raise ValueError("Stack changed text")
+            if control:
+                control.stack(paths)
             result.update(self.read_stack(paths, cache, base, ids, p, z, mass))
         return result, None if top is None else (top[0].cpu().numpy()[:-1], mass)
 

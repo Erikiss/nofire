@@ -1,0 +1,347 @@
+{
+ "audit_sha256": "b0ad516e87729ae06224907e0961d9898054e31c286227caeaff6845ac40caa0",
+ "documents": 200,
+ "eleuther_commit": "a19eecb807ec2c79a39ebf18108816e6ffffc1d5",
+ "llama": {
+  "alignment_losses": {
+   "inside_different_boundaries_or_width": 12,
+   "inside_position": 11,
+   "recut_different_boundaries_or_width": 119,
+   "recut_no_matching_cut": 18,
+   "recut_position": 2,
+   "space_no_matching_cut": 45,
+   "space_position": 8
+  },
+  "changed_windows": 0,
+  "edges": [
+   {
+    "doc": 60,
+    "first_change": null,
+    "incomplete_bytes": 2,
+    "new_suffix": 0,
+    "old_suffix": 0
+   }
+  ],
+  "even": {
+   "B_documents": 98,
+   "B_inside": 382,
+   "B_recut": 89,
+   "B_space": 359,
+   "C_reset_0": 96,
+   "C_reset_1": 96,
+   "C_reset_16": 96,
+   "C_reset_2": 96,
+   "C_reset_4": 96,
+   "C_reset_8": 96,
+   "C_too_few_sites": 3,
+   "C_too_short": 1,
+   "documents": 100,
+   "rows": 98426
+  },
+  "odd": {
+   "B_documents": 98,
+   "B_inside": 369,
+   "B_recut": 98,
+   "B_space": 361,
+   "C_reset_0": 90,
+   "C_reset_1": 90,
+   "C_reset_16": 90,
+   "C_reset_2": 90,
+   "C_reset_4": 90,
+   "C_reset_8": 90,
+   "C_too_few_sites": 10,
+   "documents": 100,
+   "rows": 98401
+  },
+  "vocabulary": {
+   "added_multibyte": 0,
+   "base_multibyte": 127744,
+   "duplicate_spaces": {},
+   "single_bytes": 256,
+   "two_tokens": 127744,
+   "unique": 0
+  },
+  "words": {
+   "bare": {
+    "occurrences": 4683,
+    "split_inside_letters": 4683,
+    "twin": 4528,
+    "two_tokens": 4683
+   },
+   "space": {
+    "occurrences": 68918,
+    "split_inside_letters": 68918,
+    "twin": 53252,
+    "two_tokens": 68918
+   }
+  }
+ },
+ "llama_sha256": "82e9d31979e92ab929cd544440f129d9ecd797b69e327f80f17e1c50d5551b55",
+ "meta_commit": "a059b09c423d05633c039e1874581da5f855b044",
+ "pythia": {
+  "canonical_duplicate_occurrences": 2429,
+  "changed_windows": 5,
+  "edges": [
+   {
+    "doc": 40,
+    "first_change": 1022,
+    "incomplete_bytes": 0,
+    "new_suffix": 1,
+    "old_suffix": 2
+   },
+   {
+    "doc": 60,
+    "first_change": 1023,
+    "incomplete_bytes": 2,
+    "new_suffix": 2,
+    "old_suffix": 1
+   },
+   {
+    "doc": 65,
+    "first_change": 1022,
+    "incomplete_bytes": 0,
+    "new_suffix": 1,
+    "old_suffix": 2
+   },
+   {
+    "doc": 82,
+    "first_change": 1022,
+    "incomplete_bytes": 0,
+    "new_suffix": 1,
+    "old_suffix": 2
+   },
+   {
+    "doc": 196,
+    "first_change": 1022,
+    "incomplete_bytes": 0,
+    "new_suffix": 1,
+    "old_suffix": 2
+   }
+  ],
+  "even": {
+   "B_documents": 98,
+   "B_inside": 389,
+   "B_recut": 166,
+   "B_space": 388,
+   "C_reset_0": 95,
+   "C_reset_1": 95,
+   "C_reset_16": 95,
+   "C_reset_2": 95,
+   "C_reset_4": 95,
+   "C_reset_8": 95,
+   "C_too_few_sites": 5,
+   "documents": 100,
+   "rows": 102400
+  },
+  "noncanonical_duplicate_occurrences": 0,
+  "odd": {
+   "B_documents": 98,
+   "B_inside": 385,
+   "B_recut": 160,
+   "B_space": 385,
+   "C_reset_0": 90,
+   "C_reset_1": 90,
+   "C_reset_16": 90,
+   "C_reset_2": 90,
+   "C_reset_4": 90,
+   "C_reset_8": 90,
+   "C_too_few_sites": 10,
+   "documents": 100,
+   "rows": 102400
+  },
+  "vocabulary": {
+   "added_multibyte": 23,
+   "base_multibyte": 50009,
+   "duplicate_spaces": {
+    "10": {
+     "canonical": 50268,
+     "ids": [
+      2674,
+      50268
+     ]
+    },
+    "11": {
+     "canonical": 50267,
+     "ids": [
+      1932,
+      50267
+     ]
+    },
+    "12": {
+     "canonical": 50266,
+     "ids": [
+      3059,
+      50266
+     ]
+    },
+    "13": {
+     "canonical": 50265,
+     "ids": [
+      3203,
+      50265
+     ]
+    },
+    "14": {
+     "canonical": 50264,
+     "ids": [
+      3380,
+      50264
+     ]
+    },
+    "15": {
+     "canonical": 50263,
+     "ids": [
+      2857,
+      50263
+     ]
+    },
+    "16": {
+     "canonical": 50262,
+     "ids": [
+      349,
+      50262
+     ]
+    },
+    "17": {
+     "canonical": 50261,
+     "ids": [
+      4356,
+      50261
+     ]
+    },
+    "18": {
+     "canonical": 50260,
+     "ids": [
+      4643,
+      50260
+     ]
+    },
+    "19": {
+     "canonical": 50259,
+     "ids": [
+      4333,
+      50259
+     ]
+    },
+    "2": {
+     "canonical": 50276,
+     "ids": [
+      245,
+      50276
+     ]
+    },
+    "20": {
+     "canonical": 50258,
+     "ids": [
+      5121,
+      50258
+     ]
+    },
+    "21": {
+     "canonical": 50257,
+     "ids": [
+      5144,
+      50257
+     ]
+    },
+    "22": {
+     "canonical": 50256,
+     "ids": [
+      5808,
+      50256
+     ]
+    },
+    "23": {
+     "canonical": 50255,
+     "ids": [
+      5640,
+      50255
+     ]
+    },
+    "24": {
+     "canonical": 50254,
+     "ids": [
+      1636,
+      50254
+     ]
+    },
+    "3": {
+     "canonical": 50275,
+     "ids": [
+      341,
+      50275
+     ]
+    },
+    "4": {
+     "canonical": 50274,
+     "ids": [
+      252,
+      50274
+     ]
+    },
+    "5": {
+     "canonical": 50273,
+     "ids": [
+      674,
+      50273
+     ]
+    },
+    "6": {
+     "canonical": 50272,
+     "ids": [
+      979,
+      50272
+     ]
+    },
+    "7": {
+     "canonical": 50271,
+     "ids": [
+      467,
+      50271
+     ]
+    },
+    "8": {
+     "canonical": 50270,
+     "ids": [
+      286,
+      50270
+     ]
+    },
+    "9": {
+     "canonical": 50269,
+     "ids": [
+      2286,
+      50269
+     ]
+    }
+   },
+   "single_bytes": 243,
+   "two_tokens": 50009,
+   "unique": 0
+  },
+  "words": {
+   "bare": {
+    "occurrences": 8215,
+    "split_inside_letters": 8215,
+    "twin": 7653,
+    "two_tokens": 8215
+   },
+   "space": {
+    "occurrences": 68068,
+    "split_inside_letters": 68068,
+    "twin": 51367,
+    "two_tokens": 68068
+   }
+  }
+ },
+ "pythia_sha256": "c24618a1b3e6a38167beff1c72cffd126c3a66254347304b50547d12c5f25624",
+ "pythia_table_sha256": "b816958f0b189db51862f0e454f94663ee350366cd7e130c32cdc3fcccf92626",
+ "seed": 11212,
+ "versions": {
+  "numpy": "2.3.5",
+  "tiktoken": "0.14.0",
+  "tokenizers": "0.22.2",
+  "transformers": "4.56.2"
+ },
+ "window0": "b3fca9ee1d280607f0356f1c67ec9ddb6f886da745f421b1a169e35a963c3468"
+}
