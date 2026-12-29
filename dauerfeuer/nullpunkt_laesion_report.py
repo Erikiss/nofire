@@ -1,8 +1,11 @@
 """Render the exploratory German handoff from the numerical record only."""
 
+from .laesion_report import appendix
 from .entropie_report import CLASSES, _ci, _num, _table
 
-LABEL = {"words": "Wortklassen", "punctuation": "Satzzeichen", "recoding": "Umkodieren",
+LABEL = {"sentence_start": "Satzanfang", "word_internal": "Wortinneres", "word_start": "Wortanfang",
+         "script_change": "Schriftwechsel", "language_change": "Ankerwechsel",
+         "stable": "Kein Wechsel", "split_byte": "Getrennte Bytes","words": "Wortklassen", "punctuation": "Satzzeichen", "recoding": "Umkodieren",
          "language": "Sprachwechsel", "copy": "Kopieren", "upper": "Großschreiben",
          "base64_copy": "Base64 kopieren", "fon_copy": "Fon-Base64 kopieren", "hex": "Hex",
          "braille": "Braille", "decode": "Base64 dekodieren", "fon_hex": "Fon-Hex",
@@ -33,6 +36,7 @@ def render(result):
     if result["plan"]["screen_only"]:
         lines.extend(["Nur das unveränderte Pythia auf der CPU. Die A2-Prüfung und V5/V6 stehen aus.", ""])
     else:
+        lines.append(appendix(result))
         _results(lines, result)
     return "\n".join(lines)
 
@@ -73,13 +77,13 @@ def _results(lines, result):
            [[LABEL[k], _ci(v["contrasts"].get("damage")), _ci(v["contrasts"].get("gap")),
              _ci(v.get("first_gap")), v["status"]] for k, v in comparisons.items()])
     missing = result["matching"]["excluded_focus"]
-    lines.extend(["Ohne passenden offenen Partner unter den drei Fokuswörtern blieben "
+    lines.extend(["Auf geraden Dokumenten ohne passenden offenen Partner blieben "
                   + (", ".join(missing) if missing else "keine") + ". "
                   "Die Rohwerte bleiben sichtbar. Die einzelnen Wortpaare stehen in summary.json. "
                   "Satzzeichen sind separat ausgewiesen.", ""])
     profile = main["stages"]["0"]["profile"]
     _table(lines, ["Folgetoken", "Anzahl", "Dokumente", "KN Null", "ΔNLL Null", "KN Mittel", "KN A1"],
-           [[LABEL.get(k, k), v["n"], v["documents"], _ci(v["kn"]), _ci(v["nll"]),
+           [["Sprach- oder Schriftwechsel" if k == "switch" else LABEL.get(k, k), v["n"], v["documents"], _ci(v["kn"]), _ci(v["nll"]),
              *[_ci(main["stages"][s]["profile"][k]["kn"]) for s in ("1", "A1")]] for k, v in profile.items()])
     lines.extend(["### Dosis und Kontraste", "", "Die vier rechten Spalten zeigen den Unterschied "
                   "im KN-Schaden zwischen den Gruppen. Für die beiden Wortvergleiche zählen nur "

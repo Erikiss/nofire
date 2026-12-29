@@ -1,0 +1,314 @@
+{
+ "collapse": {
+  "content": {
+   "models": [
+    "160m"
+   ],
+   "reason": "Gr\u00f6\u00dfenreihe unvollst\u00e4ndig",
+   "verdict": "offen"
+  },
+  "mixed": {
+   "models": [
+    "70m",
+    "160m"
+   ],
+   "reason": "Gr\u00f6\u00dfenreihe unvollst\u00e4ndig",
+   "verdict": "offen"
+  },
+  "positional": {
+   "models": [
+    "70m",
+    "160m"
+   ],
+   "reason": "Gr\u00f6\u00dfenreihe unvollst\u00e4ndig",
+   "verdict": "offen"
+  }
+ },
+ "missing": [
+  "410m",
+  "1b",
+  "1.4b",
+  "410m-step4000",
+  "410m-step16000",
+  "410m-step64000"
+ ],
+ "plan": {
+  "V7": "Positive size exponent and collapse of distance distributions, separately by head class",
+  "content_max": 0.1,
+  "fit": "OLS of log xi on log N on even rows, all five finals measured, omit empty classes",
+  "head_classification": "two-fold document parity CV, fixed thresholds per checkpoint",
+  "heads_sha256": "29133a1e09f8adef2b51cf3db9aa018f9f6bc54db350f835f7df5a5bd29229d0",
+  "layer": "floor(21*n_layers/48)",
+  "models": {
+   "1.4b": [
+    "fedc38a16eea3bd36a96b906d78d11d2ce18ed79",
+    "ad4388632e922d0c58c23cb315292d516deb70af0573f9c1543ce84158bff59c"
+   ],
+   "160m": [
+    "50f5173d932e8e61f858120bcb800b97af589f46",
+    "29d2e457a664e41c12c735f20a36dc0956a665f614a54ce5db21a32e75965270"
+   ],
+   "1b": [
+    "f73d7dcc545c8bd326d8559c8ef84ffe92fea6b2",
+    "7e6dff44849e036a73296368e663bd9420009977f03a8d4d747b234264f37107"
+   ],
+   "410m": [
+    "9879c9b5f8bea9051dcb0e68dff21493d67e9d4f",
+    "3e09001631bb18ec8a6f4522f8e6ab26a53099e69228f9822adc91bfbe27511b"
+   ],
+   "410m-step16000": [
+    "8446851c14ad5b18ec87ab6ecf9c1a068346293b",
+    "1d3b5176e12886e00546119571cba4c48ad3d66c920e632216431f33cd882bed"
+   ],
+   "410m-step4000": [
+    "bbae7110cd5c6718b1e655c87a455527760a4f6b",
+    "3b9d93d63fa30abb83503c33e02ff9671202f4da358a5ed47aa123b3427de91d"
+   ],
+   "410m-step64000": [
+    "37bf1f8c73edcdf706fa955c6fb4bf9927f88386",
+    "d5c2f8ba697b84dca4c35e77c8e26da3264e0f70b7a350134afd39804b90b8f4"
+   ],
+   "70m": [
+    "a39f36b100fe8a5377810d56c3f4789b9c53ac42",
+    "ebfa4e2f18696ebd83716a0d39fe2c025f2ff8483f72a83ca59c475692fc9d15"
+   ]
+  },
+  "position_min": 0.5,
+  "reference_atol": 0.0001,
+  "rules": {
+   "alpha": "positive",
+   "max_ratio": 0.8,
+   "max_scaled_rmse": 0.1,
+   "min_log_r2": 0.8,
+   "min_sizes": 3
+  },
+  "sink": "mean attention to key 0",
+  "size": "number of parameters including embeddings, final only",
+  "source_sha256": {
+   "characterize.py": "d498e4547254a81820a84a108d4b2f6f0ce4d76a39b20adeca0478c90c76c21c",
+   "laesion_scaling.py": "0ec1241a95a70e669e835edc293bad5dd75f2d8d73d48f3f8342cce6376bf65e",
+   "laesion_scaling_stats.py": "e209ca55894d12272537e71b874e3202f53d1f30b65d6f42e99d2592a6b873a0"
+  },
+  "test": "odd rows, pairwise CDF RMSE integrated over log distance / log T, scale by (N/geometric_mean_N)^alpha vs unscaled; both RMSE bounds required",
+  "value": "mean document ratio ||v0|| / median_{s>=1} ||vs||",
+  "xi": "mean 1+t-s given s>=1 per query, then mean over queries, documents, heads"
+ },
+ "results": {
+  "160m": {
+   "adapter_relative_error": 5.896457540304874e-12,
+   "classes": {
+    "content": {
+     "attn_sink": 0.18252807578427752,
+     "n": 5,
+     "r2_dist": 0.033450104701572905,
+     "r2_pos": 0.031592762481826055,
+     "v_ratio": 0.14215539144194683,
+     "xi": 337.6986264042869
+    },
+    "mixed": {
+     "attn_sink": 0.15065728174218518,
+     "n": 4,
+     "r2_dist": 0.3123794452645606,
+     "r2_pos": 0.3126056051821877,
+     "v_ratio": 0.2032030538826382,
+     "xi": 282.2355180074362
+    },
+    "positional": {
+     "attn_sink": 0.14183340454866317,
+     "n": 3,
+     "r2_dist": 0.7217342065788429,
+     "r2_pos": 0.725388827470252,
+     "v_ratio": 0.20467324160749203,
+     "xi": 205.78664724176406
+    }
+   },
+   "config_sha256": "76eb275107220e450d31258f792a2efcbee109d8b62ae0088260057dec06362f",
+   "device": "cpu",
+   "elapsed_seconds": 431.2823330850001,
+   "head_classes": [
+    "content",
+    "positional",
+    "content",
+    "mixed",
+    "mixed",
+    "mixed",
+    "content",
+    "content",
+    "positional",
+    "mixed",
+    "content",
+    "positional"
+   ],
+   "heads": {
+    "attn_sink": [
+     0.17155674472152876,
+     0.1414862613838637,
+     0.16026033084172037,
+     0.17106512017924982,
+     0.12107272970277111,
+     0.11725934998740188,
+     0.21815300769224807,
+     0.1718554685263848,
+     0.12930546327462053,
+     0.19323192709931786,
+     0.19081482713950562,
+     0.15470848898750528
+    ],
+    "r2_dist": [
+     0.02977432196170171,
+     0.7883682680196813,
+     0.05008706864339407,
+     0.4933283648346576,
+     0.18944316095867664,
+     0.24654128511122286,
+     0.011864914042537977,
+     0.027451639135241845,
+     0.7128678575778608,
+     0.3202049701536852,
+     0.048072579724988906,
+     0.6639664941389862
+    ],
+    "r2_pos": [
+     0.029291364430294897,
+     0.7912194304631874,
+     0.044103842326973175,
+     0.4976496622176342,
+     0.18373875188375932,
+     0.24884718888886415,
+     0.011209692547173966,
+     0.02760159790884087,
+     0.7168655930546087,
+     0.32018681773849333,
+     0.04575731519584736,
+     0.6680814588929598
+    ],
+    "v_ratio": [
+     0.18580204539936374,
+     0.23098075421331835,
+     0.20013997439474118,
+     0.15704818414285326,
+     0.21542803846504724,
+     0.35003873910654,
+     0.07003623472193912,
+     0.1440784119404587,
+     0.193630816179989,
+     0.0902972538161124,
+     0.11072029075323148,
+     0.18940815442916886
+    ],
+    "xi": [
+     338.27245825385387,
+     197.14749370696194,
+     288.396693873442,
+     277.0576181394005,
+     254.4255344126599,
+     208.9809383423815,
+     417.50913170890834,
+     310.1288293842337,
+     213.40366832538652,
+     388.4779811353029,
+     334.1860188009965,
+     206.80877969294374
+    ]
+   },
+   "layer": 5,
+   "name": "EleutherAI/pythia-160m",
+   "parameters": 162322944,
+   "peak_cuda_bytes": null,
+   "revision": "50f5173d932e8e61f858120bcb800b97af589f46",
+   "weights_sha256": "29d2e457a664e41c12c735f20a36dc0956a665f614a54ce5db21a32e75965270"
+  },
+  "70m": {
+   "adapter_relative_error": 1.9478895226518998e-14,
+   "classes": {
+    "mixed": {
+     "attn_sink": 0.006757199555876092,
+     "n": 1,
+     "r2_dist": 0.22553779322200784,
+     "r2_pos": 0.21682808858148017,
+     "v_ratio": 0.6698425529529495,
+     "xi": 155.8771221737542
+    },
+    "positional": {
+     "attn_sink": 0.008897640794950788,
+     "n": 7,
+     "r2_dist": 0.7717569036436842,
+     "r2_pos": 0.7709785482373299,
+     "v_ratio": 0.6651695709742296,
+     "xi": 44.69719435968475
+    }
+   },
+   "config_sha256": "002050231a9b1ec3ac77aa6b9b3bbdc4d923f4068a7dd33b8da72a9bd6ad9a43",
+   "device": "cpu",
+   "elapsed_seconds": 314.44445698600003,
+   "head_classes": [
+    "positional",
+    "positional",
+    "positional",
+    "positional",
+    "positional",
+    "mixed",
+    "positional",
+    "positional"
+   ],
+   "heads": {
+    "attn_sink": [
+     0.0005217556047001513,
+     0.00019818400440563578,
+     0.020841364473785685,
+     0.0007450083231058597,
+     0.00013812590225365694,
+     0.006757199555876092,
+     0.03200630858560537,
+     0.007832738670799158
+    ],
+    "r2_dist": [
+     0.8452676188764555,
+     0.919313717459627,
+     0.6700653806230441,
+     0.774750831326565,
+     0.7992384038372362,
+     0.22553779322200784,
+     0.587270908980271,
+     0.8063914644025907
+    ],
+    "r2_pos": [
+     0.8449380618478277,
+     0.9186713750702552,
+     0.6714661420834441,
+     0.774426081179041,
+     0.7982028929022239,
+     0.21682808858148017,
+     0.5830459620991761,
+     0.8060993224793416
+    ],
+    "v_ratio": [
+     0.8894359759603613,
+     0.8220577231315441,
+     0.5111876759231669,
+     0.6964645330409492,
+     0.6432721867702943,
+     0.6698425529529495,
+     0.46073500357260644,
+     0.6330338984206846
+    ],
+    "xi": [
+     14.04170280787344,
+     13.147612087709145,
+     72.5144394008876,
+     23.578873636329583,
+     10.814033469710226,
+     155.8771221737542,
+     145.22892731461693,
+     33.5547718006663
+    ]
+   },
+   "layer": 2,
+   "name": "EleutherAI/pythia-70m",
+   "parameters": 70426624,
+   "peak_cuda_bytes": null,
+   "revision": "a39f36b100fe8a5377810d56c3f4789b9c53ac42",
+   "weights_sha256": "ebfa4e2f18696ebd83716a0d39fe2c025f2ff8483f72a83ca59c475692fc9d15"
+  }
+ }
+}

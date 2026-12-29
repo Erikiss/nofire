@@ -17,10 +17,17 @@ from dauerfeuer.utils import read_json, sha256_file, write_json
 
 
 class _Tokenizer:
-    eos_token_id = -1
+    eos_token_id = 0
+    all_special_ids = []
+    added_tokens_decoder = {}
+
+    def convert_ids_to_tokens(self, i):
+        return self.decode([i]).replace(" ", "Ġ")
 
     def decode(self, ids, **kwargs):
         # Distinguish first-word proficiency from free-generation proficiency.
+        if not ids:
+            return ""
         if len(ids) > 1:
             return " Ich mag "
         return (" the", " day", ",", " of", " time")[ids[0] % 5]
@@ -104,13 +111,27 @@ def test_lesion_grid_outputs_and_gates(grid):
     before = {p: sha256_file(p) for p in out.rglob("*") if p.is_file()}
     lesion.run(out, sess.pool_dir)
     assert {p for p in out.rglob("*") if p.is_file()} - before.keys() == {
-        dest / name for name in ("bericht.md", "summary.json", "ledger.jsonl")}
+        dest / name for name in ("bericht.md", "summary.json", "ledger.jsonl", "laesion.png", "koordinaten.npz",
+                                 *(f"karte_{s}_{p}.npz" for s in range(3) for p in range(2)))}
+    with np.load(dest / "karte_0_1.npz", allow_pickle=False) as data:
+        for stage in ("A1", "0", "1", "0.75", "sparse_0"):
+            key = data[stage + "_keys"]
+            query = data[stage + "_query"]
+            np.testing.assert_allclose(key.sum(-1), query.mean(-1), atol=1e-6)
+            np.testing.assert_allclose(key[..., 0], data[stage + "_sink"].mean(-1), atol=1e-6)
+            assert data[stage + "_kn"].shape == query[:, 0].shape
     assert all(sha256_file(p) == h for p, h in before.items())
 
     ledger = Ledger(dest)  # re-read and validate every link
     assert [row["event"] for row in ledger.entries] == [
-        "vorhersagen", "eingaben", "messung_abgleich", "abgleich_bestanden", "grundleistung", "abschluss"]
+        "vorhersagen", "eingaben", "messung_abgleich", "abgleich_bestanden", "grundleistung", "regelauswahl", "abschluss"]
     summary = read_json(dest / "summary.json")
+    assert len(summary["plan"]["symbolic"]["rules"]) == 6
+    for name, digest in summary["files"].items():
+        assert sha256_file(dest / name) == digest
+    selected = ledger.get("regelauswahl")[0]["selected"]
+    for k, rules in summary["rules"].items():
+        assert set(selected[k]) == {r for r, v in rules.items() if v["even"]}
     plan = ledger.entries[0]
     assert summary["plan"] == plan["data"]
     assert summary["plan_sha256"] == sha256(canonical(plan)).hexdigest()

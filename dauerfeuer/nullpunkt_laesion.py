@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 import time
@@ -10,7 +11,8 @@ import time
 import numpy as np
 import torch
 
-from . import nullpunkt as np0, nullpunkt_laesion_measure as lm, nullpunkt_tasks as tasks, precision
+from . import laesion_coordinates, laesion_map, laesion_rules, precision
+from . import nullpunkt as np0, nullpunkt_laesion_measure as lm, nullpunkt_tasks as tasks
 from .adapters import make_adapter
 from .communities_io import Ledger
 from .config import load_config
@@ -21,12 +23,12 @@ from .neurons import load_folded
 from .nullpunkt_grid import load_seed
 from .nullpunkt_laesion_report import render
 from .nullpunkt_laesion_stats import PREDICTIONS, REPS, RULES, analyze
-from .nullpunkt_lexicon import SETTINGS, build_lexicon
+from .nullpunkt_lexicon import SETTINGS
 from .nullpunkt_measure import GRID_ATOL, SCALE, SPLIT_ATOL, reproduce
 from .paths import RunPaths
 from .session import config_sha
 from .train import _weights_metadata
-from .utils import atomic_write_text, log, pick_device, provenance, sha256_file, write_json
+from .utils import atomic_save_npz, atomic_write_text, log, pick_device, provenance, sha256_file, write_json
 
 # Fixed after the native CPU capability screen, before any A2 or lesion scores.
 ELIGIBLE = ("copy", "base64_copy", "fon_copy", "upper", "switch", "stay")
@@ -109,14 +111,38 @@ def _select(items, tokenizer, model, device, batch, ad=None, grids=None):
     return dict(tasks=screen, free=free)
 
 
-def _measure(items, tokenizer, model, ad, grids, caps, ids, baselines, selection, batch):
-    rows, audits = {}, {}
+def _documents_by_fold(model, ad, grids, caps, ids, baselines, batch, masks, coords, eos, ledger):
+    baseline = laesion_map.Baseline()
+    files = {}
+    selected = None
+    for parity in (0, 1):
+        fold = slice(parity, None, 2)
+        regions, controls, rows, audits = [], [], {}, {}
+        for seed, grid in grids.items():
+            log(f"Seed {seed}: lesion maps on fold {parity}")
+            atlas = laesion_map.Atlas(ledger.dest, seed, parity, baseline if seed == "0" else None)
+            ref = {k: v[fold] for k, v in baselines[seed].items()}
+            part = replace(grid, ka=grid.ka[:, fold], kn=grid.kn[:, fold])
+            doc, delta, dose = lm.measure_documents(model, ad, part, caps[seed], ids[fold], batch, ref, atlas)
+            features, checks, hashes = atlas.finish(doc)
+            regions.append(features)
+            controls.append(checks)
+            files.update(hashes)
+            rows[seed] = dict(documents=doc, delta=delta)
+            audits[seed] = {"documents": dose}
+        if parity == 0:
+            selected = laesion_rules.evaluate(regions, masks, coords)
+            baseline.freeze(model, ad, eos)
+            ledger.append("regelauswahl", selected=selected, maps=dict(files), prefixes=baseline.count)
+    rules = laesion_rules.evaluate(regions, masks, coords, selected)
+    details = dict(rules=rules, controls=laesion_map.summarize_controls(controls), baseline=baseline.summary())
+    return rows, audits, files, details
+
+
+def _tasks(items, tokenizer, model, ad, grids, caps, selection, batch, rows, audits):
     for seed, grid in grids.items():
-        log(f"Seed {seed}: V5 and next-token profile")
         a1 = caps[seed]
-        doc, delta, dose = lm.measure_documents(model, ad, grid, a1, ids, batch, baselines[seed])
         panel, free = {}, {}
-        audits[seed] = {"documents": dose}
         for task, info in selection["tasks"].items():
             if not info["keep"]:
                 continue
@@ -127,8 +153,7 @@ def _measure(items, tokenizer, model, ad, grids, caps, ids, baselines, selection
                 for stage in ("native", "A2", "A1", "0", "1"):
                     labels = _free(items[task][tasks.N:], model, ad, grid, a1, stage, tokenizer, batch)
                     free[task][stage] = {k: (labels == k).astype(float) for k in ("en", "de", "mixed", "unknown")}
-        rows[seed] = dict(documents=doc, delta=delta, tasks=panel, free=free)
-    return rows, audits
+        rows[seed].update(tasks=panel, free=free)
 
 
 def _run(cfg, paths, data_root, device, ledger, plan):
@@ -146,12 +171,21 @@ def _run(cfg, paths, data_root, device, ledger, plan):
             return dict(selection=selection)
         docs, ids, ad, grids, caps, inputs, checks, baselines = _load_grid(
             cfg, paths, data_root, device, model, ledger, plan)
-        masks, matching = build_lexicon(tokenizer, docs, ids.shape[1])
+        masks, matching, coords = laesion_coordinates.coordinates(tokenizer, docs, ids.shape[1])
+        file = ledger.dest / "koordinaten.npz"
+        atomic_save_npz(file, **masks, **coords, head_class=np.array(inputs["head_classes"]),
+                        target_positions=np.arange(1, ids.shape[1]), key_positions=np.arange(ids.shape[1]))
+        inputs = dict(inputs, coordinate_sha256=sha256_file(file))
         selection = _select(items, tokenizer, model, device, plan["batch"], ad, grids)
-        ledger.append("grundleistung", **selection, matching=matching)
-        rows, audits = _measure(items, tokenizer, model, ad, grids, caps, ids, baselines, selection, plan["batch"])
-    results = analyze(rows, inputs["head_classes"], masks, plan["bootstrap_seed"])
-    return dict(inputs=inputs, checks=checks, selection=selection, matching=matching, dose=audits, results=results)
+        ledger.append("grundleistung", **selection, matching=matching, coordinates=inputs["coordinate_sha256"])
+        rows, audits, files, details = _documents_by_fold(
+            model, ad, grids, caps, ids, baselines, plan["batch"], masks, coords, tokenizer.eos_token_id, ledger)
+        _tasks(items, tokenizer, model, ad, grids, caps, selection, plan["batch"], rows, audits)
+    files[file.name] = inputs["coordinate_sha256"]
+    profiles = {**masks, **{k: a for k, a in coords.items() if a.dtype == bool}}
+    results = analyze(rows, inputs["head_classes"], {k: m[1::2] for k, m in profiles.items()}, plan["bootstrap_seed"])
+    return dict(inputs=inputs, checks=checks, selection=selection, matching=matching, dose=audits,
+                results=results, files=files, **details)
 
 
 def run(out, data_root=None, screen_only=False):
@@ -171,7 +205,8 @@ def run(out, data_root=None, screen_only=False):
                 norm_rtol=lm.NORM_RTOL, dose="min(norm(dense - lambda * mean), norm(non_dense)) per vector",
                 tasks=list(tasks.TASKS), eligible=list(ELIGIBLE), battery_sha256=BATTERY_SHA, n=tasks.N,
                 min_exact=tasks.MIN_EXACT, min_language=LANGUAGE_MIN, steps=tasks.STEPS, markers=tasks.LANGUAGE,
-                lexical=SETTINGS, min_docs=MIN_DOCUMENTS, min_tokens=MIN_SWITCHES,
+                symbolic=laesion_rules.PLAN, coordinates=laesion_coordinates.SETTINGS,
+                controls=laesion_map.CONTROL, lexical=SETTINGS, min_docs=MIN_DOCUMENTS, min_tokens=MIN_SWITCHES,
                 bootstrap_seed=cfg.eval.bootstrap_seed, reps=REPS, batch=cfg.eval.batch_docs,
                 screen_only=screen_only, device=str(device), provenance=provenance())
     ledger.append("vorhersagen", **plan)
@@ -180,14 +215,20 @@ def run(out, data_root=None, screen_only=False):
     try:
         summary.unlink(missing_ok=True)
         report.unlink(missing_ok=True)
+        figure = dest / "laesion.png"
+        figure.unlink(missing_ok=True)
         result = _run(cfg, paths, data_root, device, ledger, plan)
+        if not screen_only:
+            from .laesion_report import plot
+            plot(figure, result)
+            result["files"][figure.name] = sha256_file(figure)
         result.update(exploratory=True, plan=plan, plan_sha256=digest, elapsed_seconds=time.monotonic() - start,
                       peak_cuda_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None)
         text = render(result)
         write_json(summary, result)
         atomic_write_text(report, text)
         ledger.append("abschluss", plan_sha256=digest, summary_sha256=sha256_file(summary),
-                      report_sha256=sha256_file(report))
+                      report_sha256=sha256_file(report), files=result.get("files", {}))
     except Exception as exc:
         ledger.append("abbruch", plan_sha256=digest, error=type(exc).__name__)
         raise

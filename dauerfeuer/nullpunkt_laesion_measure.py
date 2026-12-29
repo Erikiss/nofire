@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from . import decompose, measure
+from .laesion_map import STAGES
 from .nullpunkt_measure import GRID_ATOL, SCALE, SIDES, SPLIT_ATOL, key_terms
 from .nullpunkt_tasks import N, batches, exact
 
@@ -157,22 +158,28 @@ def next_nll(logits, block):
                         for x, ids in zip(logits, block, strict=True)])
 
 
-def measure_documents(model, ad, grid, a1, ids, batch, baselines):
+def measure_documents(model, ad, grid, a1, ids, batch, baselines, atlas=None):
     output, audit, parts = {}, {}, {"0": [], "1": []}
     for sl, block in measure.batches(ids, batch, ad.device):
         nat = measure.native_pass(model, ad, block)
         # Only x, v, logp and logits are needed for the following interventions.
         nat = {k: nat[k] for k in ("x", "v", "logp", "logits")}
+        if atlas is not None:
+            atlas.begin(model, ad, grid, block, sl, nat, len(ids))
         valid = torch.ones_like(block, dtype=torch.bool)
         for stage, (q, k) in interventions(grid, a1, nat["x"], audit, valid):
             att = ad.attend(nat["x"], q, k, v=nat["v"])
-            if stage in parts:
+            if atlas is not None and (stage == "A2" or stage in STAGES):
+                split = atlas.capture(stage, nat["logp"], att["logp"])
+                ka = split[..., 2]
+            elif stage in parts:
                 split = partition(nat["logp"], att["logp"]).cpu().numpy()
-                parts[stage].append(split)
                 ka = split[..., 2]
             else:
                 ka = decompose._attn_kl(nat["logp"], att["logp"]).mean(-1).cpu().numpy()
             logits = changed_logits(model, ad, block, nat, att)
+            if stage in parts:
+                parts[stage].append(split)
             kn = decompose._next_kl(nat["logits"], logits).cpu().numpy()
             if stage in baselines:
                 idx = ("A2", "0", "1").index(stage)
