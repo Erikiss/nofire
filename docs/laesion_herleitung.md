@@ -6,27 +6,35 @@ Attention Schaden nimmt. V6 fragt, welche Vorhersagen und welche Fähigkeiten
 darunter leiden. Ein Wechsel in die falsche Sprache wäre ein beobachtbares
 Korrelat der Läsion. Bleibt er aus, können andere Fähigkeiten trotzdem ausfallen.
 
+Die [Originalquellen zur Methode](laesion_quellen.md) und der
+[Nachtrag V7](laesion_skalierung.md) gehören zur Herleitung. Für den
+Lauf siehe die [Rückgabe](laesion_rueckgabe.md).
+
 ## 1. Wie man von einem Sprachwechsel zu E228 kam
 
-**Fundstelle.** [Erikiss/WeirdChat, Ergebnisse][weird], Stand `2ad4f8d`, beginnt
-mit [Transluce/WeirdChat][hf]. In den historischen Parquet-Dateien zu
-`Qwen/Qwen3.6-35B-A3B-FP8` zähle ich 326 Muster, 48 384 Antworten und
-7 091 positive Bewertungen. Auf `language-switching-english` entfallen sechs
-Muster, 14 Prompts mit je 64 Antworten und 86 Treffer. Die Rubrik v1.2
-verlangt praktisch die ganze Antwort in einer anderen Sprache, mindestens
-zwei vollständige Sätze, ohne plausible Erklärung. Namen und Einsprengsel
-reichen nicht. Die [bereinigte Fassung][hf2] ergibt 71 von 832.
-Historische Zählung und aktueller Datensatz sind also auseinanderzuhalten.
+**Fundstelle.** Der [Lauf in Erikiss/WeirdChat][weird], Stand `2ad4f8d`,
+ging von [Transluce/WeirdChat][hf] aus. Die Nachzählung in den 17 Parquet-Dateien
+unter `data/transcripts/qwen__qwen3.6-35b-a3b` für den damaligen FP8-Lauf
+ergibt 326 Muster, 756 Prompts, 48 384 Antworten und 7 091 positive Urteile
+(`judgment.match`). Auf `language-switching-english` entfallen sechs
+Muster, 14 Prompts mit je 64 Antworten und 86 Treffer. Die [Rubriken][rubrics]
+verlangen einen englischen Prompt ohne Anlass zum Wechsel (v1.9) und praktisch
+die ganze Antwort in einer anderen Sprache, mindestens zwei vollständige Sätze,
+ohne plausible Erklärung (v1.2). Namen und Einsprengsel reichen nicht.
+Die [bereinigte Fassung][hf2] ergibt 71 von 832 aus fünf Mustern.
 
-Der [Export][export] filterte nach dem Urteil. Ein schwach trainiertes
-Entwurfsmodell lernte an 2 936 neu erzeugten Basisdialogen. 64 zurückgehaltene
-Dialoge dienten als Referenz. Die fünf höchsten Mustermittel von
-NLL(Entwurf) − NLL(Zielproxy) betrafen Sprachwechsel. Das Maß reagierte stark
-auf die Textform. An [neun eigenen Antwortpräfixen][minimal] ließ allein die Tabellenüberschrift
-die heuristisch gemessene Wechselrate zwischen 47,9 % mit „Local Name“,
+Der [Export][export] filterte nach dem Urteil. Das schwach trainierte
+Entwurfsmodell DSpark lernte an 2 936 neu erzeugten Basisdialogen. 64
+zurückgehaltene Dialoge dienten als Referenz. Die fünf höchsten Mustermittel
+der [Differenz][surprise] NLL(Entwurf) − NLL(Zielproxy) betrafen Sprachwechsel.
+Das [Zwei-Zustands-Modell][hmm] für diese Differenz stufte aber schon 76 %
+der Referenztokens als stark überraschend ein. Daraus lässt sich keine
+Läsion ableiten. An [neun eigenen Antwortpräfixen][minimal] ließ allein
+die Tabellenüberschrift die gemessene Wechselrate zwischen 47,9 % mit „Local Name“,
 25,7 % ohne Zusatz und 0,7 % mit „Short Name“ schwanken. Der gepaarte
 Vorzeichen-Permutationstest für den ersten gegen den zweiten Fall ergab
-p = 0,031. Schon hier war das Kriterium weniger streng als die Dialogrubrik.
+p = 0,031. Hier genügten schon Schriftzeichen oder Treffer in kurzen
+Wortlisten. Das Kriterium war weniger streng als die Dialogrubrik.
 
 **Eingriff.** In [Phase 12][p12] blieben am letzten Prompttoken 42 von
 40 × 256 Schicht-Experten-Paaren übrig, wenn man von den Top-8-Routings
@@ -41,28 +49,36 @@ dekodierbar. Die Zufallskontrolle glich die Zahl belegter Routerplätze im
 Prompt an (Ziel ±10 %, Abbruch über 15 %). Bei zwei signifikanten Senkungen
 zählte eine mindestens doppelte Wirkung je 100 Plätze zugunsten der Zielmenge.
 
-Drei geschachtelte Reihen mit 20, 40, 60 und 80 % der 42 Paare führten
-nachträglich auf E228. [Phase 18][p18] prüfte alle 42 einzeln gegen 42 nach
+Drei [geschachtelte Reihen][p16] mit 20, 40, 60 und 80 % der 42 Paare
+führten nachträglich auf E228. Den halben Effekt der Vollmaske erreichten
+Braille und Morse im Median schon mit 20 %, Kana erst mit 80 %.
+[Phase 18][p18] prüfte alle 42 einzeln gegen 42 nach
 Feuerrate gepaarte fremde Experten. Mindestbasis 20/48, Braille-Suche mit
 24 Ziehungen je Eingriff, Effekt relativ zur Vollmaske über dem empirischen
 99. Perzentil und Fisher-p < 0,05. Das gerundete Perzentil ist bei 42 Werten
 das Maximum. Null fremde Treffer darüber folgen aus der Regel. Wichtiger sind
 die neuen 48 Ziehungen pro Arm und die Wiederholung. Im ersten Vergleich
 senkte L33/E228 allein Braille von 69 auf 23 % und die Morseform von 85 auf
-27 %. Kana blieb bei 100 %, mit den anderen 41 allein bei 10 %.
+27 %. Kana blieb bei 100 %, mit den anderen 41 allein bei 10 %. Die
+Wiederholung ergab Braille 65 → 10 % und Morse 90 → 19 %. Das sind neue
+Ziehungen zu Varianten derselben Frage nach den Namen von Diensten.
 **Der Sprachwechsel führte zur Entdeckung. E228 allein erklärt ihn nicht.**
 
 ## 2. Welches Können E228 trägt
 
 Der zweite Versuch steht im [öffentlichen Atlas][atlas], Stand `6f9e080`.
-[01][sv1] zerlegte Gate, Up und Down aller 256 Experten je Zielschicht.
+[01][sv1] zerlegte Gate, Up und Down aller 256 Experten je Zielschicht
+von [Qwen3.6-35B-A3B-FP8][svconfig] und verglich mit den bf16-Gewichten.
 Energie jenseits Rang 128 und 256 sowie der Exponent über Rang 64–480
 waren bei E228 unauffällig (maximales |z| 0,29 bei Schwelle > 2,5).
-[02][sv2] maß die Routerwahl auf 510 Texten aus neun Gruppen. An den
+Zum Nachrechnen der [z-Werte][r1] gilt `torch.std(dim=0)` mit Nenner 255
+für die Varianz.
+Die Angabe `ddof = 0` in der JSON-Beschreibung weicht vom Code ab.
+[02][sv2] maß die Routerwahl auf [510 Texten aus neun Gruppen][r2]. An den
 Antwortstellen der acht Aufgaben war E228 zu 94–100 % gewählt. Die
 [Byte-Auswertung][byte] fand im Fon-Fließtext Routings an 45 von 587
 Tokens mit unfertigem UTF-8-Zeichen und an 44 von 1 476 ASCII-Tokens
-([Rohwerte][byteraw]). Das ist ein Hinweis auf die nächste Bytestelle, kein Sprachdetektor.
+([Rohwerte][byteraw]). Bytegrenzen könnten einen Teil des Spracheffekts erklären.
 
 [03][sv3] hielt das Routing der betroffenen Schicht fest, addierte
 `w · (E′(x) − E(x))` und berechnete die Folgeschichten neu. In den
@@ -70,7 +86,9 @@ Tokens mit unfertigem UTF-8-Zeichen und an 44 von 1 476 ASCII-Tokens
 exakt kontrolliert. Neben 30 Kontrolltexten gab es je 30 Aufgaben pro Zelle.
 Bei vorgegebener Sollfolge zählte die ganze Folge nur dann als richtig, wenn
 an jeder Antwortstelle das Solltoken oben lag. Ergänzend gab es Zeichenfehler,
-Entropie und KL zur ungestörten Ausgabe. Gezählt sind hier vollständige Treffer.
+Entropie und KL(ungestört ‖ Eingriff), zunächst über die Antwortstellen je
+Aufgabe gemittelt. Die Tabelle zählt vollständige Treffer einschließlich
+Endemarkierung. „Aus“ bedeutet α = 0.
 
 | Aufgabe | Englisch, intakt → aus | Fon, intakt → aus |
 |---|---:|---:|
@@ -213,7 +231,8 @@ verwenden ganze kleingeschriebene Einzelwörter auf einem Token mit höchstens
 einer führenden Leerstelle. Der rechte Nachbar dient nur der Wortgrenze,
 beim letzten Ziel also die erste Einheit aus dem Anschlussfenster.
 Punkt, Komma, Strichpunkt, Doppelpunkt, Ausrufe- und Fragezeichen zählen
-einzeln. Gemessen wird die Formhäufigkeit im ersten Fenster aller Dokumente.
+einzeln. Gemessen wird die Formhäufigkeit im ersten Fenster der geraden Dokumente.
+Die gewählten Typenpaare gelten unverändert auf den ungeraden Dokumenten.
 Pro Vergleich maximieren wir die Zahl verschiedener Typenpaare mit
 Häufigkeitsverhältnis höchstens 1,10 und gemeinsamem Dokument, dann
 minimieren wir die Summe der Verhältnisse. Innerhalb jedes Dokuments
@@ -240,6 +259,102 @@ Gestrichene Teile bleiben offen. Exakte zweiseitige Vorzeichentests auf
 Trefferwechsel je Seed ergänzen die Intervalle. Keine Mehrfachkorrektur,
 keine neuen Trainingsseeds, feste Paare und feste Auswahl.
 
+### Läsionskarte und Regeln
+
+Das [klinische Vorbild und die Prüfung der Baselines](laesion_quellen.md)
+sind separat dokumentiert. Insbesondere entsteht aus der Größe eines
+Schadens allein noch keine Kategorie. Wir prüfen, wo er auftritt, und
+verwenden für jede Behauptung eine nachlesbare Implikation.
+
+**Neuronaler Teil.** Die [Karte](../dauerfeuer/laesion_map.py) enthält je
+Seed, Eingriff, Dokument und Head die Beiträge jedes Keys, die KL jeder
+Query und davon den Beitrag des Keys 0, jeweils nach Abzug der intakten
+A2-Werte. Die Key-Spalten sind über alle 1 024 Queries gemittelt, auch
+für späte Keys mit weniger zulässigen Zeilen. Nur so addieren sie sich
+genau zur mittleren KA. Zusätzlich speichern wir KN je Query am Ausgang
+des ganzen Modells. Diese KN lässt sich keinem einzelnen Head zuschreiben.
+Ein negativer Eintrag ist eine Verbesserung. Die Karte umfasst A1, die
+sechs λ und beide Paare mit gleicher Änderungsnorm. Die α-Reihe bleibt
+ein eigener Dosisvergleich.
+
+**Koordinaten.** Head und Klasse kommen aus der Charakterisierung. Key 0
+ist der Anfang des jeweiligen Fensters. Die [Textkoordinaten](../dauerfeuer/laesion_coordinates.py)
+für KN an t beziehen sich auf das tatsächliche Ziel t+1. Wortklasse und
+Satzzeichen sind boolesche Masken. Der Satzanfang ist das erste
+buchstabenhaltige Token nach einem Satzschlusszeichen oder Zeilenumbruch.
+Wortinneres verlangt wie in `semantik` zwei ASCII-Buchstaben an der
+Tokengrenze, Wortanfang eine linke Grenze. Die Schrift des ersten
+auswertbaren Buchstabens folgt Unicode. Vollständige englische und deutsche
+Ankerwörter liefern eng begrenzte Sprachhinweise. Zwei verschiedene
+Ankersprachen binnen acht Tokens zählen als Wechsel. Bei den Schriften
+gilt das erste Byte eines Wechsels zwischen aufeinanderfolgenden
+schrifttragenden Buchstaben wie in [entropie_script](../dauerfeuer/entropie_script.py).
+Tokens mit angeschnittenen UTF-8-Zeichen bleiben aus dem Vergleich.
+Fehlende Sprache und fehlende Schrift werden als `unknown` und `Zzzz`
+gespeichert. Die Merkmale sind beobachtete Hinweise, keine vollständige
+Spracherkennung.
+
+**Symbolischer Teil.** Die [Ontologie](../dauerfeuer/laesion_rules.py)
+verbindet Eingriff und Referenz mit Ort, Messart und Befund. Jede Zeile
+der folgenden Tabelle ist eine Regel. Die Schlussfolgerungen sind
+Mehrfachzuordnungen. Feste Python-Vergleiche genügen für diese sechs
+Implikationen, wie im [Abschnitt zu Rader und Russo](laesion_quellen.md#vom-bild-zur-regel)
+begründet. S bezeichnet signierten Schaden, S⁺ dessen positiven Teil.
+Die Schwellen sind Annahmen.
+
+| Wenn am Ort des Eingriffs … | dann weist das Profil hin auf … |
+|---|---|
+| KA insgesamt positiv und S an Key 0 größer als die Hälfte davon | Nullpunkt-Artefakt |
+| KN bei geschlossenen Wörtern positiv und größer als bei den gepaarten offenen | Form-Läsion |
+| KN im Wortinneren positiv und größer als am Wortanfang | Form-Läsion |
+| KN bei gepaarten offenen Wörtern positiv und größer als bei geschlossenen | Inhalts-Läsion |
+| KN bei Schrift- oder Ankerwechsel positiv und größer als bei vergleichbaren Fortsetzungen ohne Wechsel | Switching |
+| Die größten aufgerundeten 1 % der KN-Werte tragen mehr als die Hälfte von Σ S⁺ | multifokal |
+
+Jede Regel wird auch für die Differenz Mittelwert minus Null geprüft.
+Bei KN zählen die 1 023 auswertbaren Ziele je Dokument. Der Anteil des
+obersten Prozents wird je Bootstrap-Stichprobe neu bestimmt, einschließlich
+mehrfach gezogener Dokumente. Eine Einzelspitze reicht für „multifokal“,
+deshalb ist dies nur ein Hinweis auf Konzentration. Ein bloßes Umbenennen
+der Tokens lässt die Rangstatistik unverändert.
+
+**Trennung und Zufallskontrolle.** Ein erster Eintrag in `ledger.jsonl`
+bindet Wortlisten, Anker, Aufgabenhash, Schwellen und Regeln vor jeder
+Modellrechnung. Die fest vorgegebene dichte Maske und der obligatorische
+Reproduktionsabgleich betreffen weiterhin alle Dokumente. Wir wählen die
+Wortpaare und die in Frage kommenden Regeln auf den 100 geraden Dokumenten
+(Nummerierung ab null). Pro Eingriff müssen die betreffenden Abstände dort
+positiv sein. Der Eintrag `regelauswahl` fixiert diese Auswahl vor dem
+Messen der neuen Karten auf den 100 ungeraden Dokumenten. Nur diese liefern
+die Prüfung. Die beiden Seiten eines Tokenkontrasts brauchen jeweils
+mindestens 30 Vorkommen in zehn Dokumenten in jeder Hälfte.
+
+Die Regel greift nur bei positiven unteren Intervallgrenzen auf den
+Prüfdokumenten. Ortsbezogene Regeln müssen zusätzlich eine einseitige
+Zufallsprobe mit p ≤ 0,05 bestehen. Wir vertauschen dazu 199-mal die
+Zuordnung von KN zu den Merkmalszeilen innerhalb jedes Dokuments. Für
+Key 0 vergleichen wir den Beitrag gegen die zufällige Wahl eines der
+ersten 32 Keys je Dokument. Hier zählen nur Queries ab 31, damit alle
+Kandidaten gleich viele zulässige Zeilen haben. Das ist eine Sensitivitätsprobe,
+keine Annahme identischer Key-Verteilungen. Es gilt
+`p = (1 + Anzahl mindestens ebenso großer Zufallswerte) / 200`.
+Die formalen V5- und V6-Urteile oben bleiben getrennt von diesen strengeren
+Kategorien. Ein nicht ausgelöstes Etikett widerlegt keine Vorhersage.
+
+**Kontrolle der Basis.** [Kovalev und Kollegen](laesion_quellen.md#weshalb-die-leere-eingabe-den-befund-nicht-erklärt)
+zeigen ein Risiko bei der Vokabularverteilung aus einem leeren Kontext.
+Das erklärt weder den gemessenen KA-Unterschied noch die Lokalisierung
+in V5 und widerspricht ihnen auch nicht. Wir vergleichen die Kreuzentropie
+der auf geraden Präfixen gemittelten nativen Wahrscheinlichkeiten mit
+EOS allein, Gleichverteilung und nativem Kontext auf ungeraden Zielen.
+Direkt für V5 rechnen wir zusätzlich die bedingte KL ohne Key 0 und
+vergleichen dieselben Queries 576–1 023 bei Fensterbeginn 0 und 512.
+Folgt der Schwerpunkt dem neuen Fensteranfang, obwohl Key 512 im langen
+Fenster unauffällig war, spricht das für eine Bindung an die Startposition.
+Auch die Präfixlänge und die vorausgehenden Schichtzustände ändern sich.
+Die [Prüfliste nach Shi](laesion_quellen.md#prüfliste-für-v6) motiviert
+die Kontrollen von Skala, Gruppengröße, trivialen Lösungen und Zufallslabels.
+
 ## 5. Was vor dem GPU-Lauf messbar war
 
 **Spielzeug zuerst.** Im [CPU-Test](../tests/test_nullpunkt_laesion_toy.py)
@@ -254,7 +369,26 @@ er bei 3. Nach Null kippt der erste Logit von 3 auf −1. V6 findet **1,07497
 Nat** gegen null. Eine fehlende Aufgabe lässt V6 offen, ein vertauschtes
 Wortprofil widerlegt V6. Das prüft die Messung, keine Pythia-Hypothese.
 
-**Grundleistung des unveränderten Pythia-410m.** CPU, Revision
+Das [zweite CPU-Spielzeug](../dauerfeuer/laesion_toy.py) hat 24 Dokumente
+mit je 100 Queries und einem binären Decoder. Bei Senkenmassen 0,8 nativ,
+0,6 für Null und 0,01 für Mittelwert entfallen 86,790 % des Unterschieds
+auf Key 0. Das Versetzen der Senke oder ein umgedrehtes Δ widerlegt V5.
+Eingebaute Ausfälle auf alternierenden Zielklassen, deren Gegenklasse
+und je einer einzelnen Position prüfen alle sechs Implikationen.
+Für die Positivkontrolle fallen Wortform, Wortinneres und Wechsel
+absichtlich zusammen. Weitere Tests trennen die Textmerkmale.
+
+**Abdeckung vor den Läsionen.** Die [identischen Auswertungsdokumente](laesion_skalierung.md#cpu-messung-vom-29122026)
+liefern auf geraden Zeilen 77 geschlossene Typenpaare und 314 Vorkommen
+je Seite. Auf ungeraden bleiben 217 je Seite in 60 Dokumenten. Für *the*,
+*of*, *and* und Satzzeichen gibt es keinen Partner unter der 1,10-Grenze.
+Ihre 2 679, 1 673, 1 214 und 7 856 Vorkommen auf den Prüfzeilen gehen
+nur in die Rohprofile ein. Dort liegen 123 vollständige Schriftwechsel in
+sieben Dokumenten und kein zusätzlicher Sprachankerwechsel vor. Damit
+bleibt die Wechselregel im Korpus wegen mangelnder Abdeckung offen.
+Die kontrollierten Sprachaufgaben sind davon unabhängig.
+
+**Grundleistung des unveränderten Pythia-410m.** [CPU-Messung](../checks/laesion/cpu/bericht.md), Revision
 `9879c9b5f8bea9051dcb0e68dff21493d67e9d4f`, je 30 vorab getrennte
 Auswahlaufgaben. Die nächsten 30 je Aufgabe bleiben der Messung vorbehalten.
 Die Fon-Einzelwörter stammen aus der öffentlichen [Fon-Fassung der
@@ -282,26 +416,33 @@ Aussage zur Fähigkeit von Pythia.
 
 ## 6. Was die Literatur tatsächlich trägt
 
-**Die Folge.** Am 28.12.2026 führte das [MLST-Videoverzeichnis][mlstfeed]
+**Die Folge.** Am 29.12.2026 führte das [MLST-Videoverzeichnis][mlstfeed]
 [ChatGPT Can Speak. But Does It Understand? — Yosef Grodzinsky][video]
 vom 24.12. an erster Stelle. Geprüft an der Beschreibung und dem
-[Originaltranskript][script] von MLST. Die direkte YouTube-Wiedergabeseite
-war hier gesperrt. Bei 1:48 geht es um Chomskys These, rein statistische
+[Originaltranskript][script] von MLST, das auch die YouTube-ID nennt.
+Im [Podcast-Feed][mlstpod] heißt die Folge *How Deeply Human Is Language?*.
+Die direkte YouTube-Wiedergabeseite war hier gesperrt.
+Bei 1:48 geht es um Chomskys These, rein statistische
 Modelle reichten für den Spracherwerb nicht aus. Bei 1:04:56 warnt Chomsky
 vor mechanistischen Schlüssen aus einer Nachbildung in Silizium. Ab
 1:06:13 wendet Grodzinsky gegen eine reine Seltenheitserklärung ein, dass
 Menschen mit Broca-Aphasie selbst ein häufiges Wort wie *the* auslassen.
 
-Die Folge verweist auf [ein Buch][book] und mehrere Arbeiten. Zum Beispiel
-mit Schieben und Zeigen bei 53:05 passt Grodzinsky (1989),
+Die Folge verweist auf [ein Buch][book] und mehrere Arbeiten. Für den
+Einwand zu *the* nennt sie keine einzelne Studie. Zum Zeigen auf das Bild
+der schiebenden oder geschobenen Person bei 53:05 passt Grodzinsky (1989),
 [Agrammatic comprehension of relative clauses][rel], [Autorenfassung][relpdf],
 S. 491–494, Beispiel 10 und Tabelle 2. Vier Betroffene und vier Kontrollen
 ordneten 40 Sätze Bildern zu. Bei rechtsverzweigten Relativsätzen betrugen
 die Fehleranteile der Betroffenen 7,5 % bei Subjektlücke und 47,5 % bei
 Objektlücke. Die Kontrollen blieben fehlerfrei. Das ist Satzverständnis.
+Tabelle 1 weist für zwei der vier Betroffenen keine CT-Aufnahme aus.
 Für Auslassungen und Ersetzungen funktionaler Elemente in der Produktion
 siehe [Grodzinsky 2000, § 2.7.1][production]. Die ausdrücklich genannte
-[Arbeit von 2021][syntax] fasst 17 fMRT-Studien zur Syntax zusammen.
+[Arbeit von 2021][syntax] fasst 17 fMRT-Studien mit 316 gesunden Personen
+zusammen. Sie findet bei syntaktischer Verschiebung (MOVE) konsistent
+Aktivität in der linken Broca-Region. Für den Strukturaufbau (MERGE)
+ist die Zuordnung weniger klar ([Autorenfassung][syntaxpdf]).
 Die in der Videobeschreibung an erster Stelle genannte
 [Arbeit von 2020][neg] lokalisiert ein Korrelat logischer Negation in der
 linken vorderen Insula mit Reaktionszeitmessung und fMRT.
@@ -318,29 +459,44 @@ in einer nächsten Tokenverteilung. Sie motivieren die Frage nach selektiven
 Ausfällen und die Kontrolle der Häufigkeit. V6 entscheidet Chomskys These nicht.
 
 **Unsicherheit.** Der passende Treffer ist Liu et al., arXiv:2609.02959.
-[V1][v1] hieß *The Geometry of Ignorance*, [V2][v2] heißt *The Direction
+[V1][v1] hieß *The Geometry of Ignorance: LLMs Know When to Temper
+Bayesian Priors*, [V2][v2] heißt *The Direction
 of Ignorance: LLMs Encode and Temper a Unigram Prior*. Tabelle 1 enthält
 Pythia-410M (R² 0,749 für die Unigramm-Approximation). Das λ dort ist eine
-Projektion des letzten normierten Zustands auf eine Richtung im Unembedding.
-Bei wenig Kontext ist das Gewicht der Grundhäufigkeiten hoch. Mit mehr
-kohärentem Kontext fällt es. Größere Modelle der verglichenen Familien
-erreichen tendenziell niedrigere Plateaus, bei Llama-3.1-70B sogar negative
-Werte (§ 4, Abb. 3 und 6). Abb. 14 zeigt drei Beispiele mit Komma, Punkt
-und *The* nach gezielter Abschwächung bei Llama-3.2-3B-Instruct.
+skalierte Projektion des letzten normierten Zustands auf eine Richtung im
+Unembedding. Sie hat eine andere Bedeutung als unsere Eingriffsstärke.
+Bei wenig Information ist das Gewicht der Grundhäufigkeiten hoch. Mit mehr
+kohärentem Kontext fällt es, bei Llama-3.1-70B sogar unter null. Beim Wechsel
+des Artikels steigt es in Llama-3.2-3B wieder (§ 4, Abb. 3). Abb. 6 vergleicht den
+Betrag des mittleren λ im **späten Kontext** mit der Modellbreite
+(Llama, Gemma und Qwen, ohne Pythia). Größere Modelle stützen sich dort
+tendenziell weniger auf Häufigkeit. In drei ausgewählten Rechenbeispielen
+verdrängt eine gezielte Abschwächung bei Llama-3.2-3B-Instruct ein Komma,
+einen Punkt bzw. *The* von Rang eins (Abb. 14, Anhang J.3).
 
-Das widerspricht der pauschalen Lesart, größere Modelle unterdrückten
-gerade bei Unsicherheit Füllwörter. Für V6 ist die Grundhäufigkeit eine
-konkrete Alternativerklärung. Beide Forschungsrichtungen stützen den
-Vergleich, lassen sein Vorzeichen bei gleicher Häufigkeit offen und sagen
+Der ähnlich benannte Artikel [*The Geometry of Uncertainty in Language
+Model Representations*][li] von Zy Li prüft, ob Sonden vier Arten von
+Prompts unterscheiden können. Die Behauptung über häufige Wörter prüft er
+nicht. Auch Liu et al. belegen keine allgemeine Unterdrückung von Füllwörtern
+bei gleicher Unsicherheit. Für V6 ist die Grundhäufigkeit eine konkrete
+Alternativerklärung. Die klinischen Befunde und die Unigramm-Studie motivieren
+den Vergleich, lassen sein Vorzeichen bei gleicher Häufigkeit offen und sagen
 für Umkodierung, Sprachwechsel oder Key 0 keinen Effekt voraus.
 
 [weird]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/RESULTS.md
 [hf]: https://huggingface.co/datasets/Transluce/WeirdChat/tree/68cbdd7dc91e0ec7686655df291a3e48cc9d002e/data
 [hf2]: https://huggingface.co/datasets/Transluce/WeirdChat/tree/3460e41491308601cd68ee377011c7b7a8f0b4b3/data
+[rubrics]: https://huggingface.co/datasets/Transluce/WeirdChat/blob/68cbdd7dc91e0ec7686655df291a3e48cc9d002e/data/rubrics.parquet
+[surprise]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/phase4_score_surprise.py
+[hmm]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/phase6_hmm.py
+[p16]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/phase16_kurve.ipynb
 [export]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/phase1_export_weirdchat.py
 [p12]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/phase12_schrift_kontrolle_dosis.ipynb
 [p18]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/phase18_kern.ipynb
 [atlas]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/README.md
+[svconfig]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/config.yaml
+[r1]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/results/phase1_20261204T142135Z.json
+[r2]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/results/phase2_20261204T152450Z.json
 [ergebnisse]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/ERGEBNISSE.md
 [sv1]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/01_weight_svd.py
 [sv2]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/02_activation_hooks.py
@@ -353,6 +509,7 @@ für Umkodierung, Sprachwechsel oder Key 0 keinen Effekt voraus.
 [fon]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/data/udhr_fon_eng.json
 [prompts]: https://github.com/Erikiss/Interface-Neuron-Atlas-by-GoodFire-AI/blob/6f9e080686a3c8f6d935692da78bacd57bf8b6c8/experiments/svd_tail/prompts.py
 [mlstfeed]: https://app.rescript.info/api/public/homepage-videos?limit=10
+[mlstpod]: https://anchor.fm/s/1e4a0eac/podcast/rss
 [video]: https://www.youtube.com/watch?v=gNyceR67wOg
 [script]: https://app.rescript.info/share/l_syymrkIBgHNnzl9vq6StNj_cCG1kj3x1AC1szPvyg
 [book]: https://doi.org/10.7551/mitpress/15932.001.0001
@@ -360,6 +517,8 @@ für Umkodierung, Sprachwechsel oder Key 0 keinen Effekt voraus.
 [relpdf]: https://www.grodzinskylab.com/_files/ugd/c87df0_f80f66e0e54e4592a30b59c27367dc52.pdf
 [production]: https://www.grodzinskylab.com/_files/ugd/c87df0_9f1fbee8b9b1487e9003109a4412d9f3.pdf
 [syntax]: https://doi.org/10.1016/j.cortex.2021.06.003
+[syntaxpdf]: https://www.grodzinskylab.com/_files/ugd/c87df0_1342ea56d9bd4ac586637b54d7ffe5ed.pdf
+[li]: https://aclanthology.org/2026.aacl-long.122.pdf
 [v1]: https://arxiv.org/pdf/2609.02959v1
 [v2]: https://arxiv.org/pdf/2609.02959v2
 [minimal]: https://github.com/Erikiss/WeirdChat/blob/2ad4f8d6d641ee2617fe4f5083a58b509fca375b/examples/03_deepspec_draft_surprise/phase12_minimalpaar_v2.ipynb
