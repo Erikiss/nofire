@@ -14,6 +14,7 @@ und unstrukturiert ist.
 - Abgleich mit der Quelle: [`docs/quellenpruefung.md`](docs/quellenpruefung.md)
 - Nachtrag (alles nach dem Festschreiben): [`docs/nachtrag.md`](docs/nachtrag.md)
 - Befund (das Ergebnis): [`docs/befund.md`](docs/befund.md)
+- [Pseudo-Dauerfeuer in den MLPs von Pythia-70M und -160M](bericht_carmichael.md) · [V18 und V19](ledger.md)
 - [Dauerfeuer relativ zur Entropie, Teil 2](docs/entropie.md) (explorativ)
 - Semantische Probe zum ungeklärten Rest: `python -m dauerfeuer.semantik --out OUT --data-root DATA [--offset 1024]`, Ergebnis im [Befund](docs/befund.md), Abschnitt 5 (explorativ)
 - [Dauerfeuer auf Basen- und Aminosäurefolgen](docs/sequenzen.md) (explorativ) mit `python -m dauerfeuer.sequenzen --out OUT --data-root DATA`

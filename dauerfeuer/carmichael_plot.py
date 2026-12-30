@@ -38,7 +38,7 @@ def scatter(ax, name, data):
     ax.set_title(f"{name}   ·   {np.sum(group >= 0):,} Neuronen".replace(",", " "), loc="left", color=INK)
     for i, label, color in ((0, "niedrig-K", LOW), (1, "hoch-K", HIGH)):
         ax.scatter(data["M"][group == i], data["K"][group == i], s=9, c=color,
-                   alpha=.48, linewidths=0, label=label)
+                   alpha=.48, linewidths=0, label=label, zorder=4 if (group == i).sum() < (group == 1-i).sum() else 3)
     ax.set(xlabel="Marge M", ylabel="Auslöschungsindex K (logarithmisch)", yscale="log")
     lo, hi = ax.get_ylim()
     if hi / lo < 1000:
@@ -52,7 +52,9 @@ def histogram(ax, name, data, fit):
     split = "GMM-Zuordnung" if delta > 10 else "Median-Split"
     ax.set_title(f"{name}   ·   ΔBIC {delta:.1f}   ·   {split}".replace(".", ","), loc="left", color=INK)
     values = data["log_ratio"][data["group"] >= 0]
-    _, edges, _ = ax.hist(values, bins=60, density=True, color="#b8ced8", rwidth=.93, label="Dauerfeuer")
+    # Give both models the same bin edges and put the layer-0 atom at a bin centre.
+    edges = np.arange(-1.325, 2.076, .05)
+    ax.hist(values, bins=edges, density=True, color="#b8ced8", rwidth=.93, label="Dauerfeuer")
     # Compare densities at equal resolution even for a very narrow component at ln(1).
     x = np.linspace(edges[0], edges[-1], 1200)
     width = edges[1] - edges[0]
@@ -62,7 +64,7 @@ def histogram(ax, name, data, fit):
         sd = fit["stds"][j]
         curve = fit["weights"][j] * (ndtr((z + width / 2) / sd) - ndtr((z - width / 2) / sd)) / width
         total += curve
-        ax.plot(x, curve, ls="--", lw=1.8, zorder=3, color=color, label=f"Komponente {j + 1}")
+        ax.plot(x, curve, ls="--", lw=1.8, zorder=3, color=color, label=("niedrig-K", "hoch-K")[j])
     ax.plot(x, total, lw=2.8, color=INK, label="Gaußmischung")
     ax.set(xlabel="ln(K / Kontrollmedian der Schicht)", ylabel="Dichte")
 
@@ -97,9 +99,11 @@ def plot(dest: Path):
     km, scatter_axes = panels(1, "Marge und Auslöschung im Dauerfeuer")
     gmm, hist_axes = panels(1, "Auslöschung relativ zur eigenen Schicht")
     bars, bar_axes = panels(2, "Wie stark ändert sich der Verlust nach Mean-Ablation?")
+    reduced = False
     for j, size in enumerate(("70m", "160m")):
         name = "Pythia-" + size.upper()
         summary = json.loads((dest / f"{size}.json").read_text())
+        reduced |= bool(summary.get("supplement"))
         with np.load(dest / f"{size}.npz") as data:
             scatter(scatter_axes[0, j], name, data)
             histogram(hist_axes[0, j], name, data, summary["A"])
@@ -108,9 +112,10 @@ def plot(dest: Path):
     for fig, ax in ((km, scatter_axes[0, 0]), (gmm, hist_axes[0, 0])):
         fig.legend(*ax.get_legend_handles_labels(), loc="lower center", frameon=False,
                    ncol=4, labelcolor=INK, markerscale=2.5)
-    bars.text(.5, .035, "Punkte zeigen alle 20 schichtgleichen Kontrollen. Bei Balken ohne Punkte fehlen "
-              "passende Kontrollen.\nSchraffierte Teilmengen dienen allein dem Zusatzvergleich.",
-              ha="center", color=INK)
+    note = "Punkte zeigen alle 20 schichtgleichen Kontrollen. Bei Balken ohne Punkte fehlen passende Kontrollen."
+    if reduced:
+        note += "\nSchraffierte Teilmengen dienen allein dem Zusatzvergleich."
+    bars.text(.5, .035, note, ha="center", color=INK)
     for fig, file in ((km, "km"), (gmm, "gmm"), (bars, "ablation")):
         fig.savefig(dest / f"{file}.png", dpi=160)
         plt.close(fig)
