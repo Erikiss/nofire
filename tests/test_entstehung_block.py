@@ -56,15 +56,26 @@ def test_cpu_kl_matches_preregistered_and_preview_runs():
 
 
 def test_archived_native_series_and_checkpoints():
+    from dauerfeuer.communities_io import Ledger
     from dauerfeuer.entstehung_io import CHECKS
     from dauerfeuer.entstehung_timing import series, selection
-    from dauerfeuer.utils import read_json
+    from dauerfeuer.utils import read_json, sha256_file
 
     rows = series(CHECKS)
     assert len(rows) == 14
     plan = selection(rows)
     assert plan == read_json(CHECKS / "cpu.json")["selection"]
     assert plan["train"] == [0, 512, 1000, 2000]
+    sensitivity, = Ledger(CHECKS).get("bos_sensitivity")
+    assert sha256_file(CHECKS / "bos.json") == sensitivity["sha256"]
+    bos = read_json(CHECKS / "bos.json")
+    assert set(map(int, bos)) == {512, 1000, 143000}
+    for step, result in bos.items():
+        assert result["weights"] == rows[int(step)]["weights"]
+        assert result["bos"] == 0
+        scores = np.asarray(result["scores"])
+        assert scores.shape == (24, 16)
+        assert np.argwhere(scores >= .1).tolist() == result["heads"]
     for step, row in rows.items():
         with np.load(CHECKS / f"native_{step}.npz", allow_pickle=False) as data:
             totals = summary(data)

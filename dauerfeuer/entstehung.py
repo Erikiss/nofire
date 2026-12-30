@@ -116,13 +116,37 @@ def run_seed(chain, key, model, ad, arm, masks, docs, fit, vocab, groups, meta):
     return data, result
 
 
+def head_groups(step, row, width):
+    """Keep the original selection and its 20 controls for V14.
+
+    At the final checkpoint also report sensitivity to a preceding BOS in
+    the random-token probe. This extra group never enters decide().
+    """
+    groups = controls(row["heads"], width)
+    if step == 143000 and groups:
+        path = CHECKS / "bos.json"
+        record, = Ledger(CHECKS).get("bos_sensitivity")
+        if sha256_file(path) != record["sha256"]:
+            raise ValueError("BOS probe does not match the CPU ledger")
+        probe = read_json(path)[str(step)]
+        if probe["weights"] != row["weights"]:
+            raise ValueError("Mismatched checkpoint for BOS probe")
+        heads = {}
+        for layer, head in probe["heads"]:
+            if layer < LAYER:
+                heads.setdefault(layer, []).append(head)
+        if heads and heads != groups["induction"]:
+            groups["induction_bos"] = heads
+    return groups
+
+
 def checkpoint(chain, out, models, step, row, docs, fit, vocab):
     cfg = config(step)
     paths = RunPaths.make(out, cfg.name)
     folder, meta = snapshot("main" if step == 143000 else step, models)
     model = load(folder, "cuda")
     ad = make_adapter(model, LAYER).to(model.device)
-    groups = controls(row["heads"], ad.geometry.n_q_heads)
+    groups = head_groups(step, row, ad.geometry.n_q_heads)
     seeds, raw = [], []
     for seed in cfg.seeds:
         arm, masks = load_arm(paths, seed, cfg, model, ad, docs)

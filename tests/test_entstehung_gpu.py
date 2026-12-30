@@ -79,9 +79,18 @@ def test_restart_from_clean_residual_and_phantom_accounts():
 
 
 def test_configs_and_separate_ledger(tmp_path):
-    from dauerfeuer.entstehung import config
-    from dauerfeuer.entstehung_io import PLAN, destination, ledger
+    from dauerfeuer.entstehung import config, head_groups
+    from dauerfeuer.entstehung_io import CHECKS, PLAN, destination, ledger
+    from dauerfeuer.entstehung_timing import series
 
+    rows = series(CHECKS)
+    assert head_groups(512, rows[512], 16) == {}
+    assert len(head_groups(1000, rows[1000], 16)) == 21
+    groups = head_groups(143000, rows[143000], 16)
+    assert len(groups) == 22
+    assert groups["induction"][9] == [0] and groups["induction_bos"][9] == [0, 6]
+    for name, group in groups.items():
+        assert sum(map(len, group.values())) == (7 if name == "induction_bos" else 6)
     assert config(512).name == "pythia410m_ckpt_step512"
     assert config(512).model.revision == "step512"
     assert config(512).seeds == [0]
