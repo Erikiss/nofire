@@ -30,10 +30,10 @@ A2-Q/K-Neuronen in 410M und übernimmt deren Masken
 ([gegenereignis_dense.py, Z. 42–46 und 84](dauerfeuer/gegenereignis_dense.py#L42)).
 Die Maske verlangt im ersten Fenster eine Feuerrate **≥ 20 %**
 ([entropie.py, Z. 111](dauerfeuer/entropie.py#L111), [pythia410m_core.yaml, Z. 164–165](configs/pythia410m_core.yaml#L164)).
-Für die nativen MLP-Neuronen aller Schichten übernehmen wir die Regel. GELU hat für positive Eingaben
-positives Vorzeichen. Damit ist die Schwelle pro Token θ = 0. Feuern bedeutet `pre > 0`,
+Für die nativen MLP-Neuronen aller Schichten übernehmen wir die Regel. GELU ist genau bei positiven
+Eingaben positiv. Damit ist die Schwelle pro Token θ = 0. Feuern bedeutet `pre > 0`,
 Ausfall `pre < 0`. Ein exakter Nullwert zählt für keines der beiden Ereignisse.
-Das beobachtete D erlaubt also viele Ausfälle schon auf natürlichem Text.
+Diese Definition erlaubt viele Ausfälle schon auf natürlichem Text.
 
 **Stichprobe.** Wie im [CPU-Lauf, Z. 41, 64–65 und 82](dauerfeuer/gegenereignis_cpu.py#L41)
 verwenden wir die Dokumente 0–63 aus dem Testsplit von `monology/pile-uncopyrighted`, je
@@ -61,8 +61,8 @@ Auch konstant negative Werte können F nahe 1 ergeben. F allein identifiziert ke
 
 ## A · Was die zwei Gaußkomponenten trennen
 
-Wir verwenden je Neuron den natürlichen Logarithmus von K geteilt durch den K-Median
-aller Neuronen außerhalb D in derselben Schicht. Für diese Größe vergleicht ΔBIC = BIC₁ − BIC₂
+Für jedes Neuron berechnen wir ln(K / K₀). K₀ ist der Median von K über alle Neuronen
+außerhalb D in derselben Schicht. Für diese Größe vergleicht ΔBIC = BIC₁ − BIC₂
 ein Gaußmodell mit einer Mischung aus zwei Gaußkomponenten. Die folgenden Quantile,
 der Fit und Hartigans Dip-Test beziehen sich auf D. Als Vergleich für M dienen alle Neuronen
 außerhalb D im jeweiligen Modell.
@@ -104,7 +104,8 @@ unstandardisierten K in der als „hoch“ bezeichneten Gruppe kleiner.
 Die Kurven zeigen die mittlere Dichte über eine Klassenbreite von 0,05. Der Fit verwendet
 die einzelnen Werte, 20 K-Means-Initialisierungen und bei der Punktmasse einen zusätzlichen
 Start um null. Die Varianzregularisierung beträgt 10⁻⁶. Ohne Schicht 0 bleibt der BIC-Vorteil
-beschreibend bestehen, mit zwei erheblich breiteren Komponenten. Keiner der Dip-Tests
+bestehen. In diesem Zusatzfit verschwindet die sehr schmale Komponente. Die beiden
+Standardabweichungen liegen dann bei 0,317 und 0,149 für 70M sowie 0,409 und 0,159 für 160M. Keiner der Dip-Tests
 liefert Evidenz für getrennte Gipfel. Wegen der Punktmasse und der Abhängigkeiten zwischen
 Neuronen sind die tabellierten Dip-p-Werte als Orientierung zu lesen. Die Mischung beschreibt
 die Form der Verteilung besser als eine einzelne Gaußkurve. Ein Nachweis zweier
@@ -157,6 +158,26 @@ niedrig-K-Gruppe beim Kopieren über allen Kontrollen, beim Textverlust unter al
 160M übertrifft hoch-K beim Kopieren sechs und auf Text nur eine der Kontrollen. Die
 größeren Gruppen zeigen hohe absolute Verluste. Ihre Größe und Schichtverteilung machen
 einen direkten Vergleich der Rohwerte mit den kleinen Gruppen schwer interpretierbar.
+
+### Zusatzvergleich mit verkleinerten Gruppen
+
+Für jede nicht vollständig zuordenbare Gruppe behalten wir in jedem Block so viele
+Zielneuronen wie möglich, höchstens so viele wie im Kontrollvorrat. Wir ziehen einmal
+eine feste Teilmenge der Zielgruppe und für diese 20 passende Kontrollgruppen. In
+ausgeschöpften Blöcken enthält jede Ziehung alle verfügbaren Kontrollen. Die
+Gesamtgruppen sind jeweils verschieden. Diese Vergleiche gehen in kein Urteil ein.
+
+| Gruppe | n | Text | Δ Text | max. Δ Ktrl. | geschlagen | Kopie | Δ Kopie | max. Δ Ktrl. | geschlagen |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 70M hoch | 4192 | 5,2415 | +2,8527 | +1,5899 | 20/20 | 17,0570 | +4,8476 | −2,4267 | 20/20 |
+| 70M D | 4795 | 5,9381 | +3,5493 | +2,4167 | 20/20 | 18,9401 | +6,7307 | −0,3827 | 20/20 |
+| 160M niedrig | 12680 | 6,1453 | +4,1733 | +2,5300 | 20/20 | 27,6842 | +23,1455 | +18,6465 | 20/20 |
+| 160M D | 13534 | 6,5943 | +4,6224 | +4,0212 | 20/20 | 29,3133 | +24,7746 | +20,8174 | 20/20 |
+
+Alle vier Teilmengen erhöhen beide Verluste stärker als jede ihrer 20 Kontrollen.
+Bei 70M **verbessert** jede dieser großen Kontrollablationen sogar den Kopierverlust,
+wie die negativen Maxima zeigen. Diese Befunde gelten für die jeweils gezogene
+Teilmenge. Der Kontrollvergleich für die vollständigen Gruppen bleibt offen.
 
 ![Verluständerungen nach Mean-Ablation mit allen einzelnen Kontrollgruppen](checks/carmichael/ablation.png)
 
@@ -234,10 +255,10 @@ Zeiten nicht zu einer Gesamtlaufzeit addieren. Die Referenz schließt das Laden 
 und die Rekonstruktion ein. Die beiden Referenzmessungen nutzten vier Torch-Threads,
 die Eingriffe und Test C einen bei 70M und drei bei 160M.
 
-| Modell | Referenz | Fit | B | C |
-| --- | ---: | ---: | ---: | ---: |
-| 70M | 162,0 | 13,6 | 1374,8 | 143,9 |
-| 160M | 711,4 | 13,9 | 2304,0 | 321,9 |
+| Modell | Referenz | Fit | B | C | Zusatz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 70M | 162,0 | 13,6 | 1374,8 | 143,9 | 2040,0 |
+| 160M | 711,4 | 13,9 | 2304,0 | 321,9 | 2826,9 |
 
 Die Rekonstruktion der ursprünglichen Phantom-Schnitte benötigte zusätzlich 122,0 bzw.
 326,8 Sekunden mit einem Thread. Downloads sind ausgenommen. Auf den optionalen Test D
@@ -256,8 +277,9 @@ Die NPZ-Arrays sind nach Block und MLP-Index geordnet, jeweils ab null.
 `group` codiert Kontrollen, niedrig-K und hoch-K als −1, 0 und 1. `activation` enthält die
 GELU-Mittelwerte, `below` die Ausfallrate im Referenzfenster. Kontrollmasken haben eine
 zusätzliche erste Achse in der Reihenfolge der 20 Verluste. Die JSON-Paare enthalten
-zuerst Text-, dann Kopierverlust. Die ergänzenden Vergleiche mit verkleinerten Gruppen laufen separat und zählen für kein Urteil.
+zuerst Text-, dann Kopierverlust. Die Zusatzvergleiche stehen separat unter `supplement`.
 Die JSON-Dateien dokumentieren auch Gewichts- und Konfigurationshashes.
+Der Eintrag `threads` bezieht sich auf die Eingriffe und Test C.
 
 Vom Repository-Stamm aus lassen sich die Abbildungen aus dem Archiv erzeugen und die
 Messungen in einem separaten Verzeichnis wiederholen. Der Messlauf lädt fehlende Daten und

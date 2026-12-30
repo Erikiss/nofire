@@ -121,3 +121,47 @@ def test_neuron_bootstrap_excludes_controls():
     results = stats.intervals(rows, ["below"])
     np.testing.assert_allclose(results["high"]["below"], [.5, 0., 1.])
     np.testing.assert_allclose(results["low"]["below"], [.3, .3, .3])
+
+
+@pytest.mark.parametrize("size,matched_name", [("70m", "low"), ("160m", "high")])
+def test_archive_and_counterexamples(size, matched_name):
+    from dauerfeuer.carmichael import LEDGER, LEDGER_SHA
+    from dauerfeuer.utils import read_json, sha256_file
+
+    root = stats.CONFIG.parents[1]
+    folder = root / "checks" / "carmichael"
+    summary = read_json(folder / f"{size}.json")
+    assert summary["ledger"] == LEDGER and sha256_file(root / "ledger.md") == LEDGER_SHA
+    a, b = summary["A"], summary["B"]
+    with np.load(folder / f"{size}.npz") as f:
+        rows = dict(f)
+    g = rows["group"]
+    np.testing.assert_array_equal(g >= 0, rows["rate"] >= .20)
+    assert max(rows["reconstruction"]) < .001
+    assert a["delta_bic"] == a["bic1"] - a["bic2"] > 10  # V19
+    # Check membership via posterior odds, independently of the sklearn fit.
+    x = rows["log_ratio"][g >= 0, None]
+    sd = np.array(a["stds"])
+    score = np.log(a["weights"] / sd) - .5 * ((x - a["means"]) / sd) ** 2
+    np.testing.assert_array_equal(g[g >= 0], score.argmax(1))
+    # Each model violates a different necessary condition of V18.
+    control = np.array(b[matched_name + "_controls"])
+    assert control.shape == (20, 2)
+    wins = b[matched_name][1] > control[:, 1].max()
+    assert wins == (matched_name == "low")
+    for name, group in stats.groups(g).items():
+        feasible = np.all(group.sum(1) <= (g < 0).sum(1))
+        assert feasible == (name == matched_name)
+        if not feasible:
+            assert b[name + "_controls"] == []
+            assert len(summary["supplement"][name + "_controls"]) == 20
+            name = "subset_" + name
+            assert not np.any(rows[name] & ~group)
+            group = rows[name]
+        masks = rows[name + "_controls"]
+        assert len(masks) == 20 and not masks[:, g >= 0].any()
+        assert (masks.sum(2) == group.sum(1)).all()
+    for name, mask in (("low", g == 0), ("high", g == 1)):
+        for metric, (mean, lo, hi) in summary["C"]["rates"][name].items():
+            assert lo <= mean <= hi
+            assert mean == pytest.approx(rows[metric][mask].mean(dtype=float))
