@@ -23,9 +23,9 @@ def plot(rows, path):
     ink, blue, green, orange, berry = "#192e44", "#2167a6", "#008078", "#be5508", "#884280"
     plan = selection(rows)
     fig, axes = plt.subplots(6, 1, figsize=(12.4, 13.5), sharex=True, height_ratios=[1, 1, .85, 1.25, .77, 1.15])
-    fig.subplots_adjust(left=.083, right=.962, top=.91, bottom=.068, hspace=.56)
+    fig.subplots_adjust(left=.083, right=.962, top=.89, bottom=.068, hspace=.56)
     fig.text(.083, .962, "Wann entsteht die Struktur der Attention?", color=ink, fontsize=21, weight="bold")
-    fig.text(.083, .936, "Pythia-410M   /   14 Checkpoints   /   64 Dokumente   /   natives Modell ohne A2",
+    fig.text(.083, .939, "Pythia-410M   /   14 Checkpoints   /   64 Dokumente   /   natives Modell ohne A2",
              color="#456077", fontsize=12)
 
     def col(key):
@@ -45,6 +45,11 @@ def plot(rows, path):
     line(ax, col("maximum"), "Höchstes Gewicht in 24 Schichten", blue)
     guide(ax, .1, "Grenze 0,1")
     ax.set_ylim(-.025, 1.04)
+    if plan["window"]:
+        start, end = plan["window"][:2]
+        ax.text(steps.index(start) + .5, 1.08, f"{start} → {end:,}".replace(",", " "),
+                transform=ax.get_xaxis_transform(), ha="center", va="bottom", color="#825613",
+                weight="bold", fontsize=10)
     ax = axes[1]
     line(ax, col("sink"), "Gewicht auf Position 0", orange, "s")
     line(ax, col("static_mm"), "Anteil Mittel × Mittel", green)
@@ -54,15 +59,20 @@ def plot(rows, path):
     guide(ax, plan["threshold"], "Zehntel des Endwerts")
     ax.set_ylim(-.08, None)
     ax = axes[3]
-    for name, label, color, marker in [("all", "Alles", ink, "x"), ("no_zero", "Ohne 0", green, "^"),
+    for name, label, color, marker in [("all", "Alles", ink, "x"), ("no_zero", "Ohne 0", green, "v"),
                                        ("zero_self", "0 und selbst", berry, "s"),
                                        ("self", "Nur selbst", orange, "D"), ("table", "Tabelle", blue, "o")]:
         part = "token" if name == "table" else "context"
         f = [rows[s][part]["cases"][name]["f"] for s in steps]
         line(ax, [v["value"] for v in f], label, color, marker)
+        above = [rows[s][part]["cases"][name]["outside"] == "above" for s in steps]
+        if any(above):
+            shift = .065 if name == "self" else -.065
+            ax.scatter(x[above] + shift, np.full(sum(above), 1.025), marker="^", s=58,
+                       facecolor=color, edgecolor="white", linewidth=.5, zorder=5)
         if name == "table":
             ax.fill_between(x, [v["lo"] for v in f], [v["hi"] for v in f], alpha=.14, color=color)
-    ax.set_ylim(-.05, 1.05)
+    ax.set_ylim(-.05, 1.09)
     ax = axes[4]
     line(ax, col("entropy"), "Ausgabeentropie", blue)
     ax.set_ylim(0, None)
