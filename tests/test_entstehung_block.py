@@ -1,0 +1,55 @@
+"""Calibrations, missing IDs and a miniature CPU preview."""
+
+import numpy as np
+import torch
+
+from dauerfeuer.adapters import make_adapter
+from dauerfeuer.entstehung_block import Table, calibration, donors, native
+from dauerfeuer.entstehung_cpu import Attention, evaluate, summary
+from dauerfeuer.gegenereignis_tokens import Vocab
+from dauerfeuer.measure import pattern_kl64
+
+
+def test_table_and_curve_preserve_rare_and_unseen():
+    train = torch.tensor([[0] * 19 + [2] * 20])
+    v = torch.arange(39.).reshape(1, -1, 1, 1, 1)
+    table = Table(train)
+    for ids, y in zip(train.split(13, dim=1), v.split(13, dim=1)):
+        table.add(ids, y)
+    table.finish()
+    ids = torch.arange(4)[None]
+    real = torch.full((1, 4, 1, 1, 1), -1.)
+    fitted, eligible = table.lookup(ids, real)
+    assert fitted.flatten().tolist() == [-1, -1, 28.5, -1]
+    for name, value in calibration(real, table, eligible, real + 5):
+        if name.startswith("eligible_"):
+            assert torch.equal(real[~eligible], value[~eligible])
+    pool = torch.arange(4.)[:, None, None].expand(-1, 7, 2)
+    for i in range(4):
+        other = donors(pool, i)
+        assert (other != i).all() and (other[..., 0] == other[..., 1]).all()
+
+
+def test_cpu_kl_matches_preregistered_and_preview_runs():
+    from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
+
+    torch.manual_seed(141)
+    model = GPTNeoXForCausalLM(GPTNeoXConfig(
+        num_hidden_layers=3, hidden_size=16, num_attention_heads=2, vocab_size=20,
+        intermediate_size=32, max_position_embeddings=256, attn_implementation="sdpa")).eval().requires_grad_(False)
+    adapter = make_adapter(model, 1)
+    x = torch.randn(1, 141, 16)
+    y = native(adapter, x)
+    test = Attention(adapter, y)
+    lp = adapter.attend_native(x)["logp"]
+    for other in (y, y.flip(1), y * 7, y * 0):
+        truth = pattern_kl64(lp, adapter.attend(x, *other.unbind(-3))["logp"]).mean()
+        np.testing.assert_allclose(test(other), float(truth), atol=1e-8)
+    np.testing.assert_allclose(test.uniform, test(y * 0), atol=1e-12)
+    vocab = Vocab({i: bytes([97 + i]) for i in range(20)})
+    ids = torch.randint(0, 5, (4, 32))
+    result = evaluate(model, ids, ids.repeat(3, 1), vocab, layer=1)
+    row = summary(result)
+    assert row["context"]["cases"]["all"]["f"]["value"] == 0
+    assert np.isclose(row["accounts"].sum(), 1)
+    assert row["coverage"] == 1
