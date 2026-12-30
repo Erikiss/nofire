@@ -305,12 +305,13 @@ def run_cell(title: str, *commands: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def notebook(title: str, intro: str, cells: list[tuple[str, str]], extra_params: str = "") -> nbformat.NotebookNode:
+def notebook(title: str, intro: str, cells: list[tuple[str, str]], extra_params: str = "",
+             ref: str = DEFAULT_REF) -> nbformat.NotebookNode:
     nb = new_notebook()
     nb.metadata = {"colab": {"provenance": []}, "kernelspec": {"name": "python3", "display_name": "Python 3"},
                    "language_info": {"name": "python"}, "accelerator": "GPU"}
     body = [new_markdown_cell(f"# {title}\n\n{intro}"),
-            new_code_cell(PARAMS % {"ref": DEFAULT_REF, "extra": extra_params}),
+            new_code_cell(PARAMS % {"ref": ref, "extra": extra_params}),
             new_code_cell(SETUP % {"name": REPO.split("/")[1], "repo": REPO, "gpu_check": GPU_CHECK})]
     for kind, text in cells:
         body.append(new_markdown_cell(text) if kind == "md" else new_code_cell(text))
@@ -533,6 +534,57 @@ NOTEBOOKS["08_eine_maschine.ipynb"] = notebook(
     extra_params='GPUS = ""  # @param {type:"string"}\n'
                  "PRAEREGISTRIERUNG_GELESEN = False  # @param {type:\"boolean\"}\n" + ACCEPT_PARAM
                  + CALIBRATION_PARAM + "EXPLORATIV = False  # @param {type:\"boolean\"}\n")
+
+
+# The plan of this run hashes its source files, so the notebook names the commit that holds the plan, the
+# measurement and scripts/fliessgleichgewicht_gpu.sh. It stays available after the branch is merged.
+FLOW_REF = "aaa4f1dc10948a8c5929106906a78e4b88421d5c"
+
+RUN_FLOW = '''# @title Rechnen
+# Mit SICHERUNG rechnet die Zelle auf der Platte der Laufzeit, denn die Zwischenstände brauchen rund 8 GB und viele
+# Zugriffe. Ergebnis und Bericht kommen danach nach OUT.
+import os, shutil, subprocess, sys
+
+RASTER = os.path.join(DATA_ROOT, "raster") if SICHERUNG else OUT
+env = dict(os.environ, OUT=RASTER, DATA=DATA_ROOT, SICHERUNG=SICHERUNG, PY=sys.executable,
+           RESULT=os.path.join(OUT, "stroemung_ergebnis.tar.gz"))
+with subprocess.Popen(["bash", "scripts/fliessgleichgewicht_gpu.sh"], env=env, stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT, text=True) as lauf:
+    for zeile in lauf.stdout:
+        print(zeile, end="", flush=True)
+if lauf.returncode != 0:
+    raise SystemExit(f"Der Lauf ist abgebrochen (Code {lauf.returncode}, Grund oben). Dieselbe Zelle setzt fort, "
+                     "solange die Laufzeit besteht.")
+if RASTER != OUT:
+    teil = os.path.join("explorativ", "fliessgleichgewicht")
+    shutil.copytree(os.path.join(RASTER, teil), os.path.join(OUT, teil), dirs_exist_ok=True)
+'''
+
+SHOW_FLOW = '''# @title Bericht anzeigen
+import os
+from IPython.display import Image, Markdown, display
+
+ordner = os.path.join(OUT, "explorativ", "fliessgleichgewicht")
+display(Markdown(open(os.path.join(ordner, "bericht.md"), encoding="utf-8").read()))
+display(Image(os.path.join(ordner, "zustandskarte.png")))
+display(Markdown(open(os.path.join(ordner, "zufallsgruppen.md"), encoding="utf-8").read()))
+'''
+
+NOTEBOOKS["09_stroemung.ipynb"] = notebook(
+    "Explorativ: Unter welchen Bedingungen strömt das Dauerfeuer? (Pythia-410m)",
+    "Misst am fertigen Hauptraster, unter welchen Bedingungen die Feuermuster eine Richtung in der Zeit haben, "
+    "also nicht im Gleichgewicht sind, und prüft die festgeschriebenen Vorhersagen V9 bis V13 dieser Studie "
+    "(docs/fliessgleichgewicht_herleitung.md). Eine Ergänzung wiederholt V9, V10, V11 und die Karte der "
+    "Bedingungen mit neu gelosten Zufallsgruppen (docs/fliessgleichgewicht_rueckgabe.md). Trainiert nichts, nicht "
+    "Teil der Entscheidungsregel.\n\n"
+    "**Eingabe.** Liegt das Hauptraster in `OUT`, bleibt `SICHERUNG` leer. Sonst die Sicherung aus Notebook 08 "
+    "(`dauerfeuer_….tar.gz`, 5,5 GB) ins Drive hochladen und ihren Pfad in `SICHERUNG` eintragen, zum Beispiel "
+    "`/content/drive/MyDrive/dauerfeuer_….tar.gz`. `OUT` ist dann nur der Ordner für das Ergebnis.\n\n"
+    "**Laufzeit wählen.** Der lange Teil läuft auf der CPU, bis zu zwölf Rechnungen nebeneinander mit je zwei "
+    "Kernen und 6 GB. Eine Laufzeit mit vielen Kernen (auf Colab die mit A100) ist deshalb viel schneller. Die GPU "
+    "braucht nur V12. `REF` nennt den Stand, der zum festgeschriebenen Plan gehört.",
+    [("code", RUN_FLOW), ("code", SHOW_FLOW)],
+    extra_params='SICHERUNG = ""  # @param {type:"string"}\n', ref=FLOW_REF)
 
 
 def colab_url(name: str, ref: str = DEFAULT_REF) -> str:

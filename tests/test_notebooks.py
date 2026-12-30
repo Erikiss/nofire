@@ -97,7 +97,8 @@ def test_the_notebooks_and_how_they_use_the_pilot():
     mod = _builder()
     assert list(mod.NOTEBOOKS) == ["00_rauchtest.ipynb", "01_charakterisierung.ipynb", "02_kalibrierung_qwen.ipynb",
                                    "03_pilot_pythia.ipynb", "04_hauptraster_pythia.ipynb", "05_auswertung.ipynb",
-                                   "06_checkpoints.ipynb", "07_qwen_arm2.ipynb", "08_eine_maschine.ipynb"]
+                                   "06_checkpoints.ipynb", "07_qwen_arm2.ipynb", "08_eine_maschine.ipynb",
+                                   "09_stroemung.ipynb"]
     nbs = mod.NOTEBOOKS
     assert _commands(nbs["00_rauchtest.ipynb"]) == [
         "prepare-data --config configs/smoke_pythia70m.yaml", "pilot --config configs/smoke_pythia70m.yaml",
@@ -220,6 +221,35 @@ def test_notebook_02_builds_the_report_also_after_a_failed_calibration():
     show = sources.index(_cell(nb, "Bericht anzeigen"))
     assert run_all + 1 == report < show
     assert "_exit_code" not in sources[run_all]  # a failed run-all does not stop the notebook before the report
+
+
+@pytest.mark.parametrize("backup", ("", "/drive/dauerfeuer.tar.gz"))
+def test_notebook_09_runs_the_script_and_brings_the_result_to_out(tmp_path, monkeypatch, capsys, backup):
+    """With a backup the run works on the local disk and only its result goes to OUT. A failed run
+    stops the cell and copies nothing."""
+    fake = tmp_path / "bin" / "bash"
+    fake.parent.mkdir()
+    fake.write_text('#!/bin/sh\necho "$1 | $OUT | $DATA | $SICHERUNG | $PY | $RESULT"\n'
+                    'mkdir -p "$OUT/explorativ/fliessgleichgewicht"\n'
+                    'echo neu > "$OUT/explorativ/fliessgleichgewicht/bericht.md"\nexit "$CODE"\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    out, data = tmp_path / "out", tmp_path / "data"
+    source = _cell(_builder().NOTEBOOKS["09_stroemung.ipynb"], "Rechnen")
+    report = out / "explorativ" / "fliessgleichgewicht" / "bericht.md"
+    names = dict(OUT=str(out), DATA_ROOT=str(data), SICHERUNG=backup)
+
+    monkeypatch.setenv("CODE", "1")
+    with pytest.raises(SystemExit, match="Code 1, Grund oben"):
+        exec(source, dict(names))
+    assert report.exists() is not bool(backup)
+
+    monkeypatch.setenv("CODE", "0")
+    exec(source, dict(names))
+    grid = data / "raster" if backup else out
+    line = f"scripts/fliessgleichgewicht_gpu.sh | {grid} | {data} | {backup} | {sys.executable} | {out}/stroemung_ergebnis.tar.gz"
+    assert capsys.readouterr().out.splitlines() == [line, line]
+    assert report.read_text() == "neu\n"
 
 
 def test_colab_links_point_at_the_notebooks():

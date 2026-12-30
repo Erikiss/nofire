@@ -47,6 +47,7 @@ Notebook selbst (Feld `REF`: Zweig oder vollständiger Commit-SHA).
 | [06 Checkpoints](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/06_checkpoints.ipynb) | explorativ: Trainings-Checkpoints von Pythia | ja |
 | [07 Qwen3 Arm 2](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/07_qwen_arm2.ipynb) | explorativ: Budget-Arm auf Qwen3-1.7B | ja |
 | [08 Eine Maschine](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/08_eine_maschine.ipynb) | alles auf einer Maschine mit mehreren GPUs: Vorstufen, Hauptraster mit Bericht, Sicherung | ja, mehrere eines Typs |
+| [09 Strömung](https://colab.research.google.com/github/Erikiss/nofire/blob/claude/cool-thompson-krzd5p/notebooks/09_stroemung.ipynb) | explorativ: unter welchen Bedingungen das Dauerfeuer nicht im Gleichgewicht ist, am fertigen Hauptraster | ja, für den letzten Teil |
 
 ## Ohne Colab: eine Maschine mit mehreren GPUs
 
