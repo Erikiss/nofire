@@ -12,6 +12,138 @@ ein synthetischer Größenversuch und die ganze Auswertung an winzigen
 Zufallsmodellen. Keine Messung an Pythia-410m oder an den trainierten
 Armen. Den Lauf auf den echten Dateien startet Claude.
 
+## Nachtrag von Claude, 30.12.2026, vor dem Rasterlauf
+
+**Geprüft.** Messung, Vorhersagen und Plan bleiben, wie sie in `dd0d4e5` stehen. Die 34 neuen
+Tests bestehen. In der übrigen Suite scheitern fünf Tests in `test_evaluate.py` und `test_paircheck.py`,
+dieselben auch auf `902b09f`. Acht Tests der Notebooks brauchen den Befehl `dauerfeuer` im Suchpfad.
+
+**Nummern.** V11 bis V15 heißen auch Vorhersagen aus zwei parallelen Studien, dem Gegenereignis und
+der Entstehung. Außerhalb dieser Dateien heißen die hiesigen „Strömung-V9“ bis „Strömung-V13“.
+
+### Ein Befehl
+
+Auf der Maschine des Hauptrasters, in einem eigenen Checkout neben laufenden Arbeiten:
+
+```bash
+nohup bash scripts/fliessgleichgewicht_gpu.sh > ~/stroemung.log 2>&1 &
+```
+
+Das [Skript](../scripts/fliessgleichgewicht_gpu.sh) prüft Umgebung, Plan und Eingaben, rechnet fehlende
+Aktivierungen nach und startet dann die CPU-Phase, die Ergänzung unten und die Eingriffe. Derselbe Befehl
+setzt einen abgebrochenen Lauf fort und verliert dabei auf der CPU nur die Rechnungen, die gerade liefen.
+Nach jedem Teil liegt der Stand in `~/stroemung_ergebnis.tar.gz`. V9, V10, V11 und V13 stehen schon nach
+der CPU-Phase fest. Die GPU braucht nur V12 und F3.
+
+Die zwölf Rechnungen der CPU-Phase sind voneinander unabhängig.
+[`stroemung_lauf.py`](../dauerfeuer/stroemung_lauf.py) lässt sie nebeneinander laufen, ohne die
+festgeschriebenen Dateien zu ändern. Das Ergebnis ist bitgleich mit dem Lauf nacheinander
+([Test](../tests/test_stroemung_lauf.py)).
+
+**Aufwand.** Eine Rechnung mit 200 Dokumenten brauchte in der Testumgebung 16 bis 18 Minuten auf einem Kern
+und in der Spitze 5,7 GiB. Mit zwölf nebeneinander dauert die CPU-Phase damit rund 20 Minuten statt drei bis
+fünf Stunden, die Ergänzung danach rund 15 Minuten. Für die Eingriffe gilt weiter die Schätzung unten. Auf
+einer GPU sind sie noch nicht gelaufen.
+
+Ohne diese Maschine geht es mit der Sicherung des Hauptrasters auf Colab:
+[Notebook 09](../notebooks/09_stroemung.ipynb).
+
+### Eine Zufallsgruppe ist zu wenig
+
+Der Lauf vergleicht A2 je Head und Seite mit einer einzigen Zufallsgruppe. Seine Intervalle losen die
+Dokumente neu, die Zufallsgruppe nicht. Zwei Zufallsgruppen dürften sich danach nur in 5 % der Fälle
+unterscheiden, denn ihre wahre Differenz ist null. Auf den echten Dokumenten und Eingängen waren es
+44 bis 91 %. Gemessen am dichten Block wie in V10, mit 158 Neuronen (Query) und 136 (Key) wie bei A2 in
+Seed 0 und Raten zwischen 45 und 92 %, je zwölf Gruppen und alle 66 Paare. Die Leser von A2 lagen
+hier nicht vor. Die Mischungen stammen deshalb aus der ursprünglichen Q- und K-Abbildung des Heads.
+
+| Zufallsgruppe | Stärke im Mittel | Streuung zwischen Gruppen | Standardfehler über Dokumente | Intervalle ohne null |
+|---|---|---|---|---|
+| Query, Zufallsrichtungen | 0,0086 | 0,0007 | 0,0003 | 40 von 66 |
+| Key, Zufallsrichtungen | 0,0071 | 0,0004 | 0,0003 | 29 von 66 |
+| Query, Mischungen | 0,0253 | 0,0021 | 0,0005 | 48 von 66 |
+| Key, Mischungen | 0,0249 | 0,0034 | 0,0005 | 60 von 66 |
+
+V10 lässt sich so kaum durch Zufall bestätigen, denn alle zwölf Kontraste müssen über null liegen. Für
+„widerlegt“ genügt dagegen einer unter null. Unterscheidet sich der dichte Block gar nicht vom Zufall,
+kommt trotzdem fast immer „widerlegt“ heraus statt „offen“.
+
+**Die Ergänzung steht vor der ersten Messung fest.**
+[`stroemung_panels.py`](../dauerfeuer/stroemung_panels.py) lost in jeder der 2 000 Ziehungen auch die
+Zufallsgruppe neu, für V10 aus je vierzig, für V9 und die Karte der Bedingungen aus je acht. Bei V11
+losen die Ziehungen die Heads neu. Die Regel für die Intervalle bleibt. Wenige Gruppen zeigen ihre Streuung
+zu klein, deshalb wird der Abstand zum Mittel von n Gruppen mit √((n+1)/(n−1)) gestreckt.
+
+Geprüft auf den echten Dokumenten, indem reihum eine von 20 Zufallsgruppen die Rolle von A2 spielt. Die wahre
+Differenz ist dann null. Mit fester Gruppe schließen 58 % der Intervalle die Null aus, mit neu geloster noch
+4,6 % (V10, 480 Vergleiche) und 5,6 % im Mittel dreier Seeds (wie V9, 160 Vergleiche). Keine der 160 Zellen
+galt fälschlich als Strömung. Wortlaut und Prüfsumme stehen im
+[Laufbuch](../checks/stroemung_panels/ledger.jsonl), das Ergebnis in `zufallsgruppen.md` neben dem Bericht.
+
+Die Karte zeigt dort den dichten Block und alle 128 Neuronen getrennt. Rund 92 % der Neuronen von A2
+feuern fast nie, und die Weißung gibt ihnen volles Gewicht. Schon bei Zufallslesern mit diesen Raten liegt
+der Wert aller 128 Neuronen rund viermal so hoch wie der des dichten Blocks (Query 0,043 gegen 0,010, Key
+0,034 gegen 0,007). Die Karte im Bericht und V9 beschreiben deshalb eher die seltenen Neuronen als das
+Dauerfeuer.
+
+**So wird gelesen.** Die Urteile des festgeschriebenen Laufs bleiben stehen. Als Befund gilt nur, was auch
+mit neu geloster Gruppe hält. V12 vergleicht Aufteilungen innerhalb von A2 und braucht keine Zufallsgruppe.
+V13 benutzt die eine Zufallsgruppe ebenfalls, hat aber keine Ergänzung und ist nur ein Hinweis.
+
+### Was die Vorhersagen nicht hergeben
+
+- V11 vergleicht absolute Störungen. Schwache und seltene Teile stören immer wenig. Ein positives V11
+  spricht nur dann für getrennte Teile, wenn diese Teile selbst stärker strömen als der Zufall.
+- V13 kann auch entstehen, wenn Strömung und Gewinn beide an der Größe der Bedingung hängen.
+- Die Suche kennt nur zwei Gruppen aus zwei oder drei Neuronen je Head. Größere Teile bleiben unsichtbar.
+
+### Generalprobe
+
+Echte Dokumente, echte Eingänge von Schicht 10 und echte Bedingungen, aber künstliche Neuronen mit einem
+Ratenprofil wie bei A2. In einem Arm lesen sie zufällige Richtungen. Dort gibt es keine eigene Strömung. Im
+anderen lesen sie Mischungen der ursprünglichen Q- und K-Abbildung. Dort gibt es eigene Strömung, aber
+keinen Vorsprung vor anderen Mischungen.
+
+| V10 auf 200 Dokumenten | Feste Zufallsgruppe, 20 reihum | Neu geloste Gruppe |
+|---|---|---|
+| Zufällige Richtungen | 20-mal „widerlegt“ | „offen“, 2 von 12 Intervallen ohne null |
+| Mischungen gegen Zufallsrichtungen | alle Intervalle über null | 6 von 6 über null |
+| Mischungen gegen neue Mischungen | 80 % der Intervalle ohne null | 2 von 6 ohne null, eines über und eines unter null |
+
+Der Arm aus Mischungen heißt damit auch in der Ergänzung „widerlegt“, denn dafür genügt nach der Regel ein
+Intervall unter null. Zwölf Intervalle ohne Korrektur für ihre Zahl enthalten so etwas auch ohne echten
+Unterschied öfter. Bei V10 zählen deshalb die einzelnen Kontraste mehr als das Urteil.
+
+Neun der zwölf Rechnungen der CPU-Phase liefen mit allen 200 Dokumenten durch, dann ging in der Testumgebung
+der Speicher aus. Seitdem sichert jede Rechnung ihr Ergebnis. Den ganzen Weg von den Eingängen bis zu
+Bericht und Ergänzung durchlief die Auswertung mit 60 Dokumenten. Für die zufälligen Richtungen stand bei V10
+im Bericht „widerlegt“, mit 7 von 12 Intervallen ohne null, in der Ergänzung „offen“, mit 2. Von den 96 Zellen
+ihrer Karte galt keine als Strömung.
+
+Für die Mischungen findet dieselbe Karte Strömung im dichten Block, je Seite in 11 von 24 Bedingungen. V11 liegt
+dort unter null: Neuronen, die dieselbe Abbildung lesen, strömen zwar, aber nicht unabhängig voneinander. Das
+liegt nicht am absoluten Maß. Auch als Anteil der größtmöglichen Störung liegen ihre Teile in 91 von 96 Heads
+über den Zufallsteilen. Die Auswertung unterscheidet also Zufall, Strömung und voneinander abhängige
+Strömungen. Einen Arm mit getrennten Strömungen enthielt die Probe nicht. Dafür stehen bisher nur Codex'
+Modellfälle.
+
+Die Eingriffe liefen mit den 31 Auswahlen eines Seeds am echten Modell für ein Dokument auf der CPU. Geprüft
+ist damit ihre Funktion, nicht ihre Dauer auf der GPU.
+
+**Ein echtes Ergebnis gibt es schon.** Die native Gegenprobe des Berichts braucht kein A2, nur Pythia und den
+Text. Sie misst die ersten 48 Dokumente in Fenster 0. „Ohne Zeitpfeil“ ist ein künstlicher Text, in dem jede
+Tokenfolge vorwärts so häufig ist wie rückwärts.
+
+| Leser | Echter Text | Ohne Zeitpfeil | Reihenfolge gemischt |
+|---|---|---|---|
+| Query | 1,45 [1,35 bis 1,56] | 1,49 [1,48 bis 1,51] | 0,00 |
+| Key | 1,67 [1,56 bis 1,80] | 1,80 [1,78 bis 1,82] | 0,00 |
+| Zufallsrichtungen | 0,74 [0,68 bis 0,87] | 0,96 [0,95 bis 0,98] | 0,00 |
+
+Die Eingänge von Schicht 10 strömen also, und sie strömen auch dann, wenn der Text selbst keine Richtung hat.
+Diese Strömung entsteht schon im Modell, das nur zurückschaut. Ob das Dauerfeuer von A2 darüber hinaus
+strömt, zeigt erst der Rasterlauf.
+
 ## Start
 
 Die Verzeichnisse folgen der [UFR-Rückgabe](ufr_rueckgabe.md).
