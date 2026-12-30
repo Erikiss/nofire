@@ -92,3 +92,39 @@ def test_configs_and_separate_ledger(tmp_path):
     assert chain.head == PLAN
     chain.append("test")
     assert ledger(dest).entries[2]["previous"] == PLAN
+
+
+def test_resume_and_integrity_on_cpu(tmp_path):
+    import pytest
+    from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
+    from dauerfeuer.entstehung import run_seed
+    from dauerfeuer.entstehung_io import destination, ledger
+
+    torch.manual_seed(1314)
+    cfg = GPTNeoXConfig(num_hidden_layers=12, hidden_size=16, num_attention_heads=2, vocab_size=20,
+                        intermediate_size=32, max_position_embeddings=16, attn_implementation="sdpa")
+    model = GPTNeoXForCausalLM(cfg).eval().requires_grad_(False)
+    ad = make_adapter(model, 10)
+
+    def side():
+        return FoldedSide(torch.randn(2, 10, 16) * .1, torch.randn(2, 10), torch.randn(2, 10, 8) * .1)
+
+    arm = FoldedQK(side(), side())
+    masks = {s: torch.zeros_like(arm.side(s).b, dtype=torch.bool) for s in ("q", "k")}
+    fit = torch.randint(0, 3, (8, 16))
+    docs = torch.randint(0, 3, (2, 16))
+    vocab = Vocab({i: bytes([97+i]) for i in range(20)})
+    args = ("step0/seed0", model, ad, arm, masks, docs, fit, vocab, {}, {"arm": "fixture"})
+    dest = destination(tmp_path)
+    raw, stats = run_seed(ledger(dest), *args)
+    assert stats["n_dense"] == [0, 0]
+    assert stats["KA"]["token"]["cases"]["table"]["f"]["value"] is None
+    assert np.array_equal(raw["zero"], raw["all"])
+    previous = ledger(dest).head
+    again, _ = run_seed(ledger(dest), *args)
+    assert ledger(dest).head == previous
+    for k in raw:
+        np.testing.assert_array_equal(again[k], raw[k])
+    (dest / args[0] / "001.npz").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Changed document"):
+        run_seed(ledger(dest), *args)

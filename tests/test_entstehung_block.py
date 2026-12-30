@@ -53,3 +53,26 @@ def test_cpu_kl_matches_preregistered_and_preview_runs():
     assert row["context"]["cases"]["all"]["f"]["value"] == 0
     assert np.isclose(row["accounts"].sum(), 1)
     assert row["coverage"] == 1
+
+
+def test_archived_native_series_and_checkpoints():
+    from dauerfeuer.entstehung_io import CHECKS
+    from dauerfeuer.entstehung_timing import series, selection
+    from dauerfeuer.utils import read_json
+
+    rows = series(CHECKS)
+    assert len(rows) == 14
+    plan = selection(rows)
+    assert plan == read_json(CHECKS / "cpu.json")["selection"]
+    assert plan["train"] == [0, 512, 1000, 2000]
+    for step, row in rows.items():
+        with np.load(CHECKS / f"native_{step}.npz", allow_pickle=False) as data:
+            totals = summary(data)
+            np.testing.assert_allclose(data["accounts"].sum(1), 1., atol=1e-7)
+            np.testing.assert_array_equal(data["all"], np.zeros(64))
+            for kind in ("token", "context"):
+                np.testing.assert_allclose(totals[kind]["curve"], row[kind]["curve"], atol=1e-12)
+                for name, result in totals[kind]["cases"].items():
+                    for metric in ("f", "S"):
+                        for k, value in result[metric].items():
+                            np.testing.assert_allclose(value, row[kind]["cases"][name][metric][k], atol=1e-12)
