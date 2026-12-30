@@ -17,7 +17,13 @@ die Anstiege gleichzeitig. Welcher davon früher einsetzte, lässt sich nicht er
 **Schritt 512 eignet sich für die Gegenprobe.** Die KL zur gleichmäßigen Attention
 liegt dort mit 0,4395 Nat über der Grenze von 0,3961 Nat. Der Lauf mit A2 kann daher
 zeigen, ob das Dauerfeuer an diesem Stand schon vorhanden ist. Bis dahin bleiben
-beide Vorhersagen offen.
+V13 und V14 offen.
+
+**Der zusätzliche Kopftest fällt an beiden Messpunkten gleich aus.** An der
+nativen Q/K-Abbildung wirkt die Mittelung der Vorgänger-Köpfe stärker als die
+der Kopierköpfe. Der Abstand beträgt bei Schritt 1 000 rund 40 Prozentpunkte,
+am Endmodell noch 8,5. [V15](#was-v15-prüft) trifft damit in der nativen
+Vorschau zu. Ob das auch für das Dauerfeuer von A2 gilt, prüft der GPU-Lauf.
 
 ![Die vierzehn Checkpoints auf gemeinsamer Achse mit Kopierscore, Senke, statischem Anteil, KL, fünf Eingriffen, Ausgabeentropie und vier Konten](entstehung.png)
 
@@ -151,6 +157,40 @@ An beiden Schritten muss das ganze 95-%-Intervall über null liegen. Liegt
 es an einem Schritt vollständig darunter, ist V15 widerlegt. Berührt es die
 Null oder schließt sie ein, bleibt der betreffende Vergleich offen.
 Die einzelnen Seiten und die A2-Messungen ergänzen diesen Vergleich beschreibend.
+
+**Ergebnis der nativen Messung.** V15 ist an beiden Checkpoints bestätigt.
+Die Spalten für beide Kopfgruppen zeigen den fremden Anteil in Prozent, die
+letzte Spalte die gepaarte Differenz in Prozentpunkten. Die Klammern geben
+jeweils das 95-%-Intervall über Dokumente an. Gerechnet wurde mit den
+ungerundeten Werten.
+
+| Schritt | Eingriff auf | Kopierköpfe | Vorgänger-Köpfe | Differenz |
+|---|---|---:|---:|---:|
+| 1 000 | Q und K | 1,33 [1,23–1,44] | 40,87 [38,89–43,04] | 39,54 [37,60–41,61] |
+| 1 000 | nur Q | 2,68 [2,47–2,91] | 32,51 [31,50–33,50] | 29,82 [28,94–30,71] |
+| 1 000 | nur K | 0,57 [0,53–0,62] | 42,99 [40,57–45,55] | 42,42 [40,04–44,94] |
+| 143 000 | Q und K | 3,80 [3,25–4,43] | 12,33 [11,49–13,22] | 8,53 [7,96–9,13] |
+| 143 000 | nur Q | 13,44 [11,64–15,34] | 27,35 [25,69–29,22] | 13,90 [11,01–16,97] |
+| 143 000 | nur K | 1,20 [1,04–1,38] | 7,70 [6,91–8,52] | 6,50 [5,85–7,18] |
+
+Bei 1 000 ist der Abstand auf der Key-Seite am größten. Am Endmodell ist er
+auf der Query-Seite größer. Der gemeinsame Anteil lässt sich aus den
+Einzelanteilen nicht durch Addition gewinnen. Die beiden Vektoren gehen als
+Skalarprodukt in die Logits ein, und jede der drei Messungen hat ihre eigene
+Eichkurve. Alle sechs mittleren Eichkurven steigen streng an. Keine der
+gepaarten Bootstrap-Ziehungen liegt außerhalb der Eichung.
+
+**Was bewirken ebenso viele andere Heads aus denselben Schichten?** Bei
+Schritt 1 000 liegt der Median der zehn Kontrollen für beide Seiten zusammen
+bei 0,15 % für die Kopierköpfe und 1,02 % für die Vorgänger-Köpfe. Beide
+Zielgruppen liegen über allen ihren jeweiligen Kontrollen. Am Endmodell
+liegt die Vorgängergruppe mit 12,33 % ebenfalls über allen zehn Kontrollen
+(Median 1,70 %, Maximum 2,77 %). Bei den Kopierköpfen übertreffen drei der
+zehn Kontrollen den Wert von 3,80 % (Median 2,83 %, Maximum 13,98 %).
+Die beiden Gruppen unterscheiden sich somit auch darin, wie ungewöhnlich
+ihr Effekt im Vergleich zu anderen Köpfen derselben Schichten ist. Die
+[Messwerte und alle Kontrollziehungen](../checks/entstehung/heads.json)
+enthalten die Einzelwerte für jede Seite.
 
 ## Welche Köpfe werden gemittelt?
 

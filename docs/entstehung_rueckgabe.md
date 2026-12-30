@@ -22,8 +22,8 @@ nachträglichen Kontrolle mit Starttoken kam zusätzlich (9, 6) über die Schwel
 Der Fall `induction_bos` zeigt, was sich mit diesem siebten Kopf ändert. Er
 hat keinen Einfluss auf die Entscheidung oder die Kontrollziehungen.
 
-**Ergänzung vor dem GPU-Lauf.** Bitte den Stand mit V15 und dem sechsten Fall
-verwenden. In `253927d` fehlen die Vorgänger-Köpfe und die getrennten Seiten.
+**Ergänzung vor dem GPU-Lauf.** Bitte mindestens `7b317c1` verwenden.
+In `253927d` fehlen die Vorgänger-Köpfe und die getrennten Seiten.
 Die [Kopfauswahl](entstehung.md#welche-köpfe-werden-gemittelt) ist für alle acht
 GPU-Checkpoints auf der CPU erfolgt. Die Gewichte des direkten Vorgängers stammen
 aus denselben Zufallsfolgen wie die Kopierscores. Alle 1 280 erneut berechneten
@@ -144,7 +144,9 @@ Je Seed beziehen sich `KA` und `KN` auf beide Seiten zusammen. Unter
 `sides.q` und `sides.k` stehen dieselben Maße mit eigenen Eichkurven für
 die einzelne Seite. `previous_minus_induction` ist die gepaarte Differenz der
 fremden Anteile. Sie ist auf der GPU rein beschreibend. V15 bezieht sich auf
-die gemeinsame native KA der CPU.
+[die gemeinsame native KA der CPU](../checks/entstehung/heads.json).
+Dort ist V15 bei beiden Schritten erfüllt. Die Differenz beträgt 39,54
+und 8,53 Prozentpunkte, jeweils mit einem vollständig positiven Intervall.
 Für V13 und V14 zählt am Endmodell allein die gemeinsame KA des dichten Blocks.
 Die Felder `S` und `f` enthalten Schätzung und Intervall (`value`, `lo`, `hi`).
 `last` ist die letzte Lösung, `outside` und `draws_outside` markieren Sättigung.
@@ -193,7 +195,10 @@ nach. Für die Einzelmessungen berechnet sie beide Eichkurven neu.
 entfielen laut Ledger 6 637 Sekunden auf Kopierscores und Charakterisierung sowie
 13 891 Sekunden auf die native Vorschau. Zusammen sind das rund 5 Stunden und
 42 Minuten einschließlich Laden und Prüfung der Gewichte. Die spätere Kontrolle
-mit Starttoken dauerte weitere 106 Sekunden. Die Tests liefen teilweise parallel.
+mit Starttoken dauerte weitere 106 Sekunden. Für V15 brauchte die Auswahl
+an acht Checkpoints 205 Sekunden. Die beiden nativen Auswertungen einschließlich
+Einzelseiten und Kontrollen dauerten 2 568 und 3 054 Sekunden, zusammen mit der
+Auswahl rund 97 Minuten. Die Tests liefen teilweise parallel.
 Verwendet wurden Python 3.12.14, PyTorch 2.8.0+cpu, Transformers 4.56.2 und
 NumPy 2.3.5. Das Modell rechnet in float32, die KL in float64. Die native Vorschau
 nutzt für die CPU ein blockweises Skalarprodukt der Log-Wahrscheinlichkeiten mit
@@ -206,9 +211,9 @@ Charakterisierung überein. Die größten absoluten Abweichungen bei der Senke u
 bei `static_share_mm` liegen unter 2 × 10⁻⁷ bzw. 6 × 10⁻⁸.
 
 **Offline-Tests.** Mit installiertem Projekt, einem CPU-Thread und
-`HF_HUB_OFFLINE=1` bestehen alle 38 neuen Tests unter Transformers 4.56.2 und
+`HF_HUB_OFFLINE=1` bestehen alle 39 neuen Tests unter Transformers 4.56.2 und
 5.27.1. Die gezielte Kombination mit den Tests für Gegenereignis, Communities,
-Sequenzen und Läsionsskalierung ergab 141 bestandene Tests. Vor der Ergänzung
+Sequenzen und Läsionsskalierung ergab 142 bestandene Tests. Vor der Ergänzung
 von V15 und den Tests zur Reproduktion und Wiederaufnahme lief die gesamte Offline-Suite
 mit `python -m pytest -m 'not network'` unter 4.56.2. Dabei bestanden 3 078 Tests,
 83 wurden übersprungen, vier abgewählt und 28 schlugen fehl. Alle 28 Fehler

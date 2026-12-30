@@ -93,3 +93,44 @@ def test_cached_prefix_and_per_side_ka():
         f = side["cases"]
         assert side["previous_minus_induction"]["value"] == pytest.approx(
             f["previous"]["f"]["value"] - f["induction"]["f"]["value"])
+
+
+def test_archived_v15_recomputes_from_paired_documents():
+    from dauerfeuer.communities_io import Ledger
+    from dauerfeuer.entstehung_difference import verdict
+    from dauerfeuer.entstehung_io import CHECKS
+    from dauerfeuer.entstehung_timing import series
+    from dauerfeuer.utils import read_json, sha256_file
+
+    chain = Ledger(CHECKS)
+    summary = CHECKS / "heads.json"
+    assert sha256_file(summary) == chain.get("heads_summary")[-1]["sha256"]
+    stored = read_json(summary)
+    rows = series(CHECKS)
+    differences = {}
+    for step in (1000, 143000):
+        record, = [r for r in chain.get("heads") if r["step"] == step]
+        path = CHECKS / f"heads_{step}.npz"
+        assert sha256_file(path) == record["raw"]
+        assert record["weights"] == rows[step]["weights"]
+        checked = stored["steps"][str(step)]
+        assert checked["induction"] == rows[step]["heads"]
+        groups = head_sets(checked["induction"], checked["previous"])
+        assert len(groups) == 22
+        with np.load(path, allow_pickle=False) as data:
+            assert data["curve"].shape == (64, 3, len(FRACTIONS))
+            with np.load(CHECKS / f"native_{step}.npz", allow_pickle=False) as source:
+                for i in range(1, len(FRACTIONS)):
+                    np.testing.assert_array_equal(data["curve"][:, 0, i], source[f"full_{i}"])
+            result = estimates(data, groups)
+        for side, row in result.items():
+            ref = checked["sides"][side]
+            np.testing.assert_allclose(row["curve"], ref["curve"], atol=1e-12)
+            for name in groups:
+                for field in ("f", "S"):
+                    for k in ("value", "lo", "hi"):
+                        assert row["cases"][name][field][k] == pytest.approx(ref["cases"][name][field][k])
+            for k in ("value", "lo", "hi"):
+                assert row["previous_minus_induction"][k] == pytest.approx(ref["previous_minus_induction"][k])
+        differences[step] = result["joint"]["previous_minus_induction"]
+    assert verdict(differences) == stored["V15"]
