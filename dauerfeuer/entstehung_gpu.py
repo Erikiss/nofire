@@ -6,7 +6,8 @@ import numpy as np
 import torch
 
 from . import measure
-from .entstehung_block import Table, book, calibration, dense, donors, estimates
+from .entstehung_block import Table, book, calibration, dense, estimates
+from .entstehung_difference import difference
 from .entstehung_io import LAYER
 from .entstehung_stats import FRACTIONS
 from .entstehung_prefix import MODES, layer_step, positions, prefix
@@ -100,6 +101,17 @@ def measure_doc(model, ad, arm, masks, tokens, vocab, table, med, means, groups,
             mass[account] = book(logits[0], ids, lists)
         return logits
 
+    clean_q, clean_k = y.unbind(-3)
+
+    def score_sides(name, block):
+        # Share the modified prefix, donor position and eligibility across all
+        # three measurements. On the untouched side retain the clean dense A2
+        # contribution. Document.replace always adds the original sparse part.
+        score(name, block)
+        q, k = block.unbind(-3)
+        values["q_" + name] = ref.replace(torch.stack((q, clean_k), dim=-3))[0]
+        values["k_" + name] = ref.replace(torch.stack((clean_q, k), dim=-3))[0]
+
     if check:
         torch.testing.assert_close(y, dense(arm, masks, ref.x))
     actual = score("all", y)
@@ -121,16 +133,16 @@ def measure_doc(model, ad, arm, masks, tokens, vocab, table, med, means, groups,
         del replay
     del actual
     fitted, eligible = table.lookup(tokens, y)
-    score("table", fitted)
+    score_sides("table", fitted)
     for key, value in calibration(y, table, eligible, other):
-        score(key, value)
+        score_sides(key, value)
     score("zero", torch.zeros_like(y))
     score("median", med)
     for mode in MODES[1:]:
-        score(mode, dense(arm, masks, prefix(model, tokens, mode, layer=layer)))
+        score_sides(mode, dense(arm, masks, prefix(model, tokens, mode, layer=layer)))
     for key, heads in groups.items():
         changed = prefix(model, tokens, selected=heads, means=means, layer=layer)
-        score(key, dense(arm, masks, changed))
+        score_sides(key, dense(arm, masks, changed))
     metrics = torch.stack(list(values.values())).cpu().numpy()
     if not np.isfinite(metrics).all():
         raise ValueError("Nonfinite A2 divergence")
@@ -152,20 +164,37 @@ def transfers(data):
     return rows
 
 
+def _metric(data, groups, j, side=""):
+    """Use the same intact A2 for S and a separate dose-response curve per side."""
+    intact = data["all"][:, j]
+    doses = [f"{kind}_{i}" for kind in ("eligible", "full") for i in range(1, len(FRACTIONS))]
+    damage = {name: data[side + name][:, j] - intact for name in ("table", *doses, *MODES[1:], *groups)}
+    damage["all"] = np.zeros_like(intact)
+    row = estimates(damage, (*MODES, *groups))
+    row["intact"] = intact.mean()
+    if not side:
+        row.update(zero_damage=(data["zero"][:, j] - intact).mean(),
+                   median_damage=(data["median"][:, j] - intact).mean())
+
+    cases = row["context"]["cases"]
+    for name, prefix, output in (("induction", "control_", "comparison"),
+                                 ("previous", "previous_control_", "previous_comparison")):
+        if name in groups:
+            controls = [cases[k]["f"]["value"] for k in groups if k.startswith(prefix)]
+            observed = cases[name]["f"]["value"]
+            if controls and observed is not None and None not in controls:
+                row[output] = dict(controls_median=np.median(controls),
+                                   n_controls_ge=sum(x >= observed for x in controls))
+    if "previous" in groups and "induction" in groups:
+        curve = np.column_stack([damage["all"]] + [damage[f"full_{i}"] for i in range(1, len(FRACTIONS))])
+        row["previous_minus_induction"] = difference(curve, damage["previous"], damage["induction"])
+    return row
+
+
 def summarize_seed(data, groups):
     result = dict(phantoms=transfers(data), coverage=data["coverage"].mean(), groups=groups)
+    result["sides"] = {s: {key: _metric(data, groups, j, s + "_") for j, key in enumerate(METRICS)}
+                       for s in ("q", "k")}
     for j, key in enumerate(METRICS):
-        damage = {name: values[:, j] - data["all"][:, j] for name, values in data.items()
-                  if not name.startswith("accounts_") and name != "coverage"}
-        row = estimates(damage, (*MODES, *groups))
-        row.update(intact=data["all"][:, j].mean(), zero_damage=damage["zero"].mean(),
-                   median_damage=damage["median"].mean())
-        if groups:
-            cases = row["context"]["cases"]
-            controls = [cases[k]["f"]["value"] for k in groups if k.startswith("control_")]
-            observed = cases["induction"]["f"]["value"]
-            if observed is not None and None not in controls:
-                row["comparison"] = dict(controls_median=np.median(controls),
-                                         n_controls_ge=sum(x >= observed for x in controls))
-        result[key] = row
+        result[key] = _metric(data, groups, j)
     return result

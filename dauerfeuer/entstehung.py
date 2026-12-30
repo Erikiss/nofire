@@ -22,7 +22,9 @@ from .entropie import CONFIG
 from .entstehung_block import dense, donors
 from .entstehung_gpu import METRICS, fit_reference, measure_doc, summarize_seed
 from .entstehung_io import CHECKS, LAYER, destination, documents, ledger, load, snapshot
-from .entstehung_prefix import controls, prefix
+from .entstehung_groups import head_sets
+from .entstehung_prefix import prefix
+from .entstehung_previous import prediction, verified
 from .entstehung_stats import decide
 from .entstehung_timing import selection, series, timing
 from .gegenereignis_tokens import Vocab, WINDOW_SHA
@@ -83,17 +85,22 @@ def load_arm(paths, seed, cfg, model, ad, docs):
 
 
 def run_seed(chain, key, model, ad, arm, masks, docs, fit, vocab, groups, meta):
-    stamp = dict(key=key, **meta, masks={s: sha256(m.cpu().numpy().tobytes()).hexdigest()
-                                         for s, m in masks.items()})
+    stamp = dict(key=key, **meta,
+                 groups_sha256=sha256(json.dumps(groups, sort_keys=True).encode()).hexdigest(),
+                 masks={s: sha256(m.cpu().numpy().tobytes()).hexdigest() for s, m in masks.items()})
     previous = [r for r in chain.get("seed") if r["key"] == key]
     if previous and previous != [stamp]:
         raise ValueError(f"Changed seed inputs at {key}")
     if not previous:
         chain.append("seed", **stamp)
     saved = {r["doc"]: r["sha256"] for r in chain.get("document") if r["key"] == key}
+    start = time.monotonic()
     if len(saved) != len(docs):
         table, med, means = fit_reference(model, arm, masks, fit)
         outputs = torch.cat([dense(arm, masks, prefix(model, t)) for t in docs.split(1)])
+        if docs.is_cuda:
+            torch.cuda.synchronize(docs.device)
+    ready = time.monotonic()
     rows = []
     for i, ids in enumerate(docs.split(1)):
         path = chain.dest / key / f"{i:03d}.npz"
@@ -109,21 +116,24 @@ def run_seed(chain, key, model, ad, arm, masks, docs, fit, vocab, groups, meta):
         chain.append("document", key=key, doc=i, sha256=sha256_file(path))
         rows.append(row)
         if i % 10 == 0:
-            print(key, i, flush=True)
+            print(key, i, "document phase (s)", round(time.monotonic()-ready, 1), flush=True)
     data = {name: np.stack([row[name] for row in rows]) for name in rows[0]}
+    evaluated = time.monotonic()
     result = summarize_seed(data, groups)
+    result["runtime"] = dict(reused_documents=len(saved), reference_seconds=ready-start,
+                             document_seconds=evaluated-ready, statistics_seconds=time.monotonic()-evaluated)
     result["n_dense"] = [int(masks[s].sum()) for s in ("q", "k")]
     return data, result
 
 
 def head_groups(step, row, width):
-    """Keep the original selection and its 20 controls for V14.
+    """Match each selection by layer, with twenty controls for each.
 
     At the final checkpoint also report sensitivity to a preceding BOS in
     the random-token probe. This extra group never enters decide().
     """
-    groups = controls(row["heads"], width)
-    if step == 143000 and groups:
+    groups = head_sets(row["heads"], verified(step, row), width, draws=20)
+    if step == 143000 and "induction" in groups:
         path = CHECKS / "bos.json"
         record, = Ledger(CHECKS).get("bos_sensitivity")
         if sha256_file(path) != record["sha256"]:
@@ -162,10 +172,11 @@ def checkpoint(chain, out, models, step, row, docs, fit, vocab):
     verdict = e1.evaluate(paths, cfg.seeds, kl("zero"), intact_kl=kl("all"))
     if verdict["n_dense"] is None:
         verdict["n_dense"] = [s["n_dense"] for s in seeds]
-    result = dict(seeds=seeds, E1=verdict, heads=row["heads"], uniform=row["uniform"])
+    result = dict(seeds=seeds, E1=verdict, heads=row["heads"], uniform=row["uniform"],
+                  previous=verified(step, row), has_induction_before_layer10="induction" in groups)
     if step == 143000:
         table = [s["KA"]["token"]["cases"]["table"]["f"] for s in seeds]
-        ablated = [s["KA"]["context"]["cases"]["induction"]["f"] for s in seeds] if groups else None
+        ablated = [s["KA"]["context"]["cases"]["induction"]["f"] for s in seeds] if "induction" in groups else None
         result["final"] = decide(table, ablated)
     return result
 
@@ -174,6 +185,7 @@ def run(out, data_root, models, chain):
     from transformers import AutoTokenizer, __version__
 
     start = time.monotonic()
+    prediction(chain)
     rows = series(CHECKS)
     plan = selection(rows)
     docs, fit = inputs(data_root)
@@ -198,8 +210,10 @@ def run(out, data_root, models, chain):
         if not all(paths.weights(s, "A2").exists() for s in cfg.seeds):
             missing.append(step)
             continue
+        begin = time.monotonic()
         with precision.measurement_mode():
             result = checkpoint(chain, out, models, step, rows[step], docs, fit, vocab)
+        result["seconds"] = time.monotonic() - begin
         results[step] = result
         write_json(chain.dest / f"step{step}.json", result)
         gc.collect()

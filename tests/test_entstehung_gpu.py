@@ -1,6 +1,7 @@
 """GPU kernels exercised on an offline CPU fixture, including the normal suffix."""
 
 import numpy as np
+import pytest
 import torch
 
 from dauerfeuer import measure
@@ -8,6 +9,7 @@ from dauerfeuer.adapters import make_adapter
 from dauerfeuer.entstehung_block import dense, donors
 from dauerfeuer.entstehung_gpu import Document, fit_reference, measure_doc, median, summarize_seed
 from dauerfeuer.entstehung_prefix import prefix
+from dauerfeuer.entstehung_stats import FRACTIONS, mix
 from dauerfeuer.entstehung_timing import selection, timing
 from dauerfeuer.gegenereignis_tokens import Vocab
 from dauerfeuer.neurons import FoldedQK, FoldedSide
@@ -33,7 +35,7 @@ def test_timing_uses_e1_and_guards_against_artifacts():
     assert timing(plan, e1)["reason"] == "dense_at_initialization"
 
 
-def test_restart_from_clean_residual_and_phantom_accounts():
+def _example():
     from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
 
     torch.manual_seed(1314)
@@ -52,6 +54,11 @@ def test_restart_from_clean_residual_and_phantom_accounts():
     vocab.pieces[5] = b"aa"
     vocab = Vocab(vocab.pieces)
     table, med, means = fit_reference(model, arm, masks, torch.randint(0, 5, (12, 16)), layer=2)
+    return model, ad, arm, masks, docs, vocab, table, med, means
+
+
+def test_restart_from_clean_residual_and_phantom_accounts():
+    model, ad, arm, masks, docs, vocab, table, med, means = _example()
     outputs = dense(arm, masks, prefix(model, docs, layer=2))
     ids = docs[:1]
     ref = Document(model, ad, ids, arm, masks)
@@ -78,16 +85,85 @@ def test_restart_from_clean_residual_and_phantom_accounts():
     torch.testing.assert_close(median(outputs), torch.quantile(outputs.flatten(0, 1), .5, dim=0))
 
 
+def test_side_replacements_match_full_interventions_and_reuse_prefix():
+    from unittest.mock import patch
+
+    model, ad, arm, masks, docs, vocab, table, med, means = _example()
+    docs[0, 1] = 5  # absent from the fit sample
+    outputs = dense(arm, masks, prefix(model, docs, layer=2))
+    ids, y, other = docs[:1], outputs[:1], donors(outputs, 0)
+    groups = {"induction": {1: [1]}, "previous": {0: [0]},
+              "control_00": {1: [0]}, "previous_control_00": {0: [1]}}
+    with patch("dauerfeuer.entstehung_gpu.prefix", wraps=prefix) as traced:
+        raw = measure_doc(model, ad, arm, masks, ids, vocab, table, med, means, groups, y, other, check=True)
+    assert traced.call_count == 3 + len(groups)
+    assert {k for k in raw if "accounts_" in k} == {f"accounts_{k}" for k in ("all", "mean", "median", "zero")}
+    ref = measure.native_pass(model, ad, ids)
+    fitted, eligible = table.lookup(ids, y)
+    assert eligible.any() and not eligible.all()
+    i = FRACTIONS.index(.5)
+    dose = mix(y, table.mu, other, .5)
+    cases = {"table": fitted, f"full_{i}": dose, f"eligible_{i}": torch.where(eligible, dose, y)}
+    for name, heads in groups.items():
+        cases[name] = dense(arm, masks, prefix(model, ids, selected=heads, means=means, layer=2))
+    for mode in ("no_zero", "zero_self", "self"):
+        cases[mode] = dense(arm, masks, prefix(model, ids, mode, layer=2))
+    for name, block in cases.items():
+        for s, changed in zip(("q", "k"), block.unbind(-3)):
+            # Independent full pass, leaving the opposite side entirely unsplit.
+            kwargs = {s + "_mask": ~masks[s], s + "_add": changed}
+            att = arm.attend(ad, ref["x"], **kwargs)
+            ka = measure.pattern_kl64(ref["logp"], att["logp"]).mean()
+            logits = measure.logits_with(model, ad, ids, lambda x: arm.attend(ad, x, **kwargs)["out"])
+            kn = measure.kl_from_logits(ref["logits"], logits).mean()
+            np.testing.assert_allclose(raw[s + "_" + name], [ka.item(), kn.item()], atol=1e-9, rtol=1e-5)
+
+
+def test_per_side_calibrations_previous_controls_and_no_induction():
+    # Distinct full and eligibility-restricted response scales on each side.
+    intact = np.full((5, 2), .25)
+    data = dict(all=intact, zero=intact, median=intact, coverage=np.ones(5))
+    for name in ("all", "mean", "median", "zero"):
+        data["accounts_" + name] = np.full((5, 4), .25)
+    groups = dict(previous={0: [1]}, previous_control_00={0: [0]}, induction={1: [1]}, control_00={1: [0]})
+    for tag, scale in (("", 1.), ("q_", 2.), ("k_", 4.)):
+        for i, fraction in enumerate(FRACTIONS[1:], 1):
+            data[tag + f"full_{i}"] = intact + fraction * scale
+            data[tag + f"eligible_{i}"] = intact + fraction * scale / 2
+        for name, value in dict(table=.2, self=.1, zero_self=.2, no_zero=.3, previous=.4, induction=.3,
+                                previous_control_00=.05, control_00=.7).items():
+            data[tag + name] = intact + value
+    row = summarize_seed(data, groups)
+    for result, scale in ((row, 1.), (row["sides"]["q"], 2.), (row["sides"]["k"], 4.)):
+        for metric in ("KA", "KN"):
+            m = result[metric]
+            assert m["token"]["cases"]["table"]["f"]["value"] == pytest.approx(.4 / scale)
+            assert m["context"]["cases"]["previous"]["f"]["value"] == pytest.approx(.4 / scale)
+            assert m["context"]["cases"]["all"]["S"]["value"] == 0.
+            assert m["comparison"]["n_controls_ge"] == 1
+            assert m["previous_comparison"]["n_controls_ge"] == 0
+            for key in ("value", "lo", "hi"):
+                assert m["previous_minus_induction"][key] == pytest.approx(.1 / scale)
+    fallback = summarize_seed(data, {k: v for k, v in groups.items() if k.startswith("previous")})
+    for result in (fallback, *fallback["sides"].values()):
+        for metric in ("KA", "KN"):
+            assert "previous_comparison" in result[metric]
+            assert "comparison" not in result[metric]
+            assert "previous_minus_induction" not in result[metric]
+
+
 def test_configs_and_separate_ledger(tmp_path):
     from dauerfeuer.entstehung import config, head_groups
     from dauerfeuer.entstehung_io import CHECKS, PLAN, destination, ledger
     from dauerfeuer.entstehung_timing import series
 
     rows = series(CHECKS)
-    assert head_groups(512, rows[512], 16) == {}
-    assert len(head_groups(1000, rows[1000], 16)) == 21
+    fallback = head_groups(512, rows[512], 16)
+    assert len(fallback) == 21 and "induction" not in fallback
+    assert all(sum(map(len, group.values())) == 4 for group in fallback.values())
+    assert len(head_groups(1000, rows[1000], 16)) == 42
     groups = head_groups(143000, rows[143000], 16)
-    assert len(groups) == 22
+    assert len(groups) == 43
     assert groups["induction"][9] == [0] and groups["induction_bos"][9] == [0, 6]
     for name, group in groups.items():
         assert sum(map(len, group.values())) == (7 if name == "induction_bos" else 6)
@@ -104,7 +180,6 @@ def test_configs_and_separate_ledger(tmp_path):
 
 
 def test_resume_and_integrity_on_cpu(tmp_path):
-    import pytest
     from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
     from dauerfeuer.entstehung import run_seed
     from dauerfeuer.entstehung_io import destination, ledger
@@ -130,10 +205,14 @@ def test_resume_and_integrity_on_cpu(tmp_path):
     assert stats["KA"]["token"]["cases"]["table"]["f"]["value"] is None
     assert np.array_equal(raw["zero"], raw["all"])
     previous = ledger(dest).head
-    again, _ = run_seed(ledger(dest), *args)
+    again, reused = run_seed(ledger(dest), *args)
+    assert stats["runtime"]["reused_documents"] == 0
+    assert reused["runtime"]["reused_documents"] == 2
     assert ledger(dest).head == previous
     for k in raw:
         np.testing.assert_array_equal(again[k], raw[k])
+    with pytest.raises(ValueError, match="Changed seed inputs"):
+        run_seed(ledger(dest), *args[:-2], {"previous": {0: [1]}}, args[-1])
     (dest / args[0] / "001.npz").write_bytes(b"changed")
     with pytest.raises(ValueError, match="Changed document"):
         run_seed(ledger(dest), *args)
