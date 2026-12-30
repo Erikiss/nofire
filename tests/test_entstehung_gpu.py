@@ -216,3 +216,21 @@ def test_resume_and_integrity_on_cpu(tmp_path):
     (dest / args[0] / "001.npz").write_bytes(b"changed")
     with pytest.raises(ValueError, match="Changed document"):
         run_seed(ledger(dest), *args)
+
+
+def test_gpu_resume_binds_selection_and_ignores_only_subsequent_results(tmp_path):
+    from dauerfeuer.communities_io import Ledger
+    from dauerfeuer.entstehung import selection_digest
+    from dauerfeuer.entstehung_io import CHECKS
+
+    src = Ledger(CHECKS)
+    chain = Ledger(tmp_path)
+    for entry in src.entries:
+        chain.append(entry["event"], **entry["data"])
+        if entry["event"] == "previous":
+            last = chain.head
+    assert selection_digest(chain) == last
+    chain.append("heads_summary", sha256="unused")
+    assert selection_digest(chain) == last
+    chain.append("previous", step=1000, sha256="modified")
+    assert selection_digest(chain) != last

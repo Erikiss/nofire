@@ -60,7 +60,7 @@ Intervalle und Grenzen der Eichung. Die Ausgabeentropie sinkt von 10,63 auf 2,05
 Nat. Die mittlere Masse auf der tatsächlichen ID wächst bis auf 46,85 %, die
 anderen Präfixe erhalten am Ende 1,08 %, die Zwillinge 0,027 % und der Rest 52,04 %.
 
-## Zwei getrennte Entscheidungen
+## Was V13 und V14 entscheidet
 
 Die ersten beiden Einträge im [Laufbuch](../checks/entstehung/ledger.jsonl) stehen seit
 Commit `01dac02` fest. Der Zeitteil bezieht sich auf den letzten Checkpoint ohne
@@ -137,6 +137,65 @@ mit dem vollen Logit durch dessen Varianz. Wir mitteln `static_share_mm` über H
 Die Dateien enthalten auch die beiden gemischten Terme und den Rest. Ein solcher
 Kovarianzanteil kann negativ sein. Er misst keine ReLU-Feuerrate.
 
+## Was V15 prüft
+
+**V15, Claude.** Bei Schritt 1 000 und bei Schritt 143 000 ist der fremde
+Anteil nach Mittelung der Vorgänger-Köpfe größer als nach Mittelung der
+Kopierköpfe. Vor der Messung wurde die Vorhersage in Commit `7ada973`
+an das Laufbuch angehängt. Entscheidend ist die native KA für Query und Key
+zusammen auf denselben 64 Dokumenten wie in der Zeitreihe.
+
+Für jedes Bootstrap-Muster eichen wir beide Schäden auf denselben gezogenen
+Dokumenten und bilden dann die Differenz **Vorgänger minus Kopierköpfe**.
+An beiden Schritten muss das ganze 95-%-Intervall über null liegen. Liegt
+es an einem Schritt vollständig darunter, ist V15 widerlegt. Berührt es die
+Null oder schließt sie ein, bleibt der betreffende Vergleich offen.
+Die einzelnen Seiten und die A2-Messungen ergänzen diesen Vergleich beschreibend.
+
+## Welche Köpfe werden gemittelt?
+
+Der fünfte Fall mittelt die Kopierköpfe, der sechste die Vorgänger-Köpfe.
+[Olsson u. a. (2022), S. 26–27 und 59](https://arxiv.org/pdf/2209.11895)
+beschreiben einen einfachen Mechanismus. Ein früher Kopf liest an B das
+vorangehende A und schreibt Information über A in den Residualstrom bei B.
+Ein späterer Kopierkopf kann diese Information für seinen Key bei B verwenden.
+Wenn A erneut auftritt, kann er dadurch das frühere B finden. Die Autoren
+beschreiben auch andere Mechanismen.
+
+Für die Vorgänger-Köpfe messen wir je Head das mittlere Gewicht von Query
+t auf Key t−1 für alle t von 1 bis 511 in denselben zehn Zufallsfolgen.
+Olsson u. a. verwenden für dieses Maß Text aus der Trainingsverteilung.
+Wir schließen alle erkannten Kopierköpfe aus und wählen in den Schichten 0
+bis 9 gemeinsam die höchsten Werte. Ihre Zahl entspricht der Zahl der
+Kopierköpfe in diesen Schichten. Gibt es dort keinen, wählen wir vier und
+der Vergleich entfällt. Bei 0 und 512 gilt diese Ausnahme. Bei Schritt 0
+hat selbst der Erstplatzierte nur 1,25 % Vorgängergewicht. Eine Rangliste
+allein belegt daher keine spezialisierte Funktion.
+
+**Alle Kopierköpfe der beiden Messpunkte.** In jedem Paar steht die Schicht
+vor dem Schrägstrich und der Head danach. Beide beginnen bei 0. Für die
+Eingabe von Schicht 10 zählt nur die mittlere Spalte.
+
+| Schritt | Vor Schicht 10, im Eingriff | Ab Schicht 10, nur erfasst |
+|---|---|---|
+| 1 000 | 7/1, 7/7, 8/3, 8/6, 8/7, 8/9, 9/0, 9/6 | 10/0, 10/3, 10/9, 11/1, 11/14 |
+| 143 000 | 6/3, 7/1, 8/6, 8/7, 8/9, 9/0 | 10/0, 10/3, 10/4, 10/9, 11/1, 11/2, 11/6, 11/14, 12/0, 14/0, 15/5, 15/8, 16/1, 16/3, 16/4, 16/5, 16/7, 17/9, 17/10, 18/0, 18/8, 18/12, 18/14, 19/4, 19/15, 20/7 |
+
+**Ausgewählte Vorgänger-Köpfe** in absteigender Reihenfolge mit ihrem
+mittleren Gewicht auf dem direkten Vorgänger.
+
+| Schritt | Schicht/Head und Gewicht |
+|---|---|
+| [1 000](../checks/entstehung/previous_1000.json) | 5/2 (96,3 %), 4/9 (79,2 %), 5/9 (40,5 %), 3/1 (39,3 %), 5/8 (32,7 %), 4/0 (27,5 %), 5/5 (25,2 %), 5/12 (25,1 %) |
+| [143 000](../checks/entstehung/previous_143000.json) | 5/2 (93,3 %), 9/5 (73,9 %), 3/1 (65,3 %), 4/9 (64,1 %), 5/9 (55,7 %), 7/2 (52,2 %) |
+
+Bei 1 000 liegen alle ausgewählten Vorgänger-Köpfe vor allen Kopierköpfen.
+Am Ende liegt einer davon in Schicht 9. Er kann die Eingabe von Schicht 10
+verändern, aber keinem der sechs gemittelten Kopierköpfe mehr zuarbeiten.
+Auch die früheren Köpfe können Schicht 10 über andere Wege beeinflussen.
+Die beiden Eingriffe prüfen deshalb die Wirkung der Gruppen. Ob ein bestimmter
+Kopierkopf genau diese Vorgängerinformation verwendet, bleibt offen.
+
 ## Wie der Schaden einen Maßstab bekommt
 
 An jeder Position bilden beide Seiten über alle Heads gemeinsam einen Vektor y vor
@@ -174,10 +233,14 @@ Deshalb lesen wir f an der gemessenen Kurve durch lineare Interpolation ab.
   Sichtbar bleiben alle kausalen Keys, alle außer Position 0, nur Position 0 und die
   eigene Stelle oder nur die eigene Stelle. Query 0 sieht stets sich selbst. Alle
   Tokens gehen in diese Eingriffe und die zweite Eichkurve ein.
-- **Köpfe.** Auf der GPU ersetzen wir zusätzlich in einem eigenen Durchgang die
-  Wertmischungen der Kopierköpfe vor der Ausgangsprojektion durch ihre Mittelwerte.
-  Zwanzig Kontrollziehungen ersetzen in jeder betroffenen Schicht gleich viele andere
-  Heads. Nur die dichten Neuronen lesen den veränderten Zustand. Die übrigen Q/K-Beiträge,
+- **Köpfe.** Wir ersetzen in getrennten Durchgängen die Wertmischungen der
+  Kopierköpfe oder der Vorgänger-Köpfe vor der Ausgangsprojektion durch ihre
+  jeweiligen Mittelwerte. In jeder betroffenen Schicht ziehen wir genauso viele
+  andere Heads unter Ausschluss beider Zielgruppen. Auf der CPU gibt es je
+  zehn Ziehungen, auf der GPU je zwanzig. Für die getrennte Messung tauschen
+  wir nur Q oder nur K aus und eichen den Schaden auf derselben Seite. Die
+  Gegenseite bleibt intakt. Bei A2 lesen nur die dichten Neuronen den veränderten
+  Zustand. Die übrigen Q/K-Beiträge,
   die Values, der parallele MLP und der Residualstrom bleiben bis zum Austausch normal.
   Danach läuft das Netz mit dem neuen Attention-Ausgang weiter. Jede zusätzliche
   Störung zählt hier als fremd. Das erschwert eine Bestätigung von V14.
@@ -190,7 +253,7 @@ als solche markiert und auf 0 oder 1 begrenzt. Fehlt ein positiver Endkontrast i
 Ziehung, bleibt das Intervall offen. Nur ein vollständig auf der geforderten Seite
 liegendes Intervall in jedem Seed bestätigt den Endmodellteil. Ein vollständig
 entgegengesetztes Intervall in einem Seed widerlegt ihn. Sonst bleibt er offen.
-Alle übrigen Fälle und KN sind beschreibend.
+Für V13 und V14 bleiben alle übrigen Fälle und KN beschreibend.
 
 **Probe mit bekannter Antwort.** Der [ReLU-Test](../tests/test_entstehung_stats.py)
 kombiniert lokale und unabhängige Kontextmerkmale mit bekannter Varianzaufteilung.

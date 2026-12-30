@@ -181,6 +181,16 @@ def checkpoint(chain, out, models, step, row, docs, fit, vocab):
     return result
 
 
+def selection_digest(cpu):
+    """Bind every GPU input through the last head selection.
+
+    Native effects appended after selection are not GPU inputs. Appending their
+    results must not invalidate previously verified GPU document files.
+    """
+    end = max(i for i, entry in enumerate(cpu.entries) if entry["event"] == "previous")
+    return cpu.head if end + 1 == len(cpu.entries) else cpu.entries[end + 1]["previous"]
+
+
 def run(out, data_root, models, chain):
     from transformers import AutoTokenizer, __version__
 
@@ -191,7 +201,7 @@ def run(out, data_root, models, chain):
     docs, fit = inputs(data_root)
     main, _ = snapshot("main", models)
     spec = dict(window=WINDOW_SHA, stream=read_json(HEADS)["pool_sha256"]["stream_val"],
-                tokenizer=sha256_file(main / "tokenizer.json"), cpu=sha256_file(CHECKS / "ledger.jsonl"),
+                tokenizer=sha256_file(main / "tokenizer.json"), cpu=selection_digest(Ledger(CHECKS)),
                 torch=str(torch.__version__), transformers=__version__, numpy=np.__version__,
                 code={p.name: sha256_file(p) for p in Path(__file__).parent.glob("entstehung*.py")})
     if spec["tokenizer"] != Ledger(CHECKS).get("native_plan")[0]["tokenizer"]:
