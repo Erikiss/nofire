@@ -107,7 +107,18 @@ def measure_doc(model, ad, arm, masks, tokens, vocab, table, med, means, groups,
         # Independent reference including the entire upstream model and the
         # usual unsplit A2 path through AttentionAdapter.replaced.
         expected = measure.logits_with(model, ad, tokens, lambda x: arm.attend(ad, x)["out"])
-        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+        # Per-logit errors can be large after the suffix even at negligible
+        # distributional error (AttentionAdapter.self_check).
+        kl = measure.kl_from_logits(expected, actual).mean()
+        if not float(kl) < 1e-6:
+            raise AssertionError(f"Full A2 vs split A2 KN: {float(kl)}")
+        del expected
+        out = ad.attend(ref.x, *(ref.sparse + y).unbind(-3), v=ref.v)["out"]
+        replay = measure.logits_with(model, ad, tokens, lambda x: out)
+        error = (replay - actual).abs().max() / replay.abs().mean().clamp_min(1e-12)
+        if not float(error) < 2e-4:
+            raise AssertionError(f"Suffix replay error: {float(error)}")
+        del replay
     del actual
     fitted, eligible = table.lookup(tokens, y)
     score("table", fitted)

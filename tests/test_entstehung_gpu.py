@@ -19,6 +19,8 @@ def test_timing_uses_e1_and_guards_against_artifacts():
     plan = selection(rows)
     assert plan["train"] == [0, 512, 1000, 2000]
     e1 = {0: dict(n_dense=[[0, 0]]), 512: dict(state="erfüllt")}
+    assert timing(plan, e1)["reason"] == "incomplete_window"
+    e1.update({1000: {}, 2000: {}})
     assert timing(plan, e1)["V14"] == "bestätigt"
     e1[512]["state"] = "widerlegt"
     assert timing(plan, e1)["V13"] == "bestätigt"

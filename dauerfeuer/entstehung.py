@@ -16,6 +16,7 @@ import torch
 from . import entstehung_e1 as e1
 from . import evaluate, precision
 from .adapters import make_adapter
+from .communities_io import Ledger
 from .config import load_config
 from .entropie import CONFIG
 from .entstehung_block import dense, donors
@@ -157,6 +158,8 @@ def run(out, data_root, models, chain):
                 tokenizer=sha256_file(main / "tokenizer.json"), cpu=sha256_file(CHECKS / "ledger.jsonl"),
                 torch=str(torch.__version__), transformers=__version__, numpy=np.__version__,
                 code={p.name: sha256_file(p) for p in Path(__file__).parent.glob("entstehung*.py")})
+    if spec["tokenizer"] != Ledger(CHECKS).get("native_plan")[0]["tokenizer"]:
+        raise ValueError("Expected the same tokenizer as the CPU measurement")
     if chain.get("gpu") and chain.get("gpu") != [spec]:
         raise ValueError("GPU inputs changed")
     if not chain.get("gpu"):
@@ -177,7 +180,8 @@ def run(out, data_root, models, chain):
         write_json(chain.dest / f"step{step}.json", result)
         gc.collect()
         torch.cuda.empty_cache()
-    summary = dict(selection=plan, missing=missing, steps=results,
+    required = set(missing) & {143000, *plan["train"]}
+    summary = dict(selection=plan, missing=missing, complete=not required, steps=results,
                    timing=timing(plan, {s: r["E1"] for s, r in results.items()}),
                    final=results.get(143000, {}).get("final"), seconds=time.monotonic()-start,
                    peak_gpu_bytes=torch.cuda.max_memory_allocated())
@@ -185,7 +189,6 @@ def run(out, data_root, models, chain):
     write_json(path, summary)
     chain.append("summary", sha256=sha256_file(path), missing=missing)
     print(path, summary["timing"], summary["final"], "missing", missing)
-    required = set(missing) & {143000, *plan["train"]}
     if required:
         raise FileNotFoundError(f"Missing required A2 runs: {sorted(required)}. Rerun after training.")
 

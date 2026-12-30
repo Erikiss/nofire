@@ -59,6 +59,8 @@ def timing(plan, e1):
         return result("no_unique_transition")
     if plan["skipped"] or plan["window"][0] == 0:
         return result("no_evaluable_window")
+    if not all(s in e1 for s in plan["window"]):
+        return result("incomplete_window")
     last = plan["window"][0]
     state = e1.get(last, {}).get("state")
     if state == "erfüllt":
