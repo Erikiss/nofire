@@ -17,18 +17,38 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="${OUT:-$HOME/df_out_c}"
 DATA="${DATA:-$HOME/df_out/data}"
-PY="${PY:-python}"
+PY="${PY:-$(command -v python || command -v python3)}"
 RESULT="${RESULT:-$HOME/entstehung_ergebnis.tar.gz}"
 LOGS="$OUT/explorativ/entstehung/logs"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH="$PWD" CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 say() { echo "[$(date +%H:%M:%S)] $*"; }
 stop() { say "ABBRUCH: $*"; exit 1; }
-trap 'kill $(jobs -p) 2>/dev/null || true' EXIT  # kein Training läuft nach einem Abbruch unbemerkt weiter
+cleanup() {  # kein Training läuft nach einem Abbruch unbemerkt weiter
+  local pid
+  for pid in $(jobs -p); do pkill -TERM -P "$pid" 2>/dev/null || true; kill "$pid" 2>/dev/null || true; done
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 # 1. Vorprüfung ------------------------------------------------------------------------------------------
 GPUS=$(nvidia-smi -L 2>/dev/null | grep -c '^GPU' || true)
 [ "$GPUS" -ge 1 ] || stop "keine GPU gefunden"
+"$PY" - <<'PYTHON' || stop "$PY ist nicht die Umgebung des Hauptrasters. Umgebung aktivieren oder PY=/pfad/zu/python setzen."
+import importlib, sys
+missing = []
+for name in ("torch", "transformers", "huggingface_hub", "safetensors", "scipy", "pandas", "yaml", "zstandard", "datasets"):
+    try:
+        importlib.import_module(name)
+    except ImportError as error:
+        missing.append(f"{name} ({error})")
+if missing:
+    sys.exit("Es fehlen: " + ", ".join(missing))
+import torch
+if not torch.cuda.is_available():
+    sys.exit(f"PyTorch {torch.__version__} sieht keine GPU")
+print("Python", sys.version.split()[0], "| PyTorch", torch.__version__, "|", torch.cuda.get_device_name(0), flush=True)
+PYTHON
 for seed in 0 1 2; do
   [ -s "$OUT/runs/pythia410m_core/seed$seed/arms/A2/weights.safetensors" ] ||
     stop "A2-Gewichte des Hauptrasters fehlen (seed$seed) unter $OUT. Sicherung entpacken oder OUT setzen."

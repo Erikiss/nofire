@@ -33,7 +33,9 @@ und trainiert daneben Schritt 0. Bildet A2 dort dichte Neuronen aus, bleibt der 
 nach der festgelegten Regel offen, und die Trainings an 512, 1 000 und 2 000 entfallen.
 Sonst laufen sie gleich mit. Derselbe Befehl setzt einen abgebrochenen Lauf fort. Am Ende
 liegt das Ergebnis in `~/entstehung_ergebnis.tar.gz`. Der Ablauf ist mit Attrappen
-getestet, nicht auf einer GPU.
+getestet. Training, Auswertung und die neue Messung liefen außerdem an einem kleinen
+untrainierten Netz ohne starke Links auf der CPU vollständig durch. Auf einer GPU lief
+das Skript noch nicht.
 
 ## Welche Läufe gebraucht werden
 
