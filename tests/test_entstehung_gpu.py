@@ -7,7 +7,8 @@ import torch
 from dauerfeuer import measure
 from dauerfeuer.adapters import make_adapter
 from dauerfeuer.entstehung_block import dense, donors
-from dauerfeuer.entstehung_gpu import Document, fit_reference, measure_doc, median, summarize_seed
+from dauerfeuer.entstehung_gpu import (KN_CASES, Document, fit_reference, measure_doc, median,
+                                       summarize_seed)
 from dauerfeuer.entstehung_prefix import prefix
 from dauerfeuer.entstehung_stats import FRACTIONS, mix
 from dauerfeuer.entstehung_timing import selection, timing
@@ -33,6 +34,16 @@ def test_timing_uses_e1_and_guards_against_artifacts():
     assert selection(rows)["skipped"] == []
     e1[0]["n_dense"] = [[1, 0]]
     assert timing(plan, e1)["reason"] == "dense_at_initialization"
+
+
+def test_requested_steps_can_be_restricted_but_not_extended():
+    from dauerfeuer.entstehung import requested
+
+    plan = dict(train=[0, 512, 1000, 2000])
+    assert requested(plan) == [0, 512, 1000, 2000, 4000, 16000, 64000, 143000]
+    assert requested(plan, [143000, 0]) == [0, 143000]
+    with pytest.raises(ValueError, match="3000"):
+        requested(plan, [3000, 143000])
 
 
 def _example():
@@ -69,6 +80,12 @@ def test_restart_from_clean_residual_and_phantom_accounts():
         gold = measure.logits_with(model, ad, ids, lambda x: att["out"])
         torch.testing.assert_close(logits, gold, atol=1e-6, rtol=0)
         assert torch.allclose(actual[1], measure.kl_from_logits(ref.logits, gold).mean())
+        # Without KN the attention damage is the same number, and the suffix is not run at all.
+        short, nothing = ref.replace(y, kn=False)
+        assert nothing is None and torch.isnan(short[1])
+        torch.testing.assert_close(short[[0, 2, 3]], actual[[0, 2, 3]], atol=0, rtol=0)
+        torch.testing.assert_close(actual[2:], measure.pattern_kl64(ref.native_logp, att["logp"]).mean((0, 2)))
+        torch.testing.assert_close(actual[0], actual[2:].mean())
         if mode == "all":
             base = measure.logits_with(model, ad, ids, lambda x: arm.attend(ad, x)["out"])
             torch.testing.assert_close(logits, base)
@@ -80,7 +97,8 @@ def test_restart_from_clean_residual_and_phantom_accounts():
     for entry in row["phantoms"].values():
         assert np.isclose(entry["cpza"].sum(), 1)
         assert np.isclose(entry["excess_pza"].sum(), 0)
-    assert row["KN"]["context"]["cases"]["all"]["S"]["value"] == 0
+    assert row["KN"]["S"]["all"]["value"] == 0
+    assert set(row["KN"]["S"]) == {"all", "mean", "median", "zero", "table", "induction"}
     assert row["KA"]["context"]["cases"]["induction"]["S"]["value"] != 0
     torch.testing.assert_close(median(outputs), torch.quantile(outputs.flatten(0, 1), .5, dim=0))
 
@@ -94,9 +112,14 @@ def test_side_replacements_match_full_interventions_and_reuse_prefix():
     ids, y, other = docs[:1], outputs[:1], donors(outputs, 0)
     groups = {"induction": {1: [1]}, "previous": {0: [0]},
               "control_00": {1: [0]}, "previous_control_00": {0: [1]}}
-    with patch("dauerfeuer.entstehung_gpu.prefix", wraps=prefix) as traced:
+    with (patch("dauerfeuer.entstehung_gpu.prefix", wraps=prefix) as traced,
+          patch.object(Document, "suffix", autospec=True, side_effect=Document.suffix) as suffix):
         raw = measure_doc(model, ad, arm, masks, ids, vocab, table, med, means, groups, y, other, check=True)
     assert traced.call_count == 3 + len(groups)
+    # The expensive part runs once per case that needs it, whatever the number of controls and doses.
+    assert suffix.call_count == len(KN_CASES) == 7
+    measured = {k for k, v in raw.items() if np.shape(v) == (4,) and "accounts_" not in k and np.isfinite(v[1])}
+    assert measured == set(KN_CASES)
     assert {k for k in raw if "accounts_" in k} == {f"accounts_{k}" for k in ("all", "mean", "median", "zero")}
     ref = measure.native_pass(model, ad, ids)
     fitted, eligible = table.lookup(ids, y)
@@ -109,19 +132,24 @@ def test_side_replacements_match_full_interventions_and_reuse_prefix():
     for mode in ("no_zero", "zero_self", "self"):
         cases[mode] = dense(arm, masks, prefix(model, ids, mode, layer=2))
     for name, block in cases.items():
+        if name in KN_CASES:
+            att = arm.attend(ad, ref["x"], ~masks["q"], ~masks["k"], *block.unbind(-3))
+            logits = measure.logits_with(model, ad, ids, lambda x: att["out"])
+            kn = measure.kl_from_logits(ref["logits"], logits).mean()
+            np.testing.assert_allclose(raw[name][1], kn.item(), atol=1e-9, rtol=1e-5)
         for s, changed in zip(("q", "k"), block.unbind(-3)):
             # Independent full pass, leaving the opposite side entirely unsplit.
             kwargs = {s + "_mask": ~masks[s], s + "_add": changed}
             att = arm.attend(ad, ref["x"], **kwargs)
-            ka = measure.pattern_kl64(ref["logp"], att["logp"]).mean()
-            logits = measure.logits_with(model, ad, ids, lambda x: arm.attend(ad, x, **kwargs)["out"])
-            kn = measure.kl_from_logits(ref["logits"], logits).mean()
-            np.testing.assert_allclose(raw[s + "_" + name], [ka.item(), kn.item()], atol=1e-9, rtol=1e-5)
+            heads = measure.pattern_kl64(ref["logp"], att["logp"]).mean((0, 2)).numpy()
+            np.testing.assert_allclose(raw[s + "_" + name], [heads.mean(), np.nan, *heads], atol=1e-9, rtol=1e-5)
 
 
 def test_per_side_calibrations_previous_controls_and_no_induction():
-    # Distinct full and eligibility-restricted response scales on each side.
-    intact = np.full((5, 2), .25)
+    # Distinct full and eligibility-restricted response scales on each side. Columns KA, KN and four
+    # heads. Heads 1 and 3 respond three times as strongly to the table as heads 0 and 2.
+    intact = np.full((5, 6), .25)
+    weights = np.array([1., 1., .5, 1.5, .5, 1.5])
     data = dict(all=intact, zero=intact, median=intact, coverage=np.ones(5))
     for name in ("all", "mean", "median", "zero"):
         data["accounts_" + name] = np.full((5, 4), .25)
@@ -132,10 +160,21 @@ def test_per_side_calibrations_previous_controls_and_no_induction():
             data[tag + f"eligible_{i}"] = intact + fraction * scale / 2
         for name, value in dict(table=.2, self=.1, zero_self=.2, no_zero=.3, previous=.4, induction=.3,
                                 previous_control_00=.05, control_00=.7).items():
-            data[tag + name] = intact + value
-    row = summarize_seed(data, groups)
+            data[tag + name] = intact + value * (weights if name == "table" else 1.)
+    row = summarize_seed(data, groups, split=[3, 1])
+    assert row["KN"]["S"]["table"]["value"] == pytest.approx(.2)
+    assert row["KN"]["S"]["mean"]["value"] == pytest.approx(1.)
+    assert row["KN"]["S"]["previous"]["lo"] == pytest.approx(.4)
+    assert "control_00" not in row["KN"]["S"] and all("KN" not in side for side in row["sides"].values())
+    assert row["readers"]["induction"]["heads"] == [1, 3] and row["readers"]["other"]["heads"] == [0, 2]
+    for name, factor in (("induction", 1.5), ("other", .5)):
+        part = row["readers"][name]
+        for result, scale in ((part, 1.), (part["sides"]["q"], 2.), (part["sides"]["k"], 4.)):
+            assert result["KA"]["token"]["cases"]["table"]["f"]["value"] == pytest.approx(.4 * factor / scale)
+            assert result["KA"]["context"]["cases"]["previous"]["f"]["value"] == pytest.approx(.4 / scale)
+    assert "readers" not in summarize_seed(data, groups)
     for result, scale in ((row, 1.), (row["sides"]["q"], 2.), (row["sides"]["k"], 4.)):
-        for metric in ("KA", "KN"):
+        for metric in ("KA",):
             m = result[metric]
             assert m["token"]["cases"]["table"]["f"]["value"] == pytest.approx(.4 / scale)
             assert m["context"]["cases"]["previous"]["f"]["value"] == pytest.approx(.4 / scale)
@@ -146,7 +185,7 @@ def test_per_side_calibrations_previous_controls_and_no_induction():
                 assert m["previous_minus_induction"][key] == pytest.approx(.1 / scale)
     fallback = summarize_seed(data, {k: v for k, v in groups.items() if k.startswith("previous")})
     for result in (fallback, *fallback["sides"].values()):
-        for metric in ("KA", "KN"):
+        for metric in ("KA",):
             assert "previous_comparison" in result[metric]
             assert "comparison" not in result[metric]
             assert "previous_minus_induction" not in result[metric]

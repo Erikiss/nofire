@@ -4,6 +4,37 @@ Auftrag vom 29.12.2026 auf `codex/dauerfeuer-entstehung` ab `659ddf2`.
 [Bericht und Methode](entstehung.md) sind explorativ. Das Urteil „nicht entscheidbar“
 bleibt. Ich habe den GPU-Lauf und das Training nicht gestartet.
 
+## Kürzung vor dem GPU-Lauf
+
+**Nachtrag von Claude, 30.12.2026, vor der ersten Messung an A2.** Der Code auf
+`claude/entstehung-gpu-kurz` baut auf `0628c8f` auf und lässt weg, was keine
+Entscheidung braucht. KN läuft nur noch für intaktes A2, Mittelwert, Median, null,
+Tabelle, Kopierköpfe und Vorgänger-Köpfe, beide Seiten zusammen und als Schaden S
+ohne Umrechnung in einen Anteil. Eichkurven, Sperren, Kontrollziehungen und einzelne
+Seiten enden nach dem Attention-Muster von Schicht 10. V13, V14 und V15 sind
+unverändert. An vier Zufallsnetzen stimmen KA, KN, Konten, Anteile und Intervalle mit
+`0628c8f` überein. Aus gemessenen Einzelzeiten in Originalgröße hochgerechnet, braucht
+ein Dokument bei Schritt 1 000 auf einer CPU 183 statt 773 Sekunden, also knapp ein
+Viertel. Überträgt sich das auf die GPU, werden aus 5–13 Stunden für die sieben
+Pflichtläufe etwa 1–3 Stunden.
+
+KA wird jetzt je Head gespeichert. Unter `readers` steht der fremde Anteil getrennt für
+die Heads 0, 3, 4 und 9 von Schicht 10, die am Endmodell selbst Kopierköpfe sind, und
+für die übrigen zwölf, an jedem Schritt für dieselben Heads. Das ist beschreibend.
+
+**Ein Befehl für alles**, auf der Maschine des Hauptrasters:
+
+```bash
+nohup bash scripts/entstehung_gpu.sh > ~/entstehung.log 2>&1 &
+```
+
+Das [Skript](../scripts/entstehung_gpu.sh) prüft die Eingaben, wertet das Endmodell aus
+und trainiert daneben Schritt 0. Bildet A2 dort dichte Neuronen aus, bleibt der Zeitteil
+nach der festgelegten Regel offen, und die Trainings an 512, 1 000 und 2 000 entfallen.
+Sonst laufen sie gleich mit. Derselbe Befehl setzt einen abgebrochenen Lauf fort. Am Ende
+liegt das Ergebnis in `~/entstehung_ergebnis.tar.gz`. Der Ablauf ist mit Attrappen
+getestet, nicht auf einer GPU.
+
 ## Welche Läufe gebraucht werden
 
 **Neue Trainingsstände mit Seed 0 sind 0, 512, 1 000 und 2 000.** Der letzte
@@ -88,6 +119,8 @@ für KN macht geschätzt drei Viertel der Rechenarbeit aus. Nach Versuchsbedingu
 aufgeteilt beanspruchten die Eichkurven rund 36 % und die Kopfeingriffe samt
 Kontrollen rund 45 % der gesamten Rechenarbeit.
 
+Die folgenden Zahlen gelten für `0628c8f`, also vor der [Kürzung](#kürzung-vor-dem-gpu-lauf).
+
 **Mit dem sechsten Fall und separaten Seiten schätze ich 7–19 Stunden für alle
 zehn Kombinationen oder 5–13 Stunden für die sieben Pflichtläufe.** Die Schätzung
 gilt für den oben genannten Befehl auf einer A100. Es gab hier keinen GPU-Test.
@@ -132,7 +165,7 @@ getrennt nach Schritt und Seed in `stepN.json` und zusammen in `summary.json`.
 
 **Was zuerst lesen?** `timing` und `final` sind die getrennten Entscheidungen.
 In `steps.<N>.E1` stehen Status und Gründe, einschließlich `by_damage` und `by_credit`
-unter `details.dauerfeuer`. In `seeds` folgen für beide Maße die Fälle
+unter `details.dauerfeuer`. In `seeds` folgen für KA die Fälle
 `token.cases.table` und `context.cases`. `all`, `no_zero`, `zero_self` und `self`
 sind die vier Sichtbedingungen. `induction` ist die Mittelung der Kopierköpfe,
 `previous` die der Vorgänger-Köpfe. Die Kontrollen heißen `control_00` bis
@@ -140,9 +173,9 @@ sind die vier Sichtbedingungen. `induction` ist die Mittelung der Kopierköpfe,
 ihre Heads nach Schicht. In den ersten beiden Checkpoints fehlt `induction`.
 Dann gibt es vier Vorgänger-Köpfe und keinen Vergleich für V15.
 
-Je Seed beziehen sich `KA` und `KN` auf beide Seiten zusammen. Unter
-`sides.q` und `sides.k` stehen dieselben Maße mit eigenen Eichkurven für
-die einzelne Seite. `previous_minus_induction` ist die gepaarte Differenz der
+Je Seed beziehen sich `KA` und `KN` auf beide Seiten zusammen. `KN` enthält seit der
+Kürzung nur S für sieben Fälle. Unter `sides.q` und `sides.k` steht KA mit eigener
+Eichkurve für die einzelne Seite. `previous_minus_induction` ist die gepaarte Differenz der
 fremden Anteile. Sie ist auf der GPU rein beschreibend. V15 bezieht sich auf
 [die gemeinsame native KA der CPU](../checks/entstehung/heads.json).
 Dort ist V15 bei beiden Schritten erfüllt. Die Differenz beträgt 39,54

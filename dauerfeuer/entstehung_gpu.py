@@ -9,11 +9,16 @@ from . import measure
 from .entstehung_block import Table, book, calibration, dense, estimates
 from .entstehung_difference import difference
 from .entstehung_io import LAYER
-from .entstehung_stats import FRACTIONS
+from .entstehung_stats import FRACTIONS, REPS, SEED
 from .entstehung_prefix import MODES, layer_step, positions, prefix
 
+# Every case is stored as [KA, KN, KA of head 0, KA of head 1, ...]. The first KA is the head mean.
 METRICS = ("KA", "KN")
 PHANTOMS = ("all", "mean", "median", "zero")
+# KN needs the layers after the intervention and the projection onto the vocabulary. No calibration,
+# mask, control or single side enters a decision through KN, so there it stays NaN.
+MEAN = f"full_{len(FRACTIONS)-1}"
+KN_CASES = ("all", MEAN, "median", "zero", "table", "induction", "previous")
 
 
 def median(values, width=32):
@@ -75,15 +80,17 @@ class Document:
             x = layer_step(block, x, self.pos, self.rotary)
         return self.model.get_output_embeddings()(body.final_layer_norm(x))
 
-    def replace(self, y):
+    def replace(self, y, kn=True):
         # Only y can come from a modified prefix, never x, V, the MLP or sparse neurons.
         q, k = (self.sparse + y).unbind(-3)
         att = self.ad.attend(self.x, q, k, v=self.v)
-        logits = self.suffix(att["out"])
-        ka = measure.pattern_kl64(self.native_logp, att["logp"]).mean()
-        kn = sum(measure.kl_from_logits(p, q).sum()
-                 for p, q in zip(self.logits.split(128, 1), logits.split(128, 1))) / logits.shape[1]
-        return torch.stack((ka, kn)), logits
+        heads = measure.pattern_kl64(self.native_logp, att["logp"]).mean((0, 2))
+        logits, loss = None, heads.new_tensor(torch.nan)
+        if kn:
+            logits = self.suffix(att["out"])
+            loss = sum(measure.kl_from_logits(p, q).sum()
+                       for p, q in zip(self.logits.split(128, 1), logits.split(128, 1))) / logits.shape[1]
+        return torch.cat((torch.stack((heads.mean(), loss)), heads)), logits
 
 
 def measure_doc(model, ad, arm, masks, tokens, vocab, table, med, means, groups, y, other, check=False):
@@ -94,9 +101,8 @@ def measure_doc(model, ad, arm, masks, tokens, vocab, table, med, means, groups,
     values, mass = {}, {}
 
     def score(name, block):
-        kl, logits = ref.replace(block)
-        values[name] = kl
-        account = "mean" if name == f"full_{len(FRACTIONS)-1}" else name
+        values[name], logits = ref.replace(block, kn=name in KN_CASES)
+        account = "mean" if name == MEAN else name
         if account in PHANTOMS:
             mass[account] = book(logits[0], ids, lists)
         return logits
@@ -109,8 +115,8 @@ def measure_doc(model, ad, arm, masks, tokens, vocab, table, med, means, groups,
         # contribution. Document.replace always adds the original sparse part.
         score(name, block)
         q, k = block.unbind(-3)
-        values["q_" + name] = ref.replace(torch.stack((q, clean_k), dim=-3))[0]
-        values["k_" + name] = ref.replace(torch.stack((clean_q, k), dim=-3))[0]
+        values["q_" + name] = ref.replace(torch.stack((q, clean_k), dim=-3), kn=False)[0]
+        values["k_" + name] = ref.replace(torch.stack((clean_q, k), dim=-3), kn=False)[0]
 
     if check:
         torch.testing.assert_close(y, dense(arm, masks, ref.x))
@@ -144,7 +150,9 @@ def measure_doc(model, ad, arm, masks, tokens, vocab, table, med, means, groups,
         changed = prefix(model, tokens, selected=heads, means=means, layer=layer)
         score_sides(key, dense(arm, masks, changed))
     metrics = torch.stack(list(values.values())).cpu().numpy()
-    if not np.isfinite(metrics).all():
+    expected = np.ones(metrics.shape, dtype=bool)
+    expected[:, 1] = [name in KN_CASES for name in values]
+    if not np.array_equal(np.isfinite(metrics), expected):
         raise ValueError("Nonfinite A2 divergence")
     return dict(zip(values, metrics)) | {f"accounts_{k}": v for k, v in mass.items()} | {
         "coverage": float(eligible.float().mean())}
@@ -164,17 +172,22 @@ def transfers(data):
     return rows
 
 
-def _metric(data, groups, j, side=""):
-    """Use the same intact A2 for S and a separate dose-response curve per side."""
-    intact = data["all"][:, j]
+def _metric(data, groups, side="", heads=None):
+    """KA. Use the same intact A2 for S and a separate dose-response curve per side.
+
+    ``heads`` restricts damage and curves to some heads of the layer that reads the state.
+    """
+    def ka(name):
+        return data[name][:, 0] if heads is None else data[name][:, 2:][:, list(heads)].mean(1)
+
+    intact = ka("all")
     doses = [f"{kind}_{i}" for kind in ("eligible", "full") for i in range(1, len(FRACTIONS))]
-    damage = {name: data[side + name][:, j] - intact for name in ("table", *doses, *MODES[1:], *groups)}
+    damage = {name: ka(side + name) - intact for name in ("table", *doses, *MODES[1:], *groups)}
     damage["all"] = np.zeros_like(intact)
     row = estimates(damage, (*MODES, *groups))
     row["intact"] = intact.mean()
     if not side:
-        row.update(zero_damage=(data["zero"][:, j] - intact).mean(),
-                   median_damage=(data["median"][:, j] - intact).mean())
+        row.update(zero_damage=(ka("zero") - intact).mean(), median_damage=(ka("median") - intact).mean())
 
     cases = row["context"]["cases"]
     for name, prefix, output in (("induction", "control_", "comparison"),
@@ -191,10 +204,26 @@ def _metric(data, groups, j, side=""):
     return row
 
 
-def summarize_seed(data, groups):
-    result = dict(phantoms=transfers(data), coverage=data["coverage"].mean(), groups=groups)
-    result["sides"] = {s: {key: _metric(data, groups, j, s + "_") for j, key in enumerate(METRICS)}
-                       for s in ("q", "k")}
-    for j, key in enumerate(METRICS):
-        result[key] = _metric(data, groups, j)
+def _raw_kn(data):
+    """Damage S at the output with document intervals. No conversion into a foreign fraction."""
+    names = [n for n in KN_CASES if n in data]
+    damage = np.column_stack([data[n][:, 1] - data["all"][:, 1] for n in names])
+    n = len(damage)
+    draws = np.random.default_rng(SEED).multinomial(n, np.full(n, 1 / n), size=REPS) @ damage / n
+    lo, hi = np.quantile(draws, (.025, .975), axis=0)
+    return dict(intact=data["all"][:, 1].mean(),
+                S={("mean" if name == MEAN else name): dict(value=v, lo=a, hi=b)
+                   for name, v, a, b in zip(names, damage.mean(0), lo, hi)})
+
+
+def summarize_seed(data, groups, split=()):
+    """``split``: heads of the reading layer that are induction heads at the final checkpoint."""
+    result = dict(phantoms=transfers(data), coverage=data["coverage"].mean(), groups=groups,
+                  KA=_metric(data, groups), KN=_raw_kn(data),
+                  sides={s: dict(KA=_metric(data, groups, s + "_")) for s in ("q", "k")})
+    if split:
+        rest = sorted(set(range(data["all"].shape[1] - 2)) - set(split))
+        result["readers"] = {name: dict(heads=list(heads), KA=_metric(data, groups, heads=heads),
+                                        sides={s: dict(KA=_metric(data, groups, s + "_", heads)) for s in ("q", "k")})
+                             for name, heads in (("induction", sorted(split)), ("other", rest))}
     return result

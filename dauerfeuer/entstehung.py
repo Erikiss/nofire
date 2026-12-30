@@ -84,7 +84,7 @@ def load_arm(paths, seed, cfg, model, ad, docs):
     return arm, masks
 
 
-def run_seed(chain, key, model, ad, arm, masks, docs, fit, vocab, groups, meta):
+def run_seed(chain, key, model, ad, arm, masks, docs, fit, vocab, groups, meta, split=()):
     stamp = dict(key=key, **meta,
                  groups_sha256=sha256(json.dumps(groups, sort_keys=True).encode()).hexdigest(),
                  masks={s: sha256(m.cpu().numpy().tobytes()).hexdigest() for s, m in masks.items()})
@@ -119,7 +119,7 @@ def run_seed(chain, key, model, ad, arm, masks, docs, fit, vocab, groups, meta):
             print(key, i, "document phase (s)", round(time.monotonic()-ready, 1), flush=True)
     data = {name: np.stack([row[name] for row in rows]) for name in rows[0]}
     evaluated = time.monotonic()
-    result = summarize_seed(data, groups)
+    result = summarize_seed(data, groups, split)
     result["runtime"] = dict(reused_documents=len(saved), reference_seconds=ready-start,
                              document_seconds=evaluated-ready, statistics_seconds=time.monotonic()-evaluated)
     result["n_dense"] = [int(masks[s].sum()) for s in ("q", "k")]
@@ -150,7 +150,7 @@ def head_groups(step, row, width):
     return groups
 
 
-def checkpoint(chain, out, models, step, row, docs, fit, vocab):
+def checkpoint(chain, out, models, step, row, docs, fit, vocab, split):
     cfg = config(step)
     paths = RunPaths.make(out, cfg.name)
     folder, meta = snapshot("main" if step == 143000 else step, models)
@@ -162,7 +162,7 @@ def checkpoint(chain, out, models, step, row, docs, fit, vocab):
         arm, masks = load_arm(paths, seed, cfg, model, ad, docs)
         meta["arm"] = sha256_file(paths.weights(seed, "A2"))
         data, result = run_seed(chain, f"step{step}/seed{seed}", model, ad, arm, masks, docs, fit,
-                                vocab, groups, meta)
+                                vocab, groups, meta, split)
         seeds.append(result)
         raw.append(data)
 
@@ -191,7 +191,17 @@ def selection_digest(cpu):
     return cpu.head if end + 1 == len(cpu.entries) else cpu.entries[end + 1]["previous"]
 
 
-def run(out, data_root, models, chain):
+def requested(plan, only=None):
+    """Checkpoints of this call in ascending order. Everything unless ``only`` names some of them."""
+    steps = sorted({*plan["train"], 4000, 16000, 64000, 143000})
+    if not only:
+        return steps
+    if set(only) - set(steps):
+        raise ValueError(f"No A2 evaluation planned at {sorted(set(only) - set(steps))}")
+    return [s for s in steps if s in only]
+
+
+def run(out, data_root, models, chain, steps=None):
     from transformers import AutoTokenizer, __version__
 
     start = time.monotonic()
@@ -212,9 +222,10 @@ def run(out, data_root, models, chain):
         chain.append("gpu", **spec)
     vocab = Vocab.from_tokenizer(AutoTokenizer.from_pretrained(main, local_files_only=True))
     docs, fit = [torch.as_tensor(t, device="cuda", dtype=torch.long) for t in (docs, fit)]
+    # The same heads of layer 10 at every step, so that their readings form a time series.
+    split = [head for layer, head in rows[143000]["heads"] if layer == LAYER]
     results, missing = {}, []
-    steps = sorted(set(plan["train"] + [4000, 16000, 64000, 143000]))
-    for step in steps:
+    for step in requested(plan, steps):
         cfg = config(step)
         paths = RunPaths.make(out, cfg.name)
         if not all(paths.weights(s, "A2").exists() for s in cfg.seeds):
@@ -222,14 +233,15 @@ def run(out, data_root, models, chain):
             continue
         begin = time.monotonic()
         with precision.measurement_mode():
-            result = checkpoint(chain, out, models, step, rows[step], docs, fit, vocab)
+            result = checkpoint(chain, out, models, step, rows[step], docs, fit, vocab, split)
         result["seconds"] = time.monotonic() - begin
         results[step] = result
         write_json(chain.dest / f"step{step}.json", result)
         gc.collect()
         torch.cuda.empty_cache()
-    required = set(missing) & {143000, *plan["train"]}
-    summary = dict(selection=plan, missing=missing, complete=not required, steps=results,
+    needed = {143000, *plan["train"]}
+    required = set(missing) & needed
+    summary = dict(selection=plan, missing=missing, complete=needed <= set(results), steps=results,
                    timing=timing(plan, {s: r["E1"] for s, r in results.items()}),
                    final=results.get(143000, {}).get("final"), seconds=time.monotonic()-start,
                    peak_gpu_bytes=torch.cuda.max_memory_allocated())
@@ -246,6 +258,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument("--models", type=Path, help="Optional local snapshots instead of the offline HF cache")
+    parser.add_argument("--steps", nargs="+", type=int, help="Only these checkpoints. Finished documents are reused")
     args = parser.parse_args()
     dest = destination(args.out)
     dest.mkdir(parents=True, exist_ok=True)

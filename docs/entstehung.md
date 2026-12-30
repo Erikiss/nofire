@@ -61,6 +61,20 @@ sind kein Beleg dafür, dass eine Tabelle fast die gesamte Varianz jedes Tokens
 verfehlt. Die Unterschiede zwischen Tabelle und Masken lassen sich auch nicht
 als Beiträge einzelner Pfade addieren.
 
+**Täuscht die Senke den hohen Wert vor?** (Nachtrag von Claude, 30.12.2026.) Tabelle und
+Eichkurve ersetzen auch Position 0, und dort hängt am Endmodell ein Drittel des Gewichts.
+Ist das erste Token eines Dokuments zu selten für die Tabelle, bleibt Position 0 dagegen
+normal. Solche Dokumente sind am Verhältnis der Schäden `eligible_11` und `full_11` zu
+erkennen: Am Endmodell gibt es zwischen 0,917 und 1,044 keinen Wert, 22 Dokumente liegen
+darunter und 42 darüber. Die Zuordnung ist aus den Schäden erschlossen, nicht aus den
+Tokens. In den 22 Dokumenten ist der Schaden der Tabelle kleiner (3,75 gegen 5,65 Nat),
+der fremde Anteil aber fast gleich, 0,950 [0,939–0,958] gegen 0,957 [0,926–0,985]. Bei
+Schritt 1 000 sind es 0,734 gegen 0,791, bei 512 0,276 gegen 0,285. Der Sprung und der
+hohe Endwert hängen also nicht an der Senke. Anders bei den vier Sichtbedingungen: Sie
+lassen Position 0 unberührt, ihre Eichkurve nicht. Am Endmodell lesen sich mittlere
+Anteile dadurch zu niedrig, etwa 0,42 statt 0,50. An der Schwelle 0,1 von V14 beträgt
+der Unterschied weniger als 0,01.
+
 Die [vollständige Reihe](../checks/entstehung/cpu.json) enthält alle Punktwerte,
 Intervalle und Grenzen der Eichung. Die Ausgabeentropie sinkt von 10,63 auf 2,05
 Nat. Die mittlere Masse auf der tatsächlichen ID wächst bis auf 46,85 %, die
@@ -248,7 +262,8 @@ Block am Endmodell laut [Befund](befund.md) rund 98 % der Logitkovarianz trägt.
 Für jedes Dokument ist S die KL von nativ zum Ersatz nach dem Eingriff abzüglich
 derselben KL bei intaktem Ersatz. Auf der CPU entfällt der zweite Term, da die
 Referenz selbst nativ ist. KA mittelt über alle Heads und Query-Positionen.
-KN mittelt über die Ausgabeverteilungen aller Positionen und läuft nur auf der GPU mit.
+KN mittelt über die Ausgabeverteilungen aller Positionen und läuft nur auf der GPU mit,
+dort für sieben Fälle ([Kürzung](entstehung_rueckgabe.md#kürzung-vor-dem-gpu-lauf)).
 
 Mit dem Mittel μ aus der getrennten Stichprobe und einem gemeinsamen Spender y′
 von einer zufälligen Position eines anderen Auswertungsdokuments setzen wir ein
