@@ -33,10 +33,12 @@ def main():
     args = p.parse_args()
     ledger = prepare(args.out)
     if args.stage == "senke":
+        from .anker_report import report
         from .anker_senke import run
         if args.device != "cpu" or not 1 <= min(args.n_docs, args.n_sink) <= max(args.n_docs, args.n_sink) <= 200:
             p.error("Use CPU and 1 to 200 documents")
         run(args.out, args.data_root, args.models, ledger, n_docs=args.n_docs, n_sink=args.n_sink)
+        report(ledger)
     else:
         from .anker_cause import qualifying
         from .anker_temperatur import run
