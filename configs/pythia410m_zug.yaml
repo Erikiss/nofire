@@ -1,0 +1,102 @@
+# Exploratory run via python -m dauerfeuer.zug, without a pilot.
+# VERIFIED: model, data, train and eval match pythia410m_core.yaml.
+# ASSUMPTION: the budget settings in docs/nachtrag.md (28 Dec 2026) also
+# apply with a static bias or an extra low-rank path. Check the original
+# A2 meta.json of every seed before starting.
+# L<lambda> encodes the exact strength of the batch variance penalty.
+# Use the dedicated trainer. The ordinary run-all does not implement this loss.
+
+name: pythia410m_zug
+seeds: [0]
+
+model:
+  name: EleutherAI/pythia-410m
+  layer: 10
+  revision: 9879c9b5f8bea9051dcb0e68dff21493d67e9d4f
+
+data:
+  dataset: monology/pile-uncopyrighted
+  revision: 3be90335b66f24456a5d6659d9c8d208c0357119
+  train_files: [val.jsonl.zst]
+  eval_files: [test.jsonl.zst]
+  text_column: text
+  separator_token: null
+  streaming: false
+  allow_short: false
+  seq_len: 1024
+  train_tokens: 100000000
+  stream_val_seqs: 256
+  eval_docs: 200
+  eval_min_tokens: 2048
+  eval_offsets: [0, 512, 1024]
+  tag: ""
+
+arms:
+  - {name: L0, q_pin: true, rate_cap: null, budget_from: 'pythia410m_core:A1',
+     lr_scale: 3.0, cap_coef: 1.0, static_bias: true, dense_rank: 0, role: 'P0 with lambda 0'}
+  - {name: L0.01, q_pin: true, rate_cap: null, budget_from: 'pythia410m_core:A1',
+     lr_scale: 3.0, cap_coef: 1.0, static_bias: true, dense_rank: 0, role: 'P0 with lambda 0.01'}
+  - {name: L0.03, q_pin: true, rate_cap: null, budget_from: 'pythia410m_core:A1',
+     lr_scale: 3.0, cap_coef: 1.0, static_bias: true, dense_rank: 0, role: 'P0 with lambda 0.03'}
+  - {name: L0.1, q_pin: true, rate_cap: null, budget_from: 'pythia410m_core:A1',
+     lr_scale: 3.0, cap_coef: 1.0, static_bias: true, dense_rank: 0, role: 'P0 with lambda 0.1'}
+  - {name: L0.3, q_pin: true, rate_cap: null, budget_from: 'pythia410m_core:A1',
+     lr_scale: 3.0, cap_coef: 1.0, static_bias: true, dense_rank: 0, role: 'P0 with lambda 0.3'}
+  - {name: L1, q_pin: true, rate_cap: null, budget_from: 'pythia410m_core:A1',
+     lr_scale: 3.0, cap_coef: 1.0, static_bias: true, dense_rank: 0, role: 'P0 with lambda 1'}
+  - {name: L3, q_pin: true, rate_cap: null, budget_from: 'pythia410m_core:A1',
+     lr_scale: 3.0, cap_coef: 1.0, static_bias: true, dense_rank: 0, role: 'P0 with lambda 3'}
+  - {name: L10, q_pin: true, rate_cap: null, budget_from: 'pythia410m_core:A1',
+     lr_scale: 3.0, cap_coef: 1.0, static_bias: true, dense_rank: 0, role: 'P0 with lambda 10'}
+
+train:
+  batch_seqs: 16
+  lr: 1.0e-3
+  lr_vec: null
+  lr_threshold: 1.0e-2
+  hinge_carrier: threshold
+  cap_margin: 1.15
+  betas: [0.9, 0.99]
+  weight_decay: 0.0
+  warmup_frac: 0.02
+  decay_start_frac: 0.75
+  w_pattern: 1.0
+  w_output: 1.0
+  cap_coef: 10.0
+  retract: true
+  grad_clip: 1.0
+  prefix_autocast: float16
+  calib_seqs: 128
+  calib_min_pos: 16
+  ckpt_every: 500
+  log_every: 50
+  optimizer: adamw
+  max_steps: null
+  pin_momentum: 0.05
+
+eval:
+  batch_docs: 8
+  link_min_weight: 0.30
+  link_min_query_pos: 32
+  link_exclude_key0: true
+  dense_thresholds: [0.10, 0.20, 0.50]
+  dense_primary: 0.20
+  early_pos_edges: [32, 128]
+  neighbor_sets: 40
+  neighbor_sets_logits: 10
+  neighbor_credit_tol: 0.10
+  rrr_ranks: [1, 2, 4, 8]
+  rrr_ridge: 1.0e-6
+  cluster_cos: 0.9
+  noise_batch_sizes: [8, 5]
+  max_link_records: 1500000
+  link_chunk: 256
+  block_docs: 48
+  char_docs: 64
+  paircheck_links: 200
+  paircheck_resamples: 8
+  bootstrap_reps: 100000
+  bootstrap_reps_median: 10000
+  bootstrap_seed: 0
+
+design: {kind: exploratory}

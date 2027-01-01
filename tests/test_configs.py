@@ -31,12 +31,15 @@ DOCS = Path(__file__).resolve().parent.parent / "docs"
 NAMES = {  # file -> experiment name
     "smoke_pythia70m.yaml": "smoke_pythia70m",
     "pythia410m_core.yaml": "pythia410m_core",
+    "pythia410m_punkt.yaml": "pythia410m_punkt",
+    "pythia410m_zug.yaml": "pythia410m_zug",
     "pythia410m_characterize.yaml": "pythia410m_characterize",
     "pythia410m_checkpoints.yaml": "pythia410m_ckpt_step10000",
     "qwen3_calibration.yaml": "qwen3_calibration",
     "qwen3_arm2.yaml": "qwen3_arm2",
 }
-PYTHIA410M = ["pythia410m_core.yaml", "pythia410m_characterize.yaml", "pythia410m_checkpoints.yaml"]
+PYTHIA410M = ["pythia410m_core.yaml", "pythia410m_characterize.yaml", "pythia410m_checkpoints.yaml",
+              "pythia410m_punkt.yaml", "pythia410m_zug.yaml"]
 QWEN3 = ["qwen3_calibration.yaml", "qwen3_arm2.yaml"]
 REVISIONS = {  # model -> commit of branch main, pinned in the configs (VERIFIED on the hub)
     "EleutherAI/pythia-410m": "9879c9b5f8bea9051dcb0e68dff21493d67e9d4f",
@@ -62,6 +65,8 @@ PLAIN = dict(activation="relu", extra_neurons=0, init="ica_quantile", rate_cap=0
 KINDS = {  # file -> design.kind (None: the file has no design section)
     "smoke_pythia70m.yaml": "smoke",
     "pythia410m_core.yaml": "main_grid",
+    "pythia410m_punkt.yaml": "exploratory",
+    "pythia410m_zug.yaml": "exploratory",
     "pythia410m_characterize.yaml": None,
     "pythia410m_checkpoints.yaml": "exploratory",
     "qwen3_calibration.yaml": "calibration",
