@@ -1,7 +1,7 @@
 # Was hält die Attention-Senke in Pythia?
 
-**Am stärksten wirkt die Isolation des ersten Tokens.** Sobald es das ganze Fenster
-lesen darf, sinkt das mittlere Gewicht auf Position 0 in Schicht 10 von 0,3397 auf
+**Die offene erste Maskenzeile schwächt die Senke am stärksten.** Sobald das
+erste Token das ganze Fenster lesen darf, sinkt das mittlere Gewicht auf Position 0 in Schicht 10 von 0,3397 auf
 0,0039. Fünf gezielt ausgewählte MLP-Neuronen auf null zu setzen halbiert das
 Gewicht ungefähr. Der Verlust am Fensterende ändert sich dabei nur um 0,005 Nat.
 Die Stärke der Senke und der Vorhersageverlust reagieren also unterschiedlich.
@@ -46,8 +46,8 @@ sich der Mehrverlust dabei nicht allein der schwächeren Senke zuschreiben.
 
 ## Wann reicht ein Neuron?
 
-**An keinem der 14 gemessenen Stände erreicht ein Neuron bei Länge 256
-die Hälfte des Zusatzverlusts.** Für den letzten Stand beträgt der Schätzwert
+**An keinem der sieben auswertbaren Stände erreicht der Punktschätzer
+für ein Neuron bei Länge 256 die Hälfte des Zusatzverlusts.** Für den letzten Stand beträgt der Schätzwert
 45,0 %, das 95-%-Intervall reicht von 31,5 bis 56,5 %. Ein tatsächlicher
 Anteil über der Hälfte ist damit weiterhin möglich.
 
@@ -124,7 +124,8 @@ von 3,809 auf 2,647 Nat. Kausal sind es 2,439 Nat.
 
 Damit ist der vorab festgelegte Kontrollbereich von 80 bis 100 % erreicht.
 Die Stichprobe umfasst die ersten 64 der 3 900 Evaluationsdokumente aus Hus
-Manifest. Die Intervalle entstehen aus 2 000 gepaarten Ziehungen ganzer
+Manifest. Die 90,3 % für die Isolation sind aus den Verlusten in Tabelle 1
+berechnet. Die Intervalle entstehen aus 2 000 gepaarten Ziehungen ganzer
 Dokumente mit Zurücklegen, Seed 0. Alle drei Längen desselben Dokuments
 bleiben zusammen. Die Stichprobe erlaubt keinen präzisen Vergleich im
 Bereich einzelner Prozentpunkte.
