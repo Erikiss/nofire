@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from .anker_five import select_five
-from .anker_model import forward, intervention_args, load_model
+from .anker_model import forward, intervention_args, load_model, parallel_docs
 from .anker_search import hu_documents, last_loss, singletons
 from .communities_io import Ledger
 from .config import load_config
@@ -63,12 +63,18 @@ def measure(ledger, model, ids, labels, layer, name, **kwargs):
     path = ledger.dest / f"cause_{name}.npz"
     if not _checked(ledger, f"cause_{name}", path):
         started = time.monotonic()
-        rows = []
-        for i in range(len(ids)):
-            row = observe(model, ids[i:i+1], labels[i:i+1], layer, **kwargs)
-            rows.append(row)
-            if i == 0 or (i+1) % 8 == 0:
-                print(name, i+1, "of", len(ids), round(time.monotonic()-started, 2), flush=True)
+        workers = ledger.get("pythia_plan")[0]["workers"]
+
+        def compute(replica, subset):
+            rows = []
+            for i in range(subset.start, subset.stop):
+                rows.append(observe(replica, ids[i:i+1], labels[i:i+1], layer, **kwargs))
+                if subset.start == 0 and (i == 0 or (i+1) % 8 == 0):
+                    print(name, "worker 1", i+1, "of", subset.stop, round(time.monotonic()-started, 2), flush=True)
+            return rows
+
+        blocks = parallel_docs(model, len(ids), workers, compute)
+        rows = [row for block in blocks for row in block]
         arrays = {key: torch.cat([r[key] for r in rows]).numpy() for key in rows[0]}
         if not all(np.isfinite(a).all() for a in arrays.values()):
             raise ArithmeticError("Nonfinite causal measurement")

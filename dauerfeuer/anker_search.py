@@ -99,7 +99,7 @@ def last_loss(model, x, target):
     return F.cross_entropy(logits.double(), target, reduction="none")
 
 
-def loss_matrix(model, ids, selection, lengths=LENGTHS, batch_tokens=1024):
+def loss_matrix(model, ids, selection, lengths=LENGTHS, batch_tokens=1024, verbose=True):
     """Per document x length x condition. Share one causal run across all lengths."""
     edit = (selection["layer"], selection["neuron"], selection["value"])
     result = torch.empty(len(ids), len(lengths), len(CONDITIONS), dtype=torch.float64)
@@ -119,9 +119,10 @@ def loss_matrix(model, ids, selection, lengths=LENGTHS, batch_tokens=1024):
                         result[rows, k, c] = last_loss(model, residual[:, size-1], ids[rows, size])
                 else:
                     result[rows, j, c] = last_loss(model, residual[:, -1], ids[rows, length])
-                if first == 0:
+                if verbose and first == 0:
                     print(mode, length, "first batch", batch, round(time.monotonic()-start, 2), flush=True)
-            print(mode, length, "done", round(time.monotonic()-start, 2), flush=True)
+            if verbose:
+                print(mode, length, "done", round(time.monotonic()-start, 2), flush=True)
     if not result.isfinite().all():
         raise ValueError("Nonfinite loss")
     return result.numpy()
@@ -140,7 +141,11 @@ def summarize(losses, lengths):
             "pooled": recovery(losses.mean(axis=1))}
 
 
+def known_neuron(selection):
+    return (selection["layer"] == 2 and selection["neuron"] == 813
+            and abs(selection["value"] + 1673.169) <= 1)
+
+
 def gate(selection, pooled):
     r = pooled["edit_recovery"]
-    return (selection["layer"] == 2 and selection["neuron"] == 813
-            and abs(selection["value"] + 1673.169) <= 1 and r is not None and .80 <= r <= 1.)
+    return known_neuron(selection) and r is not None and .80 <= r <= 1.

@@ -112,3 +112,18 @@ def test_paired_v22_ledger_and_gates(tmp_path):
     assert decision(stats) == "widerlegt"
     assert log_width([.01, .1, 1., 10.], [0., .1, .9, 1.]) == pytest.approx(np.log(10.))
     assert log_width([.01, .1, 1., 10.], [0., .95, .2, 1.]) is None
+
+
+def test_independent_hooks_with_shared_frozen_weights():
+    from dauerfeuer.anker_model import parallel_docs
+
+    m = model("pythia")
+    ids = torch.arange(60).reshape(5, 12)
+
+    def work(replica, rows):
+        assert replica.gpt_neox.embed_in.weight is m.gpt_neox.embed_in.weight
+        return forward(replica, ids[rows], edits=[(1, 13, 100.)])
+
+    parallel = torch.cat(parallel_docs(m, len(ids), 3, work))
+    torch.testing.assert_close(parallel, work(m, slice(None)))
+    assert not torch.allclose(parallel, forward(m, ids))

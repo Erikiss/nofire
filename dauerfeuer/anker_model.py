@@ -166,3 +166,26 @@ def intervention_args(intervention):
 def prefix(model, ids, intervention):
     x = forward(model, ids, stop=10, **intervention_args(intervention))
     return model.gpt_neox.layers[10].input_layernorm(x)
+
+
+def parallel_docs(model, count, workers, work):
+    """Split independent documents in order. Share weights but never hooks."""
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import deepcopy
+
+    workers = min(count, workers)
+    if workers == 1:
+        return [work(model, slice(0, count))]
+    # Each worker needs its own module tree because hooks capture a specific
+    # intervention and output buffers. The frozen Parameters are read-only.
+    if model.training or any(p.requires_grad for p in model.parameters()):
+        raise ValueError("Document workers require a frozen model")
+    shared = {id(p): p for p in model.parameters()}
+    replicas = [model] + [deepcopy(model, shared.copy()) for _ in range(workers - 1)]
+
+    @torch.no_grad()
+    def chunk(i):
+        return work(replicas[i], slice(i * count // workers, (i+1) * count // workers))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(chunk, range(workers)))
