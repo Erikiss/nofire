@@ -15,6 +15,8 @@ LABELS = {"qwen": "Qwen", "70m": "70M", "160m": "160M", "main": "410M Hauptstand
 def fmt(value, places=3):
     if value is None:
         return "–"
+    if round(value, places) == 0:
+        value = 0.
     return f"{value:.{places}f}".replace(".", ",")
 
 
@@ -23,7 +25,7 @@ def percent(value):
 
 
 def ci(row, scale=1):
-    return "{} [{}, {}]".format(*(fmt(row[k]*scale, 2 if scale == 100 else 4)
+    return "{} [{} bis {}]".format(*(fmt(row[k]*scale, 2 if scale == 100 else 4)
                                   for k in ("value", "lo", "hi")))
 
 
@@ -59,7 +61,7 @@ def tables(ledger):
         layer = str(sel["layer"]) + ("" if sel["threshold_met"] else "*")
         values = [LABELS.get(key, str(key)), str(sel["coordinate"]), str(sel["jump_layer"]), layer,
                   str(sel["neuron"]), fmt(sel["value"]), percent(sel["share"]), fmt(jump["delta"]),
-                  fmt(jump["mlp"]), fmt(jump["attention"]), percent(jump["direct_share"]), percent(row.get("sink"))]
+                  fmt(jump["mlp"]), fmt(jump["attention"]), percent(jump["direct_share"]), fmt(100*row["sink"], 2) if "sink" in row else "–"]
         search.append("| " + " | ".join(values) + " |")
         with np.load(files[1], allow_pickle=False) as part:
             losses.extend(loss_rows(row, part["losses"]))
@@ -78,7 +80,7 @@ def tables(ledger):
     lines = [
         "## Suche an einzelnen Tokens", "",
         "Alle Indizes beginnen bei 0. s ist die Sprungschicht, L die Eingriffsschicht, d die verfolgte "
-        "Koordinate. Ein Stern markiert die Ersatzregel aus Anhang A. C gibt den signierten Anteil "
+        "Koordinate. C gibt den signierten Anteil "
         "am projizierten MLP-Beitrag in L an. Δ ist die Änderung der Koordinate in s. MLP und Attention "
         "ergeben zusammen Δ. Direkt ist der Anteil des einzelnen Neurons an Δ in dieser Schicht. "
         "Liegt L in einer anderen Schicht, ist sein direkter Anteil null. Mittelbare Wirkungen sind dabei offen. "

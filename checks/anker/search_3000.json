@@ -1,0 +1,60 @@
+{
+ "docs": 64,
+ "inputs": {
+  "config": "d4c11e84a59c8af4d88446bba53b718f7aef740daa070ded08fd6a9a3aca4fc6",
+  "repo": "EleutherAI/pythia-410m",
+  "revision": "944cc4753664e74a0ece48968636d9b2a173c0c3",
+  "tokenizer": "c24618a1b3e6a38167beff1c72cffd126c3a66254347304b50547d12c5f25624",
+  "weights": "2ac65105f719273adc4d8ec91799b792879ba61bb2ea7cc01e20cba362306f77"
+ },
+ "key": 3000,
+ "lengths": [
+  256
+ ],
+ "losses": {
+  "256": {
+   "causal": 2.0259659342006895,
+   "edit": 2.732266186825835,
+   "edit_recovery": 0.0017723066270237174,
+   "excess": 0.7075542557215395,
+   "full": 2.733520189922229,
+   "isolated": 2.6346027633299536,
+   "isolation_recovery": 0.13980189616894162
+  },
+  "pooled": {
+   "causal": 2.0259659342006895,
+   "edit": 2.732266186825835,
+   "edit_recovery": 0.0017723066270237174,
+   "excess": 0.7075542557215395,
+   "full": 2.733520189922229,
+   "isolated": 2.6346027633299536,
+   "isolation_recovery": 0.13980189616894162
+  }
+ },
+ "selection": {
+  "coordinate": 357,
+  "jump": {
+   "after": -15.644733428955078,
+   "attention": -1.0846159076318145,
+   "before": -5.064448356628418,
+   "delta": -10.58028507232666,
+   "direct": 0.0,
+   "direct_share": -0.0,
+   "mlp": -9.495669164694846
+  },
+  "jump_layer": 7,
+  "last_contributing_layer": 8,
+  "layer": 6,
+  "neuron": 2771,
+  "projections": {
+   "6": 7.7243108821010615,
+   "7": 36.74509044193124,
+   "8": 29.665988340267404
+  },
+  "share": 0.11573965203533428,
+  "threshold_met": true,
+  "tracked": -29.88433265686035,
+  "value": 4.978538513183594
+ },
+ "sink": 0.14497484223730928
+}

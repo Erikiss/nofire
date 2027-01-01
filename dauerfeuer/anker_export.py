@@ -72,7 +72,7 @@ def plot(summary, path):
         ax.set_axisbelow(True)
         ax.grid(axis="y", color="#e0e5e8")
         ax.axvline(1, color="#637084", linestyle=":", linewidth=1)
-        ax.tick_params(length=0, pad=6, colors="#273343", labelsize=10)
+        ax.tick_params(which="both", length=0, pad=6, colors="#273343", labelsize=10)
         ax.yaxis.set_major_formatter(lambda v, _: f"{v:.2f}".replace(".", ","))
         ax.fill_between(doses, row["lo"], row["hi"], color=color, alpha=.13, linewidth=0)
         ax.plot(doses, row["value"], "o-", color=color, linewidth=1.8, markersize=4)
