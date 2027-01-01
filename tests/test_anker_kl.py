@@ -119,3 +119,18 @@ def test_open_row_keeps_shared_draws_and_checks_the_mask():
         assert torch.equal(standard[key][..., 1:], opened[key][..., 1:])
     with pytest.raises(ValueError, match="mask"):
         decompose(a, b)
+
+
+def test_temperature_escapes_newton_cycle():
+    # Both bracket endpoints have tiny curvature. The old iteration exhausted
+    # all 96 steps on this row even though the optimum is strictly interior.
+    from dauerfeuer.anker_kl import _project
+
+    scores = torch.tensor([[-4., -3., -25.]], dtype=torch.float64)
+    p = scores.new_tensor([[61., 72., 1.]]) / 134.
+    beta, temp = _project(p, scores, scores.isneginf())
+    fit = (scores * beta[:, None]).log_softmax(-1)
+    assert 0 < beta.item() < 1
+    assert ((fit.exp() - p) * scores).sum().abs() < 1e-11
+    expected = (p * (fit - scores.log_softmax(-1))).sum()
+    assert temp.item() == pytest.approx(expected.item(), abs=1e-11)

@@ -30,6 +30,7 @@ def _project(p, scores, masked):
     # Solve in units of score range, also for nearly uniform rows.
     a = scale.clone()
     low, high = torch.full_like(a, -torch.inf), torch.full_like(a, torch.inf)
+    move = high.clone()
     solution = torch.empty_like(a)
     indices = torch.arange(a.numel(), device=a.device)
     active, mask = x, masked
@@ -47,7 +48,7 @@ def _project(p, scores, masked):
                 break
             indices = indices[pending]
             active, mask = x[indices], masked[indices]
-            a, moment, var, low, high = (v[pending] for v in (a, moment, var, low, high))
+            a, moment, var, low, high, move = (v[pending] for v in (a, moment, var, low, high, move))
             converged = converged[pending]
         low = torch.where(moment < 0., a, low)
         high = torch.where(moment > 0., a, high)
@@ -56,7 +57,11 @@ def _project(p, scores, masked):
         radius = 2. * a.abs().clamp_min(1.)
         candidate = a - (moment / var.clamp_min(1e-300)).clamp(-radius, radius)
         outside = (candidate <= low) | (candidate >= high)
+        # With tiny curvature at both ends of the bracket, Newton can bounce between
+        # them forever. Bisect unless each step is at most half the previous one.
+        outside |= low.isfinite() & high.isfinite() & ((candidate - a).abs() > .5 * move)
         candidate = torch.where(outside, (low + high) * .5, candidate)
+        move = (candidate - a).abs()
         a = torch.where(converged, a, candidate)
     else:
         raise ArithmeticError("Temperature moment did not converge")
