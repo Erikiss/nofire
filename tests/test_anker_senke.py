@@ -127,3 +127,27 @@ def test_independent_hooks_with_shared_frozen_weights():
     parallel = torch.cat(parallel_docs(m, len(ids), 3, work))
     torch.testing.assert_close(parallel, work(m, slice(None)))
     assert not torch.allclose(parallel, forward(m, ids))
+
+
+def test_dose_bootstrap_and_hidden_vector_removal(tmp_path):
+    from dauerfeuer.anker_export import export
+    from dauerfeuer.utils import atomic_save_npz, read_json, sha256_file, write_json
+
+    chain = prepare(tmp_path)
+    curve = dict(doses=[.01, .1, 1., 3.], sink=[.2, .3, .4, .5], cosine=[0., .5, 1., .98])
+    for i, (weight, cosine) in enumerate(zip(curve["sink"], curve["cosine"])):
+        key = f"cause_dose_{i:02d}"
+        path = chain.dest / f"{key}.npz"
+        vectors = np.tile([cosine, np.sqrt(1.-cosine**2)], (4, 1))
+        sink = np.full((4, 11), weight)
+        atomic_save_npz(path, direction=vectors, loss=np.zeros(4), sink=sink, sink32=sink)
+        chain.append(key, sha256=sha256_file(path))
+    write_json(chain.dest / "senke.json", dict(dose=curve))
+    export(chain)
+    with np.load(chain.dest / "position0.npz") as f:
+        assert not any("direction" in k for k in f.files)
+        assert f["dose_cosine"].shape == (4, 4)
+    result = read_json(chain.dest / "dose.json")
+    assert result["width_difference"]["undefined_draws"] == 0
+    assert result["width_difference"]["value"] > 0
+    assert (chain.dest / "dose.png").stat().st_size > 0
