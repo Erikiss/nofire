@@ -95,7 +95,7 @@ def sink_mass(qkv, heads, rotary, additive):
         scores.masked_fill_(torch.ones(scores.shape[-2:], device=q.device, dtype=torch.bool).triu_(1), -torch.inf)
     else:
         scores.add_(additive)
-    return scores.softmax(-1)[..., 0].mean((1, 2), dtype=torch.float64)
+    return scores.softmax(-1)[..., 0].mean(1, dtype=torch.float64)
 
 
 def forward(model, ids, *, mode="causal", pos=0, edits=(), stop=None, trace=None, probe=None,
