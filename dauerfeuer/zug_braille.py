@@ -1,4 +1,4 @@
-"""CPU calibration of a learned six-dot code. Inputs never include a target cell."""
+"""Calibrate a learned six-dot code. Inputs never include a target cell."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,14 @@ LETTERS = torch.tensor([sum(1 << (int(d) - 1) for d in dots) for dots in
                          "136 1236 2456 1346 13456 1356").split()])
 BITS = (torch.arange(64)[:, None] >> torch.arange(6)) & 1
 PAIRS = (BITS[LETTERS] == 0).nonzero()
+
+
+def _masked_pull(h, y, prototypes):
+    """Fixed-shape reduction to avoid a device sync for a variable number of cells."""
+    cells = (y >= CELL) & (y < B)
+    target = prototypes[(y - CELL).clamp(0, 63)]
+    error = (h - target).square().sum(-1)
+    return (error * cells).sum() / cells.sum().clamp_min(1)
 
 
 @dataclass
@@ -161,6 +170,8 @@ class Braille(nn.Module):
         h = self(x)
         loss = F.cross_entropy(self.readout(h).flatten(0, 1), y.flatten())
         if beta:
+            if y.is_cuda:
+                return loss + beta * _masked_pull(h, y, self.code @ self.u)
             cells = (y >= CELL) & (y < B)
             if cells.any():
                 target = (self.code @ self.u)[y[cells] - CELL]
@@ -270,23 +281,29 @@ def metrics(model: Braille, corpus: Data, seed: int) -> dict:
     return results
 
 
-def fit(arm, beta, seed):
+def fit(arm, beta, seed, device="cpu"):
     corpus = data(seed)
     torch.manual_seed(seed)
-    model = Braille(arm, aligned=True)
+    model = Braille(arm, aligned=True).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3, fused=True)
     order = torch.Generator().manual_seed(seed + 100)
-    for _ in range(8):
-        for rows in torch.randperm(len(corpus.x), generator=order).split(32):
+    # Generate the same permutations on both backends and transfer only once.
+    x, y = corpus.x.to(device), corpus.y.to(device)
+    schedule = torch.stack([torch.randperm(len(x), generator=order) for _ in range(8)]).to(device)
+    for epoch in schedule:
+        for rows in epoch.split(32):
             opt.zero_grad(set_to_none=True)
-            loss = model.loss(corpus.x[rows], corpus.y[rows], beta)
+            loss = model.loss(x[rows], y[rows], beta)
             loss.backward()
             opt.step()
-    return dict(arm=arm, beta=beta, seed=seed, **metrics(model, corpus, seed))
+    result = dict(arm=arm, beta=beta, seed=seed, **metrics(model.cpu(), corpus, seed))
+    if x.is_cuda:
+        result["device"] = "cuda"
+    return result
 
 
 def _run(job):
-    folder, arm, beta, seed = job
+    folder, arm, beta, seed, device = job
     path = folder / f"{arm}_{beta:g}_{seed}.json"
     if path.exists():
         row = json.loads(path.read_text())
@@ -295,7 +312,7 @@ def _run(job):
         return row
     start = time.monotonic()
     torch.set_num_threads(1)
-    result = fit(arm, beta, seed)
+    result = fit(arm, beta, seed, device)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     tmp.replace(path)
@@ -309,16 +326,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
+                        help="Training backend for unfinished trials. Metrics always run on CPU.")
     args = parser.parse_args()
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("--device cuda requires a CUDA-enabled PyTorch installation and GPU")
     folder = args.out / "explorativ" / "zug" / "braille"
     folder.mkdir(parents=True, exist_ok=True)
 
     def jobs(hard):
-        return [(folder, arm, beta, seed)
+        return [(folder, arm, beta, seed, args.device)
                 for arm, beta in ARMS if (arm == "hard") == hard
                 for seed in range(5)]
 
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    # A process forked after CUDA initialization cannot use CUDA.
+    ctx = get_context("spawn") if args.device == "cuda" else None
+    with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
         controls = list(pool.map(_run, jobs(True)))
         for beta in (0, 10):
             scores = [r["kaleidoscope"] for r in controls if r["beta"] == beta]

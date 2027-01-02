@@ -113,3 +113,50 @@ def test_intervention_split(seed):
     for letter, dot in fit:
         target = CELL + (LETTERS[letter] | (1 << dot))
         assert (d.test_y == target).any()
+
+
+@pytest.mark.parametrize("empty", (True, False))
+def test_fixed_shape_pull_matches_cpu_values_and_gradients(empty):
+    from dauerfeuer.zug_braille import _masked_pull
+
+    labels = torch.tensor([[-100, 4, CELL, B - 1, B], [K, CELL + 5, CELL + 5, 0, -100]])
+    if empty:
+        labels.fill_(0)
+    h = torch.randn(*labels.shape, WIDTH, dtype=torch.double, requires_grad=True)
+    prototypes = torch.randn(64, WIDTH, dtype=torch.double, requires_grad=True)
+    values = _masked_pull(h, labels, prototypes)
+    cells = (labels >= CELL) & (labels < B)
+    expected = (h[cells] - prototypes[labels[cells] - CELL]).square().sum() / max(1, int(cells.sum()))
+    torch.testing.assert_close(values, expected)
+    for actual, reference in zip(torch.autograd.grad(values, (h, prototypes)),
+                                 torch.autograd.grad(expected, (h, prototypes))):
+        torch.testing.assert_close(actual, reference)
+
+
+def test_cuda_requested_but_unavailable(monkeypatch, tmp_path):
+    from dauerfeuer import zug_braille
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr("sys.argv", ["zug_braille", "--device", "cuda", "--out", str(tmp_path)])
+    with pytest.raises(SystemExit, match="2"):
+        zug_braille.main()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("device", ("cpu", "cuda"))
+def test_short_training_keeps_evaluation_on_cpu(monkeypatch, device):
+    from dauerfeuer import zug_braille
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    corpus = data(0)
+    corpus.x, corpus.y = corpus.x[:32], corpus.y[:32]
+    monkeypatch.setattr(zug_braille, "data", lambda seed: corpus)
+
+    def check_metrics(model, sample, seed):
+        assert model.u.device.type == sample.test_x.device.type == "cpu"
+        return {"finite": torch.isfinite(model(sample.x)).all().item()}
+
+    monkeypatch.setattr(zug_braille, "metrics", check_metrics)
+    result = zug_braille.fit("hard", 10, 0, device)
+    assert result["finite"] and result.get("device", "cpu") == device

@@ -13,6 +13,7 @@ import fcntl
 import json
 import math
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -57,6 +58,13 @@ def _predict(model, first, state):
             _hidden(right, b), b + right.down(j))
 
 
+@lru_cache(maxsize=4)
+def _power_start(shape, dtype, device):
+    # Use the same initial vectors on both devices, transfer once per shape.
+    gen = torch.Generator().manual_seed(0)
+    return torch.randn(shape, generator=gen, dtype=dtype).to(device)
+
+
 def _gain(edge, x):
     """Ten power iterations on local JᵀJ, independently for each sample."""
     x = x.detach().requires_grad_()
@@ -64,7 +72,7 @@ def _gain(edge, x):
     # The derivative of Jᵀv with respect to v provides J-vector products.
     v = torch.zeros_like(y, requires_grad=True)
     jtv, = torch.autograd.grad(y, x, v, create_graph=True)
-    u = torch.randn(x.shape, generator=torch.Generator().manual_seed(0), dtype=x.dtype)
+    u = _power_start(x.shape, x.dtype, x.device).clone()
     for _ in range(10):
         u.div_(u.norm(dim=(1, 2), keepdim=True).clamp_min_(1e-30))
         ju, = torch.autograd.grad(jtv, v, u, retain_graph=True)
@@ -96,7 +104,7 @@ def _equilibrate(model, ids, free):
             gains.extend((_gain(block.attend, prev), _gain(lambda x: _hidden(block, x), a),
                           _gain(block.down, h)))
             prev = stream
-    return _precisions(gains), [g.mean().item() for g in gains]
+    return _precisions(gains), gains
 
 
 def _readout(model, ids, target, free, state, beta, precision):
@@ -118,6 +126,7 @@ def _relax(model, ids, target, free, beta, checkpoints, precision=None):
     step = STEP if balanced else .0175
     state = [x.clone().requires_grad_() for x in free]
     velocity = [torch.zeros_like(a) for a in state] if balanced else None
+    nudge = free[-1].new_full((), beta * len(ids))
     if not balanced:
         precision = [1.] * len(state)
     for k in range(1, max(checkpoints) + 1):
@@ -131,7 +140,7 @@ def _relax(model, ids, target, free, beta, checkpoints, precision=None):
         # Incoming and outgoing signals are computed from the same state.
         # The embedding is clamped, so the first attention prediction is constant.
         gradients = torch.autograd.grad(
-            (*pred[1:], cost), state, (*errors[1:], cost.new_tensor(beta * len(ids))))
+            (*pred[1:], cost), state, (*errors[1:], nudge))
         with torch.no_grad():
             for i, (a, grad, e) in enumerate(zip(state, gradients, errors)):
                 e.sub_(grad)
@@ -165,12 +174,14 @@ def _gradients(model):
 
 def _cosine(bp, trial):
     # A zero vector has no direction, e.g. K=3 at the embedding.
-    out = {}
+    products, norms = [], []
     for name, ref in bp.items():
         v = trial[name]
-        denom = ref.norm() * v.norm()
-        out[name] = float(ref.dot(v) / denom) if denom else None
-    return out
+        products.append(ref.dot(v))
+        norms.append(ref.norm() * v.norm())
+    values = torch.stack(products + norms).tolist()
+    return {name: dot / norm if norm else None
+            for name, dot, norm in zip(bp, values, values[len(bp):])}
 
 
 def probe(model, ids, target, epoch):
@@ -187,7 +198,8 @@ def probe(model, ids, target, epoch):
     for name, beta in BETAS.items():
         for k in _relax(model, ids, target, free, beta, STEPS):
             cos[f"{name}{k}"] = _cosine(bp, _gradients(model))
-    return {"epoch": epoch, "gains": gains, "cosine": cos}
+    return {"epoch": epoch, "gains": torch.stack([g.mean() for g in gains]).tolist(),
+            "cosine": cos}
 
 
 def update(model, ids, target, arm):
@@ -205,29 +217,36 @@ def update(model, ids, target, arm):
         pass
 
 
-def train(seed, arm, sequences, epochs):
+def train(seed, arm, sequences, epochs, device="cpu"):
     if sequences < 32 or sequences % 32 or sequences > 8000 or epochs < 1:
         raise ValueError("Use a positive number of complete batches and epochs")
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested for predictive coding but unavailable")
     d = data(seed, pc=True)
     torch.manual_seed(seed)
-    model = Braille().double()
+    # CPU initialization and CPU permutations keep the paired seeds intact.
+    model = Braille().double().to(device)
+    x, y = d.x[:sequences].to(device), d.y[:sequences].to(device)
+    if arm == "bp":
+        probe_x, probe_y = d.test_x[:32].to(device), d.test_y[:32].to(device)
     opt = torch.optim.Adam(model.parameters(), lr=.001)
     generator = torch.Generator().manual_seed(seed)
     rows = []
     for epoch in range(epochs + 1):
         if arm == "bp":
-            rows.append(probe(model, d.test_x[:32], d.test_y[:32], epoch))
+            rows.append(probe(model, probe_x, probe_y, epoch))
         if epoch == epochs:
             break
-        for ix in torch.randperm(sequences, generator=generator).split(32):
-            update(model, d.x[ix], d.y[ix], arm)
+        order = torch.randperm(sequences, generator=generator).to(device)
+        for ix in order.split(32):
+            update(model, x[ix], y[ix], arm)
             opt.step()
     return {"arm": arm, "seed": seed, "sequences": sequences, "epochs": epochs,
-            "metrics": metrics(model, d, seed), "trajectory": rows}
+            "device": device, "metrics": metrics(model.cpu(), d, seed), "trajectory": rows}
 
 
-def run(out, seed, arm, sequences, epochs):
-    """Resume by arm and seed. Multiple CPU workers may share a result directory."""
+def run(out, seed, arm, sequences, epochs, device="cpu"):
+    """Resume by arm and seed, including completed CPU arms from an earlier run."""
     dest = out / f"{arm}_{seed}.json"
     if dest.exists():
         summary = json.loads(dest.read_text())
@@ -246,7 +265,7 @@ def run(out, seed, arm, sequences, epochs):
             tmp.unlink(missing_ok=True)
             return
         start = time.monotonic()
-        summary = train(seed, arm, sequences, epochs)
+        summary = train(seed, arm, sequences, epochs, device=device)
         stream.truncate(0)
         stream.write(json.dumps(summary, allow_nan=False, indent=2) + "\n")
         stream.flush()
@@ -257,6 +276,7 @@ def run(out, seed, arm, sequences, epochs):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=Path("OUT"))
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     p.add_argument("--seeds", type=int, nargs="+", default=list(range(5)))
     p.add_argument("--arms", choices=ARMS, nargs="+", default=ARMS)
     p.add_argument("--sequences", type=int, default=512)
@@ -267,7 +287,7 @@ def main():
     out.mkdir(exist_ok=True, parents=True)
     for seed in args.seeds:
         for arm in args.arms:
-            run(out, seed, arm, args.sequences, args.epochs)
+            run(out, seed, arm, args.sequences, args.epochs, args.device)
 
 
 if __name__ == "__main__":

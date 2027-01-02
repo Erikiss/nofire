@@ -82,7 +82,7 @@ def test_resume_and_parallel_claim(tmp_path, monkeypatch):
     path = tmp_path / "small6_2.tmp"
     calls = []
 
-    def fake_train(seed, arm, sequences, epochs):
+    def fake_train(seed, arm, sequences, epochs, device="cpu"):
         calls.append(seed)
         return dict(seed=seed, arm=arm, sequences=sequences, epochs=epochs)
 
@@ -94,7 +94,32 @@ def test_resume_and_parallel_claim(tmp_path, monkeypatch):
     path.write_text("failed partial run")
     pc.run(tmp_path, 2, "small6", 512, 5)
     assert not path.exists()
-    pc.run(tmp_path, 2, "small6", 512, 5)
+    # Legacy rows with no device field survive a switch to Colab.
+    old = (tmp_path / "small6_2.json").read_bytes()
+    pc.run(tmp_path, 2, "small6", 512, 5, device="cuda")
+    assert (tmp_path / "small6_2.json").read_bytes() == old
     assert calls == [2]
     with pytest.raises(ValueError, match="Different run"):
         pc.run(tmp_path, 2, "small6", 8000, 8)
+
+
+def test_cpu_default_and_missing_cuda(batch, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        pc.train(0, "balanced", 32, 1, device="cuda")
+    monkeypatch.setattr(pc, "metrics", lambda model, d, seed: model.position.device.type)
+    result = pc.train(0, "small3", 32, 1)
+    assert result["device"] == result["metrics"] == "cpu"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA worker")
+def test_cuda_matches_cpu_gradients(batch):
+    import copy
+
+    model, x, y = batch
+    gpu = copy.deepcopy(model).cuda()
+    for arm in ("bp", "full12", "small12", "balanced"):
+        pc.update(model, x, y, arm)
+        pc.update(gpu, x.cuda(), y.cuda(), arm)
+        torch.testing.assert_close(pc._gradients(gpu)["all"].cpu(),
+                                   pc._gradients(model)["all"], rtol=1e-7, atol=1e-9)
