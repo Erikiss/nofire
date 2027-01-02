@@ -11,26 +11,51 @@ bleibt **nicht entscheidbar**.
 
 ## A100 in Colab
 
-Im Checkout von `codex/dauerfeuer-zug` jeweils in derselben Shell arbeiten.
+Das ZIP in einen leeren Ordner entpacken oder aus dem Git-Bundle mit
+`git clone -b codex/dauerfeuer-zug dauerfeuer-zug.bundle nofire` auschecken.
+Im Projektordner jeweils in derselben Shell arbeiten.
 `OUT` ist die Ausgabewurzel und `ARCHIVE` der lokale Pfad zur Sicherung
 `dauerfeuer_20261228T111042Z.tar.gz`. Alle Laufprodukte liegen unter
 `$OUT/explorativ/zug/`. Ein dauerhaft verfügbarer Ausgabeordner erlaubt die
 Wiederaufnahme. Kein Qwen-Lauf.
 
+**Reihenfolge für die A100.** Zuerst die offenen Trainingsläufe aus Teil 1b
+ergänzen. Danach die Eingaben für Pythia verifizieren, die Geschwindigkeit
+messen und Teil 2 und 3 ausführen. Für Teil 1b allein genügen Projekt und
+CUDA-Umgebung. Das Archiv und der Modellcache werden erst für Pythia benötigt.
+
 Die folgende Einrichtung benötigt die zum Colab-Image passende CUDA-Version
-von PyTorch. Die beiden Datendateien müssen schon im lokalen Hugging-Face-Cache
-liegen. Der eigentliche Lauf arbeitet offline. Für einen leeren Modellcache
-zuvor einmal die fünf Dateien der Modellrevision holen.
+von PyTorch. `OUT` und `ARCHIVE` als absolute Pfade setzen.
 
 ```bash
 set -euo pipefail
 python -m pip install -e '.[dev]'
 python -c 'import torch; print(torch.cuda.get_device_name(0))'
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+unset DAUERFEUER_DATA_ROOT
+HF_HUB_OFFLINE=1 python -m pytest tests/test_zug*.py tests/test_anker_kl.py tests/test_configs.py
+python -m dauerfeuer.zug_cpu --out "$OUT" --complete-on cuda
+```
+
+Die 55 Läufe aus 1a und 35 der 70 B/K-Läufe liegen als CPU-Messungen vor.
+Alle Gradientenvergleiche sowie Backprop, b und beide Varianten a bei
+K = 12 sind über alle fünf Seeds vollständig. Der letzte Befehl übernimmt
+die geprüften Werte aus `checks/zug/teil1_seeds.json`, trainiert die 35
+fehlenden Kombinationen auf der GPU und schreibt den ergänzten Bericht
+`teil1.md`, die Abbildung und beide JSON-Dateien. Nach einer Unterbrechung
+denselben Aufruf wiederholen. Das Programm erkennt bereits abgeschlossene
+Seeds im Ordner `pc/`. V38 und V39 müssen unverändert bleiben.
+
+### Pythia vorbereiten
+
+Die beiden Datendateien müssen schon im lokalen Hugging-Face-Cache liegen.
+Der eigentliche Lauf arbeitet offline. Für einen leeren Modellcache zuvor
+einmal die fünf Dateien der Modellrevision holen.
+
+```bash
 hf download EleutherAI/pythia-410m --revision 9879c9b5f8bea9051dcb0e68dff21493d67e9d4f \
   --include config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json
-export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-unset DAUERFEUER_DATA_ROOT
-python -m pytest tests/test_zug*.py tests/test_anker_kl.py tests/test_configs.py
+export HF_HUB_OFFLINE=1
 ```
 
 Bei der Vorbereitung prüft der erste Befehl das Archiv als Ganzes, entpackt
@@ -50,7 +75,8 @@ python -m dauerfeuer.zug --part inputs --grid-root "$BACKUP" --out "$OUT"
 (cd "$BACKUP" && sha256sum --check "$OUT/explorativ/zug/hauptdateien.sha256")
 ```
 
-Für diesen letzten Befehl einen absoluten Pfad für `OUT` verwenden.
+### Pythia messen und trainieren
+
 Auf der A100 zunächst die Zeiten beider Versuche messen. Beide Benchmarks
 messen jeweils die Kontrollgruppe und die Gruppe der übrigen Arme mit
 gemeinsamem Modellpräfix. Die Hochrechnung multipliziert die Summe ihrer
@@ -148,7 +174,7 @@ Weitere lokale Quellen und Sollwerte stehen in
 Die Datenrevision ist `3be90335b66f24456a5d6659d9c8d208c0357119`.
 Die Zeitmessung und der Abgleich am echten Raster stehen bis zum Colab-Lauf aus.
 
-## CPU wiederholen
+## Teil 1 wiederholen
 
 ```bash
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
@@ -157,13 +183,36 @@ python -m dauerfeuer.zug_pc --out "$OUT" --sequences 512 --epochs 5
 python -m dauerfeuer.zug_cpu --out "$OUT"
 ```
 
-Nur Tabellen und Bild aus den eingecheckten Seedwerten erzeugen geht so.
+Bei einem Neulauf auf der A100 für beide Trainingsbefehle `--device cuda`
+verwenden und für 1a `--workers 1` wählen. Ein eigener Ausgabeordner pro
+Neulauf vermeidet die Übernahme alter Seeds. Für die reine Reproduktion
+der CPU-Tabellen und des Bildes in einer frischen Ausgabewurzel genügt
+folgender Befehl. Das Flag erlaubt die explizit ausgewiesenen Lücken
+außerhalb von V38 und V39.
 
 ```bash
-python -m dauerfeuer.zug_cpu --out "$OUT" --seeds-file checks/zug/teil1_seeds.json
+python -m dauerfeuer.zug_cpu --out "$OUT" --seeds-file checks/zug/teil1_seeds.json --allow-pending
 ```
 
-### Annahmen und Abweichungen
+## Lokale Prüfungen
+
+- Der Abgleich mit `87acb8a` ergab für alle sechs bestehenden Konfigurationen
+  identische Hashes. Am kleinen Zufallsmodell stimmen A2 beider Experimente
+  sowie P0 und L0 auf der CPU bitgleich überein. Die Tests decken auch
+  die Abbruchbedingungen und das Fortsetzen nach einer Unterbrechung ab.
+- Die CPU-Messungen liefen mit PyTorch 2.16.0+cpu und NumPy 2.3.5.
+  Seeddatei, Intervalle, Bericht und Grafik ließen sich aus der eingecheckten
+  Seeddatei bytegleich wiederherstellen.
+- In der gezielten Testreihe mit Transformers 4.57.6 und 5.27.1 bestanden je 144
+  Tests. Zwei CUDA-Tests und zwei Hub-Tests waren in der lokalen Umgebung
+  ausgenommen. Die CUDA-Vergleiche laufen auf der A100 mit.
+- Im Gesamtlauf vor der CUDA-Erweiterung mit Transformers 4.57.6 bestanden
+  3 253 Tests, sechs wurden übersprungen und 19 schlugen fehl. Alle 19
+  Fehler ließen sich in derselben Umgebung separat auf `87acb8a`
+  reproduzieren. Sie betreffen Zentrierung, Charakterisierung, Auswertung,
+  Notebook-Einrichtung, Paarvergleich, Rangregression, Unterräume und Training.
+
+## Annahmen und Abweichungen
 
 - Die genaue Aufgabenkodierung des Vorversuchs lag nicht vor. Wort bedeutet
   19 gezogene Buchstaben und ein vorangestelltes Steuerzeichen. Die

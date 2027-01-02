@@ -115,6 +115,38 @@ drei Gruppen werden separat ausgewertet. Ein Nullvektor hat keinen Kosinus. Bei 
 muss der gesamte Anfangskosinus in jedem Seed größer als 0,99 sein. Für die
 Endmessung trainiert jede Variante von ihrer eigenen Kopie des Startmodells aus.
 
+Die CPU-Reihe enthält sämtliche Messungen zu V38 und V39. Auf Wunsch nach
+schnellerer Ausführung gehen die offenen Läufe der weiteren K-Stufen an die
+A100. Initialisierung, Wortfolge und Startvektoren der Potenziteration werden
+auf der CPU erzeugt. Auf der GPU läuft das Training weiterhin in float64.
+Die Auswertung der Zellen erfolgt einmal je Modell auf der CPU. In den
+Seeddateien bedeutet ein fehlendes Gerätefeld CPU. Die Tabellen enthalten
+nur vollständige Gruppen aus fünf Seeds. Bei den zusätzlichen K-Stufen
+können die Geräte zwischen Seeds wechseln. Rundungsunterschiede zwischen
+CPU und GPU sind möglich.
+
+## Was das Spielzeug zeigt
+
+In den 55 Läufen von 1a lösen alle Arme die trainierten Aufgaben auf neuen
+Wörtern fehlerfrei. Beim weichen Zug steigt R² von −0,176 bei β = 0 auf 0,874
+bei β = 10. Gleichzeitig trifft das Modell auf den 18 zurückgehaltenen
+Paaren erst 13,33 % [8,89 bis 16,67 %]. Beide harten Auslesen erreichen
+100 %. Der weiche Zug verfehlt damit V38. Die Maskierung wurde nach der
+ersten fehlgeschlagenen Kontrolle gewählt. Das schränkt die Übertragbarkeit
+auf Modelle mit freier Attention ein.
+
+Beim direkten Eingriff mit Stärke 1 trifft der weiche Arm bei β = 10
+dagegen 54,41 % [42,66 bis 63,89 %]. Die Punktrichtung wird hier von außen
+addiert. Zu den 36 Testpaaren gehören 18 im Training bekannte Paare. Eine
+Richtung addieren zu können und sie aus der Anweisung an einer ungewohnten
+Stelle selbst zu bilden, sind zwei verschiedene Fähigkeiten.
+
+In 1b liegt der mittlere Kosinus zum Ende der fünften Epoche bei a mit
+K = 12 um 0,552 und bei b nahe eins. Die beiden Lookup-Korrelationen bleiben
+in diesem Versuch fast gleich hoch wie bei Backprop, jeweils über 0,9999.
+Damit fehlt der für V39 erwartete Einbruch. Die hohe Korrelation lässt
+hier wenig Spielraum, um die Lernverfahren zu unterscheiden.
+
 ## 2 · Budget mit Punkt
 
 Modell, Daten und Training stammen aus [dem Hauptraster](../configs/pythia410m_core.yaml)
