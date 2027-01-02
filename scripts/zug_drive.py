@@ -12,7 +12,7 @@ from safetensors import SafetensorError
 
 from dauerfeuer import zug_archive
 from dauerfeuer.utils import read_json, sha256_file
-from dauerfeuer.zug_training_inputs import HEADS, core_config, _check_seed
+from dauerfeuer.zug_training_inputs import core_config, core_pool_hashes, _check_seed
 from dauerfeuer.paths import RunPaths
 from . import zug_cache
 
@@ -84,7 +84,7 @@ def _is_grid(folder):
     if not all((folder / name).is_file() for name in names):
         return False
     original = read_json(folder / manifest)
-    if original["content_sha256"] != read_json(HEADS)["pool_sha256"]:
+    if original["content_sha256"] != core_pool_hashes():
         return False
     cfg = core_config()
     for seed in cfg.seeds:

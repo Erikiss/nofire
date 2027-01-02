@@ -170,8 +170,10 @@ def test_archive_without_train_tokens_and_resolved_metadata(tmp_path, grid, monk
         inputs._check_seed(grid.paths, grid.cfg, 0, manifest)
     write_json(meta_path, meta)
     heads = tmp_path / "heads.json"
-    write_json(heads, dict(pool_sha256=manifest["content_sha256"]))
+    old = dict(manifest["content_sha256"], stream_val="0" * 64)
+    write_json(heads, dict(pool_sha256=old))
     monkeypatch.setattr(inputs, "HEADS", heads)
+    monkeypatch.setattr(inputs, "CORE_STREAM_SHA", manifest["content_sha256"]["stream_val"])
     monkeypatch.setattr(inputs, "core_config", lambda: grid.cfg)
     monkeypatch.setattr(inputs, "config", lambda part: grid.cfg)
     monkeypatch.setattr(inputs, "_snapshot", lambda cfg: {})
@@ -180,11 +182,19 @@ def test_archive_without_train_tokens_and_resolved_metadata(tmp_path, grid, monk
         assert force and cfg == grid.cfg
         grid.pool.save(root / "data" / data_tag(cfg))
     monkeypatch.setattr(data, "run_prepare_data", build)
+    write_json(archive / "manifest.json", dict(manifest, content_sha256=old))
+    with pytest.raises(ValueError, match="format-2"):
+        inputs.prepare_data(tmp_path, tmp_path)
+    write_json(archive / "manifest.json", manifest)
     result = inputs.prepare_data(tmp_path, tmp_path)
     root = tmp_path / "explorativ" / "zug"
     assert result == read_json(root / "training_inputs.json")
     expected = [meta_path, grid.paths.arm_meta(0, "A1"), grid.paths.weights(0, "A1"), archive / "manifest.json"]
     assert result["grid"] == {str(p.relative_to(tmp_path)): sha256_file(p) for p in expected}
-    (root / "data" / data_tag(grid.cfg) / "train.int32.bin").write_bytes(b"changed")
-    with pytest.raises(ValueError, match="Token arrays"):
-        inputs._pool_hashes(grid.cfg, root)
+    for name in inputs.POOL_FILES.values():
+        path = root / "data" / data_tag(grid.cfg) / name
+        original = path.read_bytes()
+        path.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="Token arrays"):
+            inputs._pool_hashes(grid.cfg, root)
+        path.write_bytes(original)

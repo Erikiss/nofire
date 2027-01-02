@@ -7,7 +7,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from dauerfeuer import zug_archive
+from dauerfeuer import zug_archive, zug_training_inputs as inputs
 from dauerfeuer.utils import read_json, write_json
 from scripts import zug_cache as cache, zug_colab as colab, zug_drive as search
 from test_zug_archive import _fixture as tiny_archive
@@ -68,12 +68,15 @@ def test_unpacked_and_incomplete_trees(workspace, monkeypatch, pool):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.touch()
         if name.endswith("manifest.json"):
-            write_json(file, {"content_sha256": read_json(search.HEADS)["pool_sha256"]})
+            manifest = file
+            write_json(file, {"content_sha256": read_json(inputs.HEADS)["pool_sha256"]})
     sources(my, monkeypatch)
     seen = []
     monkeypatch.setattr(search, "_check_seed", lambda paths, cfg, seed, manifest: seen.append(seed))
     out = content / "OUT"
     cache_dir = out / colab.SUB / "local-hub"
+    assert not search._is_grid(folder) and not seen
+    write_json(manifest, {"content_sha256": inputs.core_pool_hashes()})
     result, _ = search.discover([my], out, cache_dir)
     assert result == folder and seen == [0, 1, 2]
     (folder / "runs/pythia410m_core/seed1/arms/A2/meta.json").unlink()
