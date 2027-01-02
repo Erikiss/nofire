@@ -100,7 +100,7 @@ def _archive(source, out):
         return zug_archive.unpack(local, out)
 
 
-def discover(roots, out, cache, exclude=()):
+def discover(roots, out, cache, exclude=(), *, download_cache=None):
     """Stage verified data locally and return the grid root and candidate model caches."""
     root = out / "explorativ/zug"
     root.mkdir(parents=True, exist_ok=True)
@@ -149,6 +149,13 @@ def discover(roots, out, cache, exclude=()):
                     issues.append("Archiv nicht lesbar oder Prüfsumme falsch")
         if grid is not None and not missing:
             return grid, models
+    if download_cache is not None:
+        if grid is not None:
+            for name in sorted(missing):
+                zug_cache.download_split(name, cache, download_cache)
+            return grid, models
+        # The two splits can be recovered. Only the original grid needs the user.
+        missing.clear()
     absent = ([f"{ARCHIVE} oder das vollständige entpackte Hauptraster"] if grid is None else [])
     absent.extend(sorted(missing))
     hint = f" Hinweise zur Suche — {', '.join(sorted(set(issues)))}." if issues else ""

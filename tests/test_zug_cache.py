@@ -120,3 +120,51 @@ def test_only_pinned_model_downloads_and_corruption_repair(tmp_path, files, monk
     with pytest.raises(ValueError, match="model.safetensors"):
         cache.stage_model(tmp_path, [])
     assert not path.exists()
+
+
+def test_download_only_whitelisted_dataset_and_reuse(cache_dirs, monkeypatch):
+    local, drive = cache_dirs
+    calls = []
+
+    def fetch(*, repo_id, repo_type, revision, token, filename, cache_dir):
+        assert repo_id == "monology/pile-uncopyrighted" and repo_type == "dataset"
+        assert revision == "3be90335b66f24456a5d6659d9c8d208c0357119"
+        assert token is False
+        calls.append(filename)
+        path = Path(cache_dir) / filename
+        path.write_bytes(filename.encode())
+        return str(path)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fetch)
+    for name in cache.DATA_SHA:
+        cache.download_split(name, local, drive)
+        cache.download_split(name, local, drive)
+        cache.download_split(name, local / "new", drive)
+        assert cache.dataset_path(local / "new", name).read_bytes() == name.encode()
+    with pytest.raises(ValueError, match="Unexpected dataset"):
+        cache.download_split("train.jsonl.zst", local, drive)
+    assert calls == ["val.jsonl.zst", "test.jsonl.zst"]
+
+
+@pytest.fixture
+def cache_dirs(tmp_path, monkeypatch):
+    for name in cache.DATA_SHA:
+        monkeypatch.setitem(cache.DATA_SIZE, name, len(name))
+        monkeypatch.setitem(cache.DATA_SHA, name, sha(name.encode()))
+    return tmp_path / "local", tmp_path / "drive"
+
+
+def test_download_rejects_wrong_hash(cache_dirs, monkeypatch):
+    local, drive = cache_dirs
+    name = "val.jsonl.zst"
+
+    def fetch(**kwargs):
+        path = Path(kwargs["cache_dir"]) / name
+        path.write_bytes(b"x" * len(name))
+        return str(path)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fetch)
+    with pytest.raises(ValueError, match="SHA-256"):
+        cache.download_split(name, local, drive)
+    assert not cache.dataset_path(local, name).exists()
+    assert not cache.dataset_path(drive, name).exists()

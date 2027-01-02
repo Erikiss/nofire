@@ -180,3 +180,44 @@ def test_drive_shortcut_cycle_and_outside_links(workspace, monkeypatch, tmp_path
     paths = [p.resolve() for p, _ in search._folders([my], [], [])]
     assert shared in paths and hidden not in paths and paths.count(my) == 1
     assert len(paths) == len(set(paths))
+
+
+def test_grid_before_download_and_local_split_preserved(workspace, monkeypatch, tmp_path):
+    content, drive, my = workspace
+    store = colab.Storage(content, drive)
+    calls = []
+    monkeypatch.setattr(cache, "download_split", lambda *args: calls.append(args))
+    saved = store.saved / "cache"
+    with pytest.raises(FileNotFoundError, match="Hauptraster") as err:
+        search.discover([my], store.out, store.cache, download_cache=saved)
+    assert not calls and "val.jsonl.zst" not in str(err.value)
+    tiny_archive(tmp_path, monkeypatch).rename(my / search.ARCHIVE)
+    sources(my, monkeypatch)
+    (my / "nested/val.jsonl.zst").unlink()
+    with pytest.raises(FileNotFoundError, match="val.jsonl.zst"):
+        search.discover([my], store.out, store.cache)
+    assert not calls
+    search.discover([my], store.out, store.cache, download_cache=saved)
+    assert calls == [("val.jsonl.zst", store.cache, saved)]
+
+
+def test_finished_braille_is_verified_and_skipped(workspace, monkeypatch):
+    content, drive, my = workspace
+    store = colab.Storage(content, drive)
+    ref = colab.cpu_result()
+    for name in colab.PC:
+        path = store.saved / name
+        path.write_bytes(b"fixture")
+    seeds = store.saved / "teil1_seeds.json"
+    from dauerfeuer.zug_pc import ARMS
+    write_json(seeds, {arm: [dict(seed=i, arm=arm) for i in range(5)] for arm in ARMS})
+    write_json(store.saved / "teil1.json", dict(ref, pending={}, source_sha256=ref["seeds_sha256"],
+                                                seeds_sha256=colab.sha256_file(seeds)))
+    assert store.restore_braille()
+    assert (store.root / seeds.name).read_bytes() == seeds.read_bytes()
+    monkeypatch.setattr(colab, "_run", lambda *a: pytest.fail("Braille may not run again"))
+    with pytest.raises(FileNotFoundError, match="Hauptraster"):
+        colab.run(content, drive, "A100", allow_pile_download=True)
+    seeds.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Braille"):
+        store.restore_braille()

@@ -1,6 +1,6 @@
 """Prepare pinned local Hugging Face snapshots for the Punkt und Zug notebook.
 
-Only the model may be fetched. Dataset files always come from local paths.
+Hub access is confined to the model and, when enabled, the two approved Pile splits.
 Revisions and file digests are recorded in docs/zug_rueckgabe.md.
 """
 
@@ -18,6 +18,7 @@ DATA_SHA = {
 }
 # Verified compressed byte counts from configs/pythia410m_core.yaml.
 DATA_SIZE = {"val.jsonl.zst": 338_045_152, "test.jsonl.zst": 337_771_483}
+DATA_ID = "monology/pile-uncopyrighted"
 DATA_REVISION = "3be90335b66f24456a5d6659d9c8d208c0357119"
 MODEL_ID = "EleutherAI/pythia-410m"
 MODEL_REVISION = "9879c9b5f8bea9051dcb0e68dff21493d67e9d4f"
@@ -84,6 +85,26 @@ def stage_dataset(source: Path, cache: Path) -> bool:
                 return False
             return _stage(source, dataset_path(cache, name), sha)
     return False
+
+
+def download_split(name: str, cache: Path, persistent: Path) -> None:
+    """Fetch one missing split, pinning revision, byte count and digest before use."""
+    from huggingface_hub import hf_hub_download
+
+    dest = dataset_path(cache, name)
+    saved = dataset_path(persistent, name)
+    if stage_dataset(dest, cache) or stage_dataset(saved, cache):
+        return
+    print(f"Lade {name} von der festgelegten Pile-Revision …", flush=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=cache) as scratch:
+        path = hf_hub_download(repo_id=DATA_ID, repo_type="dataset", revision=DATA_REVISION,
+                               filename=name, token=False, cache_dir=scratch)
+        if not stage_dataset(Path(path), cache):
+            raise ValueError(f"Größe oder SHA-256 von {name} stimmt nicht. Training angehalten.")
+    if not stage_dataset(dest, persistent):
+        raise ValueError(f"{name} konnte nicht im Drive-Cache gesichert werden.")
+    print(f"{name} geprüft und in Drive gesichert.", flush=True)
 
 
 def stage_model(cache: Path, candidates: list[Path]) -> None:

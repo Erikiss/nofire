@@ -14,7 +14,9 @@ import zipfile
 
 import torch
 
-from dauerfeuer.utils import read_json
+from dauerfeuer.utils import read_json, sha256_file
+from dauerfeuer.zug import cpu_result
+from dauerfeuer.zug_cpu import pending_trials
 from .zug_cache import stage_model
 from .zug_drive import discover
 
@@ -67,6 +69,25 @@ class Storage:
                     _copy(source, local)
                 self.synced[local] = local.stat().st_mtime_ns
 
+    def restore_braille(self):
+        """Keep the finished, verified 70-trial result across Colab runtimes."""
+        if not all((self.saved / name).is_file() for name in PC):
+            return False
+        result = read_json(self.saved / "teil1.json")
+        if result.get("pending") or not result.get("source_sha256"):
+            return False
+        source = cpu_result()
+        raw = self.saved / "teil1_seeds.json"
+        if (result["source_sha256"] != source["seeds_sha256"] or
+                any(result[key] != source[key] for key in ("ledger", "predictions", "decisions")) or
+                result["seeds_sha256"] != sha256_file(raw) or pending_trials(read_json(raw))):
+            raise ValueError("Die gespeicherten Braille-Ergebnisse stimmen nicht mit der Referenz überein.")
+        for name in PC:
+            target = self.root / name
+            _copy(self.saved / name, target)
+            self.synced[target] = target.stat().st_mtime_ns
+        return True
+
     def save(self):
         """Publish only atomically completed files, including partial progress."""
         for name in (*PC, *PINNED, *RESULTS, *(self.root / "pc").glob("*.json")):
@@ -116,23 +137,32 @@ def _run(store, module, *args):
         raise subprocess.CalledProcessError(status, cmd)
 
 
-def run(content, drive, gpu):
+def run(content, drive, gpu, *, allow_pile_download=False):
     if not (drive / "MyDrive").is_dir():
         raise RuntimeError("Google Drive ist nicht eingebunden.")
     store = Storage(content, drive)
     standard = Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub"
     existing = Path(os.getenv("HF_HUB_CACHE") or os.getenv("HUGGINGFACE_HUB_CACHE") or standard)
-    roots = [existing, standard, store.saved / "hauptarchiv", drive / "MyDrive",
+    saved_cache = store.saved / "cache"
+    roots = [existing, standard, saved_cache, drive / "MyDrive" / RUN, drive / "MyDrive",
              drive / "Shareddrives", drive / "Shared drives", content]
-    print("Teil 1b startet. Die Suche nach Hauptraster und Cache läuft parallel.", flush=True)
+    skip = [drive, store.saved / "pc", store.saved / "messung", store.saved / "runs", Path.cwd()]
+    finished = store.restore_braille()
+    if finished:
+        print("Teil 1 geprüft. Alle 70 B/K-Läufe werden direkt übernommen.", flush=True)
+    else:
+        print("Teil 1b startet. Fertige Seeds werden übernommen.", flush=True)
+    print("Suche das Hauptraster und den Cache …", flush=True)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        search = pool.submit(discover, roots, store.out, store.cache,
-                             [drive, store.saved, Path.cwd()]) if "A100" in gpu.upper() else None
-        _run(store, "zug_cpu", "--complete-on", "cuda")
-        result = read_json(store.root / "teil1.json")
-        if result["pending"] or sum(result["pc_devices"].values()) != 70:
-            raise ValueError("Teil 1b ist unvollständig.")
-        store.bundle()
+        search = pool.submit(discover, roots, store.out, store.cache, skip,
+                             download_cache=saved_cache if allow_pile_download else None
+                             ) if "A100" in gpu.upper() else None
+        if not finished:
+            _run(store, "zug_cpu", "--complete-on", "cuda")
+            result = read_json(store.root / "teil1.json")
+            if result["pending"] or sum(result["pc_devices"].values()) != 70:
+                raise ValueError("Teil 1b ist unvollständig.")
+            store.bundle()
         if search is None:
             raise RuntimeError(f"Teil 1b ist gesichert. Für Pythia statt {gpu} eine A100 wählen und erneut starten.")
         backup, models = search.result()
@@ -148,7 +178,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--content", type=Path, default=Path("/content"))
     parser.add_argument("--drive", type=Path, default=Path("/content/drive"))
+    parser.add_argument("--allow-pile-download", action="store_true",
+                        help="Fetch only the two missing, hash-pinned splits after grid verification")
     opts = parser.parse_args()
     if not torch.cuda.is_available():
         raise RuntimeError("Für den GPU-Lauf in Colab eine A100 wählen.")
-    run(opts.content, opts.drive, torch.cuda.get_device_name(0))
+    try:
+        run(opts.content, opts.drive, torch.cuda.get_device_name(0),
+            allow_pile_download=opts.allow_pile_download)
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
