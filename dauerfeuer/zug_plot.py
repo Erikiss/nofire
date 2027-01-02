@@ -1,4 +1,4 @@
-"""Publication figure of the two CPU experiments."""
+"""Publication figure of the two Braille experiments."""
 
 from __future__ import annotations
 
@@ -65,22 +65,29 @@ def plot(result, dest):
     steps = (3, 6, 12, 25, 50, 100)
     cosine = result["trajectory"][-1]["cosine"]
     pc = result["pc"]
-    for ax in (c, d):
-        for arm, label, color, marker, offset in (("full", "a · voll", red, "o", -.06),
-                                                   ("small", "a · Stups", ink, "x", .06)):
-            vals = [cosine[f"{arm}{k}"]["all"] if ax is c else pc[f"{arm}{k}"]["lookup"] for k in steps]
-            points(ax, np.arange(len(steps)) + offset, vals, label, color, marker)
-        control = cosine["balanced"]["all"] if ax is c else pc["balanced"]["lookup"]
-        points(ax, [4], [control], "b · Stups", teal, "D", False)
-        ax.set_xticks(range(6), steps)
-        ax.set_xlabel("Inferenzschritte K", labelpad=6)
-        ax.set_ylim(min(0, ax.get_ylim()[0]), 1.08)
+    for arm, label, color, marker, offset in (("full", "a · voll", red, "o", -.06),
+                                               ("small", "a · Stups", ink, "x", .06)):
+        vals = [cosine[f"{arm}{k}"]["all"] for k in steps]
+        points(c, np.arange(len(steps)) + offset, vals, label, color, marker)
+    points(c, [4], [cosine["balanced"]["all"]], "b · Stups", teal, "D", False)
+    c.set_xticks(range(6), steps)
+    c.set_xlabel("Inferenzschritte K", labelpad=6)
+    c.set_ylim(min(0, c.get_ylim()[0]), 1.08)
     c.set_ylabel("Kosinus zu Backprop", color=ink)
     d.set_ylabel("Korrelation", color=ink)
+    d.set_xticks(range(4), ["Backprop", "a · voll", "a · Stups", "b · Stups"])
+    d.set_xlabel("K = 12 bei a und K = 50 bei b", labelpad=6)
+    d.set_xlim(-.45, 3.45)
+    d.set_ylim(0, 1.08)
+    for i, (key, color) in enumerate(zip(("bp", "full12", "small12", "balanced"), (ink, red, ink, teal))):
+        item = pc[key]["lookup"]
+        points(d, [i], [item], key, color, "o", False)
+        d.text(i, item["mean"] - .08, f"{item['mean']:.6f}".replace(".", ","), ha="center",
+               va="top", fontsize=9, color=color)
     d.axhline(pc["bp"]["lookup"]["mean"] * (2/3), lw=1, ls="--", color="#758890")
     d.text(.01, .62, "⅔ des Backprop-Werts", transform=d.get_yaxis_transform(), color=ink,
            fontsize=9, va="top")
-    for ax in axes.flat:
+    for ax in (a, b, c):
         ax.legend(loc="upper center", bbox_to_anchor=(.5, -.242), fontsize=9, frameon=False,
                   borderaxespad=0, ncol=4, handlelength=1.6, columnspacing=1.2)
     fig.savefig(dest, dpi=180)

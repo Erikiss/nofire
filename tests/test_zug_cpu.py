@@ -19,9 +19,9 @@ def _inputs():
               for a in zug_pc.ARMS if a != "bp"}
     for a in zug_pc.ARMS:
         metric = dict(record, lookup=.6 if a.endswith("12") else .95)
-        records[a] = [dict(sequences=512, epochs=1, metrics=metric,
+        records[a] = [dict(arm=a, seed=seed, sequences=512, epochs=1, metrics=metric,
                            trajectory=[dict(epoch=i, cosine=cosine, gains=[1.] * 6) for i in range(2)])
-                      for _ in cpu.SEEDS]
+                      for seed in cpu.SEEDS]
     return records
 
 
@@ -60,3 +60,48 @@ def test_target_audit_counts_actual_labels():
     result = cpu.target_audit(records, bootstrap_weights(5, 100, 0))
     np.testing.assert_array_equal(result["unseen_by_seed"], [3, 2, 1, 3, 1])
     assert result["by_arm"]["soft_0"]["unseen"]["mean"] == .5
+
+
+def test_pending_supplements_do_not_change_v39():
+    records = _inputs()
+    labels = cpu.aggregate(records, 200)["predictions"]
+    del records["full25"][2]
+    with pytest.raises(ValueError, match="Missing PC"):
+        cpu.aggregate(records, 200)
+    result = cpu.aggregate(records, 200, allow_pending=True)
+    assert result["predictions"] == labels
+    assert result["pending"] == {"full25": [2]}
+    assert "full25" not in result["pc"]
+    assert "full25" in result["trajectory"][0]["cosine"]
+    records["full12"].pop()
+    with pytest.raises(ValueError, match="Missing V39"):
+        cpu.aggregate(records, 200, allow_pending=True)
+
+
+def test_resume_completes_missing_seeds_only(tmp_path, monkeypatch):
+    records = _inputs()
+    trial = records["full25"].pop(1)
+    monkeypatch.setattr(cpu, "cpu_result", lambda: dict(sequences=512, epochs=1))
+    monkeypatch.setattr(cpu, "CHECKS", tmp_path)
+    cpu.write_json(tmp_path / "teil1_seeds.json", records)
+    calls = []
+
+    def fake_train(seed, arm, sequences, epochs, device):
+        calls.append((seed, arm, sequences, epochs, device))
+        return dict(trial, device=device)
+
+    monkeypatch.setattr(zug_pc, "train", fake_train)
+    for _ in range(2):
+        merged = cpu.complete(tmp_path, "cuda")
+        assert cpu.pending_trials(merged) == {}
+        assert cpu.aggregate(merged, 200)["pc_devices"] == {"cpu": 69, "cuda": 1}
+    assert calls == [(1, "full25", 512, 1, "cuda")]
+
+
+def test_cpu_labels_bound_to_observed_five_seed_groups():
+    reference = cpu.cpu_result()
+    raw = cpu.read_json(cpu.CHECKS / "teil1_seeds.json")
+    computed = cpu.aggregate(raw, reps=200, allow_pending=True)
+    for key in ("predictions", "decisions", "pending", "pc_devices"):
+        assert reference[key] == computed[key]
+    assert len(raw["soft_0"]) == len(raw["balanced"]) == 5

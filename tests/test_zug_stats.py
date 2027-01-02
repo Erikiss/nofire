@@ -91,3 +91,23 @@ def test_bad_intermediate_does_not_erase_valid_endpoint_or_other_match():
     assert result["predictions"]["V36"] == result["predictions"]["V37"] == "trifft zu"
     result = summarize(rows, {"0/L0": {"q": {"within": False}}}, {}, reps=200)
     assert result["predictions"]["V36"] == result["predictions"]["V37"] == "offen (Budget)"
+
+
+def test_report_binds_cpu_and_supplement(tmp_path):
+    data = summarize(fixture(), {}, {}, reps=100)
+    data.update(bench={})
+    cpu = zug.cpu_result()
+    zug.write_json(tmp_path / "training_inputs.json", {})
+    (tmp_path / "hauptdateien.sha256").write_text("fixture")
+    zug.report(tmp_path, data)
+    assert data["predictions"]["V38"] == cpu["predictions"]["V38"]
+    assert "supplement_sha256" not in data
+    raw = tmp_path / "teil1_seeds.json"
+    zug.write_json(raw, {})
+    merged = dict(cpu, pending={}, source_sha256=cpu["seeds_sha256"], seeds_sha256=zug.sha256_file(raw))
+    zug.write_json(tmp_path / "teil1.json", merged)
+    zug.report(tmp_path, data)
+    assert "](teil1.md)" in (tmp_path / "bericht.md").read_text()
+    raw.write_text("changed")
+    with pytest.raises(ValueError, match="PC supplement"):
+        zug.report(tmp_path, data)

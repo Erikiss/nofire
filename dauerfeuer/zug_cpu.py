@@ -1,4 +1,4 @@
-"""Pool the CPU trials with paired seed resampling. No model training on import."""
+"""Pool the Braille trials with paired seed resampling. No model training on import."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 
 from . import stats, zug_braille, zug_pc
 from .utils import atomic_write_text, read_json, sha256_file, write_json
-from .zug import HEAD, predictions
+from .zug import CHECKS, HEAD, cpu_result, predictions
 from .zug_stats import REPS
 
 SEEDS = range(5)
@@ -32,7 +32,7 @@ def series(values, weights):
     return dict(mean=point, lo=lo, hi=hi)
 
 
-def load_trials(dest):
+def load_trials(dest, allow_pending=False):
     records = {}
     for arm, beta in zug_braille.ARMS:
         key = f"{arm}_{beta:g}"
@@ -46,11 +46,43 @@ def load_trials(dest):
                 raise ValueError(f"Unpaired holdout or inconsistent score in {key}/{seed}")
         records[key] = trials
     for arm in zug_pc.ARMS:
-        trials = [read_json(dest / "pc" / f"{arm}_{seed}.json") for seed in SEEDS]
-        for seed, r in enumerate(trials):
+        trials = []
+        for seed in SEEDS:
+            path = dest / "pc" / f"{arm}_{seed}.json"
+            if allow_pending and not path.is_file():
+                continue
+            r = read_json(path)
             if (r["arm"], r["seed"]) != (arm, seed):
                 raise ValueError(f"Wrong PC trial {arm}/{seed}")
+            trials.append(r)
         records[arm] = trials
+    return records
+
+
+def pending_trials(records):
+    pending = {}
+    for arm in zug_pc.ARMS:
+        seeds = [r["seed"] for r in records[arm]]
+        if seeds != sorted(set(seeds) & set(SEEDS)) or any(r["arm"] != arm for r in records[arm]):
+            raise ValueError(f"Invalid PC trials for {arm}")
+        if seeds != list(SEEDS):
+            if arm in ("bp", "balanced", "full12", "small12"):
+                raise ValueError(f"Missing V39 trials for {arm}")
+            pending[arm] = sorted(set(SEEDS) - set(seeds))
+    return pending
+
+
+def complete(dest, device):
+    """Keep the verified CPU trials and resume only missing supplementary runs."""
+    reference = cpu_result()
+    records = read_json(CHECKS / "teil1_seeds.json")
+    folder = dest / "pc"
+    folder.mkdir(parents=True, exist_ok=True)
+    for arm, seeds in pending_trials(records).items():
+        for seed in seeds:
+            zug_pc.run(folder, seed, arm, reference["sequences"], reference["epochs"], device)
+            records[arm].append(read_json(folder / f"{arm}_{seed}.json"))
+        records[arm].sort(key=lambda row: row["seed"])
     return records
 
 
@@ -114,7 +146,10 @@ def target_audit(records, weights):
     return dict(by_arm=out, unseen_by_seed=(~seen).sum(1), seen=seen)
 
 
-def aggregate(records, reps=REPS):
+def aggregate(records, reps=REPS, allow_pending=False):
+    pending = pending_trials(records)
+    if pending and not allow_pending:
+        raise ValueError(f"Missing PC trials: {pending}")
     weights = stats.bootstrap_weights(len(SEEDS), reps, seed=0)
     braille, pc = {}, {}
     schedule = {(r["sequences"], r["epochs"]) for a in zug_pc.ARMS for r in records[a]}
@@ -130,6 +165,8 @@ def aggregate(records, reps=REPS):
         braille[key]["gain"] = series([r["kaleidoscope"] - b["kaleidoscope"]
                                        for r, b in zip(trials, records["soft_0"])], weights)
     for key in zug_pc.ARMS:
+        if key in pending:
+            continue
         trials = records[key]
         pc[key] = {m: series([r["metrics"][m] for r in trials], weights) for m in BASIC}
         pc[key]["lookup_delta"] = series([r["metrics"]["lookup"] - b["metrics"]["lookup"]
@@ -145,7 +182,9 @@ def aggregate(records, reps=REPS):
                    for a in zug_pc.ARMS if a != "bp"}
         trajectory.append(dict(epoch=epoch, gains=series([r["gains"] for r in rows], weights), cosine=cosines))
     labels, explanations = decisions(braille, pc)
+    devices = [r.get("device", "cpu") for arm in zug_pc.ARMS for r in records[arm]]
     return dict(ledger=HEAD, reps=reps, seeds=list(SEEDS), sequences=sequences, epochs=epochs,
+                pending=pending, pc_devices={d: devices.count(d) for d in sorted(set(devices))},
                 predictions=labels, decisions=explanations, braille=braille, pc=pc, trajectory=trajectory)
 
 
@@ -183,6 +222,15 @@ def markdown(data):
     counts = data["target_audit"]["unseen_by_seed"]
     start = data["trajectory"][0]["cosine"]["balanced"]["all"]
     end = data["trajectory"][-1]["cosine"]
+    coverage = [", ".join(f"{n} Läufe auf {device.upper()}" for device, n in data["pc_devices"].items()) + "."]
+    if data["pending"]:
+        missing = sum(map(len, data["pending"].values()))
+        coverage += [f"Noch ausstehend sind {missing} Trainingsläufe. Die Tabellen enthalten nur "
+                     "vollständige Fünfergruppen. Für V39 und die Gradienten aller K liegen alle Seeds vor.",
+                     "", "| Arm | Fehlende Seeds |", "|---|---|"]
+        coverage.extend(f"| {_label(arm)} | {', '.join(map(str, seeds))} |"
+                        for arm, seeds in data["pending"].items())
+
     def epoch(row):
         cells = [_num(row["cosine"][a]["all"]["mean"], 6) for a in ("full12", "small12", "balanced")]
         cells.append(_num(row["gains"]["mean"][3], 3))
@@ -221,7 +269,7 @@ def markdown(data):
               f"Separater B/K-Versuch mit {data['sequences']} Folgen und {data['epochs']} Epochen je Arm. "
               "Für diese kürzere Trainingsdauer beschreibt der Vergleich nur den frühen Lernverlauf. "
               "Der Backprop-Vergleich verwendet dieselben Wörter und dieselbe Zahl von Updates.",
-              "", *_table(b, ("B", "K", "r2", "lookup", "lookup_delta"),
+              "", *coverage, "", *_table(b, ("B", "K", "r2", "lookup", "lookup_delta"),
                            ("B", "K", "R²", "Lookup", "Δ Lookup zu Backprop"), 6),
               "", "### Gradienten auf dem Backprop-Pfad", "",
               "Die ersten drei Spalten nach der Epoche zeigen den mittleren Kosinus zum Backprop-Gradienten "
@@ -245,12 +293,26 @@ def markdown(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--seeds-file", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--seeds-file", type=Path)
+    mode.add_argument("--complete-on", choices=("cpu", "cuda"))
+    parser.add_argument("--allow-pending", action="store_true",
+                        help="Omit incomplete supplementary PC arms from the training tables")
     args = parser.parse_args()
     predictions()
     dest = args.out / "explorativ" / "zug"
-    raw = read_json(args.seeds_file) if args.seeds_file else load_trials(dest)
-    result = aggregate(raw)
+    if args.complete_on:
+        import torch
+        torch.set_num_threads(1)
+        raw = complete(dest, args.complete_on)
+    else:
+        raw = read_json(args.seeds_file) if args.seeds_file else load_trials(dest, args.allow_pending)
+    result = aggregate(raw, allow_pending=args.allow_pending)
+    if args.complete_on:
+        reference = cpu_result()
+        if result["predictions"] != reference["predictions"] or result["decisions"] != reference["decisions"]:
+            raise ValueError("Supplement changed V38 or V39")
+        result["source_sha256"] = reference["seeds_sha256"]
     result["target_audit"] = target_audit(raw, stats.bootstrap_weights(len(SEEDS), REPS, seed=0))
     write_json(dest / "teil1_seeds.json", raw)
     result["seeds_sha256"] = sha256_file(dest / "teil1_seeds.json")

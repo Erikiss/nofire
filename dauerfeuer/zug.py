@@ -126,7 +126,16 @@ def cpu_result():
 def report(root, result):
     cpu = cpu_result()
     result["predictions"].update(cpu["predictions"])
-    result["cpu"] = cpu["decisions"]
+    result["cpu"] = list(cpu["decisions"])
+    result["cpu_sha256"] = cpu["seeds_sha256"]
+    if (root / "teil1.json").is_file():
+        merged = read_json(root / "teil1.json")
+        if merged.get("source_sha256") == cpu["seeds_sha256"]:
+            if (merged["ledger"] != HEAD or merged["predictions"] != cpu["predictions"] or
+                    merged["pending"] or merged["seeds_sha256"] != sha256_file(root / "teil1_seeds.json")):
+                raise ValueError("Changed or incomplete PC supplement")
+            result["supplement_sha256"] = merged["seeds_sha256"]
+            result["cpu"].append("Alle K-Stufen mit je fünf Seeds stehen in [Teil 1](teil1.md).")
     result["ledger"] = HEAD
     result["references"] = read_json(root / "training_inputs.json")
     result["grid_sha256"] = sha256_file(root / "hauptdateien.sha256")
