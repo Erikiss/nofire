@@ -33,6 +33,7 @@ NAMES = {  # file -> experiment name
     "pythia410m_core.yaml": "pythia410m_core",
     "pythia410m_punkt.yaml": "pythia410m_punkt",
     "pythia410m_zug.yaml": "pythia410m_zug",
+    "pythia14b_phasen.yaml": "pythia14b_phasen",
     "pythia410m_characterize.yaml": "pythia410m_characterize",
     "pythia410m_checkpoints.yaml": "pythia410m_ckpt_step10000",
     "qwen3_calibration.yaml": "qwen3_calibration",
@@ -43,6 +44,7 @@ PYTHIA410M = ["pythia410m_core.yaml", "pythia410m_characterize.yaml", "pythia410
 QWEN3 = ["qwen3_calibration.yaml", "qwen3_arm2.yaml"]
 REVISIONS = {  # model -> commit of branch main, pinned in the configs (VERIFIED on the hub)
     "EleutherAI/pythia-410m": "9879c9b5f8bea9051dcb0e68dff21493d67e9d4f",
+    "EleutherAI/pythia-1.4b": "fedc38a16eea3bd36a96b906d78d11d2ce18ed79",
     "EleutherAI/pythia-70m": "a39f36b100fe8a5377810d56c3f4789b9c53ac42",
     "Qwen/Qwen3-1.7B": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
 }
@@ -67,6 +69,7 @@ KINDS = {  # file -> design.kind (None: the file has no design section)
     "pythia410m_core.yaml": "main_grid",
     "pythia410m_punkt.yaml": "exploratory",
     "pythia410m_zug.yaml": "exploratory",
+    "pythia14b_phasen.yaml": "exploratory",
     "pythia410m_characterize.yaml": None,
     "pythia410m_checkpoints.yaml": "exploratory",
     "qwen3_calibration.yaml": "calibration",
@@ -527,10 +530,13 @@ def test_pythia410m_configs_share_one_token_pool():
     for name in QWEN3:
         assert data_tag(cfgs[name]) == data_tag(calibration), name
         assert D.pool_fingerprint(cfgs[name]) == D.pool_fingerprint(calibration), name
-    # smoke test and Qwen3 have pools of their own
+    # Smoke, Qwen3 and Pythia-1.4B have pools of their own.
+    larger = cfgs["pythia14b_phasen.yaml"]
+    assert larger.data == core.data and larger.model.name == "EleutherAI/pythia-1.4b"
+    assert data_tag(larger) != data_tag(core) and D.pool_fingerprint(larger) != D.pool_fingerprint(core)
     tags = {data_tag(c) for c in cfgs.values()}
     prints = {D.pool_fingerprint(c) for c in cfgs.values()}
-    assert len(tags) == 3 and len(prints) == 3
+    assert len(tags) == 4 and len(prints) == 4
     assert len({c.name for c in cfgs.values()}) == len(cfgs)  # no two files share a run directory
 
 
@@ -553,6 +559,7 @@ def test_configs_name_things_that_exist_on_the_hub():
     layers = {}
     for name, (n_layers, d_model, n_heads) in {"EleutherAI/pythia-410m": (24, 1024, 16),
                                                "EleutherAI/pythia-70m": (6, 512, 8),
+                                               "EleutherAI/pythia-1.4b": (24, 2048, 16),
                                                "Qwen/Qwen3-1.7B": (28, 2048, 16)}.items():
         model_info = api.model_info(name)
         assert not model_info.private and not model_info.gated, name
