@@ -11,6 +11,18 @@ bleibt **nicht entscheidbar**.
 
 ## A100 in Colab
 
+Im [Colab-Notebook](../notebooks/explorativ/punkt-und-zug.ipynb)
+startet die erste Codezelle die 35 übrigen Trainingsläufe von Teil 1b.
+Sie prüft die GPU und holt den Messcode aus Commit `e2d37d5`.
+Für Teil 2 und 3 auf einer A100 in der zweiten Codezelle `Pythia_starten`
+einschalten, die Pfade zu `Hauptraster` und `Hub_Cache` eintragen und
+die weiteren Zellen der Reihe nach ausführen. Wer die Zwischenstände über
+das Ende einer Colab-Laufzeit hinaus behalten möchte, aktiviert vor dem
+Start der ersten Zelle `Drive_speichern`. Die Ergebnisdateien stehen auch
+als ZIP zum Download bereit.
+
+### Direkter Start über die Shell
+
 Das ZIP in einen leeren Ordner entpacken oder aus dem Git-Bundle mit
 `git clone -b codex/dauerfeuer-zug dauerfeuer-zug.bundle nofire` auschecken.
 Im Projektordner jeweils in derselben Shell arbeiten.
