@@ -11,15 +11,45 @@ bleibt **nicht entscheidbar**.
 
 ## A100 in Colab
 
-Im [Colab-Notebook](../notebooks/explorativ/punkt-und-zug.ipynb)
-startet die erste Codezelle die 35 übrigen Trainingsläufe von Teil 1b.
-Sie prüft die GPU und holt den Messcode aus Commit `e2d37d5`.
-Für Teil 2 und 3 auf einer A100 in der zweiten Codezelle `Pythia_starten`
-einschalten, die Pfade zu `Hauptraster` und `Hub_Cache` eintragen und
-die weiteren Zellen der Reihe nach ausführen. Wer die Zwischenstände über
-das Ende einer Colab-Laufzeit hinaus behalten möchte, aktiviert vor dem
-Start der ersten Zelle `Drive_speichern`. Die Ergebnisdateien stehen auch
-als ZIP zum Download bereit.
+Im [Colab-Notebook](../notebooks/explorativ/punkt-und-zug.ipynb) genügt
+**Laufzeit → Alle ausführen** oder ein Klick auf ▶. Es gibt eine Codezelle
+ohne Eingabefelder. Colab muss eine A100 bereitstellen. Eventuelle
+Sicherheitsabfragen und die Drive-Freigabe bestätigt der Kontoinhaber.
+Der Code kommt aus Commit `ac5fc81`. Die lokale Python-Umgebung übernimmt
+die CUDA-Installation von Colab und verwendet Transformers 4.57.6.
+
+Der [Ablauf](../scripts/zug_colab.py) startet nach den Tests die 35 offenen
+Trainingsläufe aus Teil 1b. Parallel sucht er die Eingaben für Pythia.
+Wenn die Eingaben vollständig sind, folgen der Neuaufbau des Token-Pools,
+die Eingangsprüfungen, die Benchmarks und beide Raster mit Kontrollstopps.
+Teilt Colab eine andere GPU zu, wird nur der Braille-Teil abgeschlossen.
+
+Die [Suche](../scripts/zug_drive.py) prüft die eingebundenen Ordner von
+„Meine Ablage“, geteilte Ablagen, erreichbare Drive-Verknüpfungen und
+den lokalen Speicher. Sie benötigt keine im Notebook gespeicherten
+persönlichen Pfade. Bei großen Ablagen kann die Suche Zeit kosten.
+
+- Für das Hauptraster genügt die originale `dauerfeuer_20261228T111042Z.tar.gz`
+  in einem beliebigen Unterordner. Auch umbenannte Dateien mit Endung
+  `.tar.gz` oder `.tgz` werden über Größe und SHA-256 erkannt. Ein vollständiger
+  entpackter Bestand mit `runs/pythia410m_core` und `pools_ohne_training`
+  oder `data` ist ebenfalls möglich. Dann entfällt die äußere Archivprüfung.
+- Der [Cache-Helfer](../scripts/zug_cache.py) erkennt `val.jsonl.zst` und
+  `test.jsonl.zst` auch einzeln oder als nach SHA-256 benannte Hub-Blobs.
+  Beide Dateien müssen Größe und Prüfsumme der festgelegten Datenrevision
+  haben. Fehlende oder falsche Daten stoppen Pythia mit einer Liste der
+  fehlenden Eingaben. Die Korpusdateien werden ausschließlich lokal gelesen.
+  Fehlende Modelldateien dürfen von der festgelegten Revision geladen werden.
+- Die Eingabedateien bleiben unverändert. Die laufende Colab-Instanz hält
+  Token-Pool, Dateisperren und temporäre Kopien auf ihrer lokalen Platte.
+  Die Trainingsstände, Messblöcke und Ergebnisse liegen in Drive unter
+  `Meine Ablage/punkt-und-zug-e2d37d5/explorativ/zug/`. Der bisherige
+  Ordnername bleibt für die Wiederaufnahme erhalten. Die beiden ZIP-Dateien
+  heißen `punkt-und-zug-teil1.zip` und `punkt-und-zug-alle.zip`.
+- Nach einer Unterbrechung dasselbe Notebook erneut ausführen, ohne zwei
+  Laufzeiten gleichzeitig zu starten. Fertige Seeds und gespeicherte
+  Trainingsstände werden übernommen. Die Quelldaten müssen weiterhin
+  vorhanden sein. Der Pool wird erneut geprüft und aufgebaut.
 
 ### Direkter Start über die Shell
 
@@ -216,7 +246,11 @@ python -m dauerfeuer.zug_cpu --out "$OUT" --seeds-file checks/zug/teil1_seeds.js
   Seeddatei, Intervalle, Bericht und Grafik ließen sich aus der eingecheckten
   Seeddatei bytegleich wiederherstellen.
 - In der gezielten Testreihe mit Transformers 4.57.6 und 5.27.1 bestanden je 144
-  Tests. Zwei CUDA-Tests und zwei Hub-Tests waren in der lokalen Umgebung
+  Tests. Mit der Drive-Automatik bestanden unter Transformers 4.57.6
+  insgesamt 156 Tests. Darunter sind die Suche mit Testdateien, beschädigte
+  Eingaben, Drive-Verknüpfungen, die Wiederaufnahme in einem leeren lokalen
+  Verzeichnis und die Reihenfolge der Schritte mit simulierten GPU-Prozessen.
+  Zwei CUDA-Tests und zwei Hub-Tests waren in der lokalen Umgebung
   ausgenommen. Die CUDA-Vergleiche laufen auf der A100 mit.
 - Im Gesamtlauf vor der CUDA-Erweiterung mit Transformers 4.57.6 bestanden
   3 253 Tests, sechs wurden übersprungen und 19 schlugen fehl. Alle 19
