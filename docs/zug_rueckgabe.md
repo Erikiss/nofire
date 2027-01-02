@@ -15,14 +15,16 @@ Im [Colab-Notebook](../notebooks/explorativ/punkt-und-zug.ipynb) genügt
 **Laufzeit → Alle ausführen** oder ein Klick auf ▶. Es gibt eine Codezelle
 ohne Eingabefelder. Colab muss eine A100 bereitstellen. Eventuelle
 Sicherheitsabfragen und die Drive-Freigabe bestätigt der Kontoinhaber.
-Der Code kommt aus Commit `ac5fc81`. Die lokale Python-Umgebung übernimmt
+Der Code kommt aus Commit `09708c6`. Die lokale Python-Umgebung übernimmt
 die CUDA-Installation von Colab und verwendet Transformers 4.57.6.
 
-Der [Ablauf](../scripts/zug_colab.py) startet nach den Tests die 35 offenen
-Trainingsläufe aus Teil 1b. Parallel sucht er die Eingaben für Pythia.
-Wenn die Eingaben vollständig sind, folgen der Neuaufbau des Token-Pools,
-die Eingangsprüfungen, die Benchmarks und beide Raster mit Kontrollstopps.
-Teilt Colab eine andere GPU zu, wird nur der Braille-Teil abgeschlossen.
+Die Sicherung vor dem Verbinden der A100 nach „Meine Ablage“ hochladen.
+Der [Ablauf](../scripts/zug_colab.py) prüft die vier gespeicherten Ergebnisse
+von Teil 1. Sind alle 70 B/K-Läufe vollständig, übernimmt er sie direkt.
+Sonst ergänzt er fehlende Seeds und sucht parallel die Eingaben für Pythia.
+Sobald sie vorliegen, folgen der Neuaufbau des Token-Pools, die Prüfungen,
+die Benchmarks und beide Raster mit Kontrollstopps. Auf einer anderen GPU
+als der A100 wird nur der Braille-Teil abgeschlossen.
 
 Die [Suche](../scripts/zug_drive.py) prüft die eingebundenen Ordner von
 „Meine Ablage“, geteilte Ablagen, erreichbare Drive-Verknüpfungen und
@@ -36,10 +38,13 @@ persönlichen Pfade. Bei großen Ablagen kann die Suche Zeit kosten.
   oder `data` ist ebenfalls möglich. Dann entfällt die äußere Archivprüfung.
 - Der [Cache-Helfer](../scripts/zug_cache.py) erkennt `val.jsonl.zst` und
   `test.jsonl.zst` auch einzeln oder als nach SHA-256 benannte Hub-Blobs.
-  Beide Dateien müssen Größe und Prüfsumme der festgelegten Datenrevision
-  haben. Fehlende oder falsche Daten stoppen Pythia mit einer Liste der
-  fehlenden Eingaben. Die Korpusdateien werden ausschließlich lokal gelesen.
-  Fehlende Modelldateien dürfen von der festgelegten Revision geladen werden.
+  Die Colab-Zelle setzt `--allow-pile-download`. Erst nach dem Fund des
+  Hauptrasters lädt sie fehlende Splits aus der unten angegebenen öffentlichen
+  Revision und prüft Größe und SHA-256. Die beiden Dateien belegen zusammen
+  675 816 635 Bytes. Sie werden bei einem Download unter `cache/` im
+  Ergebnisordner in Drive gesichert. Mit dem Standardaufruf ohne das Flag
+  müssen beide Splits lokal vorhanden sein. Fehlende Modelldateien werden
+  aus der festen Modellrevision geladen. Alle Messprozesse laufen offline.
 - Die Eingabedateien bleiben unverändert. Die laufende Colab-Instanz hält
   Token-Pool, Dateisperren und temporäre Kopien auf ihrer lokalen Platte.
   Die Trainingsstände, Messblöcke und Ergebnisse liegen in Drive unter
@@ -90,11 +95,13 @@ Seeds im Ordner `pc/`. V38 und V39 müssen unverändert bleiben.
 
 ### Pythia vorbereiten
 
-Die beiden Datendateien müssen schon im lokalen Hugging-Face-Cache liegen.
-Der eigentliche Lauf arbeitet offline. Für einen leeren Modellcache zuvor
-einmal die fünf Dateien der Modellrevision holen.
+Beim manuellen Start die beiden Daten- und fünf Modelldateien vorab im
+lokalen Hugging-Face-Cache bereitstellen. Bei leerem Cache geht das mit
+den folgenden Befehlen. Der eigentliche Lauf arbeitet offline.
 
 ```bash
+hf download monology/pile-uncopyrighted --repo-type dataset \
+  --revision 3be90335b66f24456a5d6659d9c8d208c0357119 --include val.jsonl.zst test.jsonl.zst
 hf download EleutherAI/pythia-410m --revision 9879c9b5f8bea9051dcb0e68dff21493d67e9d4f \
   --include config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json
 export HF_HUB_OFFLINE=1
@@ -210,11 +217,30 @@ Weitere lokale Quellen und Sollwerte stehen in
 | monology/pile-uncopyrighted, val.jsonl.zst | `db5e5d1532bf8dc33a6589b50ecba1a8c96f7b4b9cb343d168e603c393007c26` |
 | monology/pile-uncopyrighted, test.jsonl.zst | `a6cafe820e9c350af95b57ec75d35d7c8b479de2eb87caabe6fb6b567e639c3a` |
 | train | `42ca7d667ea9e262734869bf8475f1681d997a2c991080a36f979a988960638d` |
-| stream_val | `f40ba89fa1b44b5b3bf9ac9e0c7e133c536f082309292d356451affed29bfb4c` |
+| stream_val | `0f22c2e4a28e03fa8f21c1973ef53de910cb00439d8ee9408a2dde2b29c4ed58` |
 | eval_docs | `6c1c26adc6fdfa0eb3db66bde4a8de5c449291df2acdc569bba8b7632c9469d9` |
 
 Die Datenrevision ist `3be90335b66f24456a5d6659d9c8d208c0357119`.
-Die Zeitmessung und der Abgleich am echten Raster stehen bis zum Colab-Lauf aus.
+Für `train` und `eval_docs` gelten die Prüfsummen aus `heads.json`. Dort
+stammt `stream_val` noch aus dem gepackten Strom. Ab `c65a041` enthält
+der Pool pro Dokument ein Fenster. Für diesen Strom gilt die oben
+angegebene Prüfsumme aus den Originalgewichten des Hauptrasters.
+Die drei Dateien des lokal neu aufgebauten Pools stimmen mit den Einträgen
+in den Gewichten von A1 und A2 für Seed 0 überein. Die beiden Gewichtsdateien
+aus dem Temperaturversuch stimmen mit dessen Eingangsprotokoll überein.
+
+| Originaldatei für Seed 0 | SHA-256 |
+|---|---|
+| `arms/A1/weights.safetensors` | `ed2d8027f602c4c28aeb8a2a8b62a03bb7fa840e2e702c771a45964fc0e4e5a4` |
+| `arms/A2/weights.safetensors` | `27c665ea4f8934e22af67338f0cf1401c3e423104814103d551731e87ff0b23a` |
+
+Beide Header enthalten `settings_sha256`
+`0d9ca044acef690b5ea55a14cf01af6e7bc32c3dcc6723af5c6d4474b847c735`.
+Der Nachbau nach `train.resolve_settings` mit den Werten aus „Pilot mit
+Rezept C“ ergibt denselben Hash für die 16 Arme. Für A2 sind das Faktor 3
+und Koeffizient 1. Die separate Prüfung der sechs Originaldateien
+`meta.json` für alle Seeds ist vor dem Training weiterhin erforderlich.
+Sie und die Zeitmessung stehen bis zum Colab-Lauf mit der Sicherung aus.
 
 ## Teil 1 wiederholen
 
@@ -246,12 +272,16 @@ python -m dauerfeuer.zug_cpu --out "$OUT" --seeds-file checks/zug/teil1_seeds.js
   Seeddatei, Intervalle, Bericht und Grafik ließen sich aus der eingecheckten
   Seeddatei bytegleich wiederherstellen.
 - In der gezielten Testreihe mit Transformers 4.57.6 und 5.27.1 bestanden je 144
-  Tests. Mit der Drive-Automatik bestanden unter Transformers 4.57.6
-  insgesamt 156 Tests. Darunter sind die Suche mit Testdateien, beschädigte
+  Tests. Mit der überarbeiteten Drive-Automatik bestanden unter
+  Transformers 4.57.6 insgesamt 160 Tests. Darunter sind die Suche mit Testdateien, beschädigte
   Eingaben, Drive-Verknüpfungen, die Wiederaufnahme in einem leeren lokalen
   Verzeichnis und die Reihenfolge der Schritte mit simulierten GPU-Prozessen.
   Zwei CUDA-Tests und zwei Hub-Tests waren in der lokalen Umgebung
-  ausgenommen. Die CUDA-Vergleiche laufen auf der A100 mit.
+  ausgenommen. Im ersten Durchgang auf der A100 bestanden 158 Tests,
+  zwei Hub-Tests wurden übersprungen. Teil 1b wurde auf 70 Läufe ergänzt
+  (35 CPU, 35 CUDA). Die Wiederaufnahme mit diesen vier Ergebnisdateien
+  wurde lokal geprüft. Die Version mit dem korrigierten Validierungsstrom
+  und automatischem Datenabruf ist lokal getestet.
 - Im Gesamtlauf vor der CUDA-Erweiterung mit Transformers 4.57.6 bestanden
   3 253 Tests, sechs wurden übersprungen und 19 schlugen fehl. Alle 19
   Fehler ließen sich in derselben Umgebung separat auf `87acb8a`
