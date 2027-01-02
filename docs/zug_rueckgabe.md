@@ -133,6 +133,15 @@ Schrittzeiten mit 6 103 und für Teil 2 zusätzlich mit drei. Aufbau, Auswertung
 und Unterbrechungen kommen dazu. Werte und Gerät stehen in
 `runs/pythia410m_{punkt,zug}/bench.json` und im Bericht.
 
+Der [Benchmark für Teil 2](../checks/zug/bench_punkt.json) vom 2. Januar 2027
+auf der NVIDIA A100-SXM4-80GB in Colab ergab über je 20 Messschritte
+0,11291 Sekunden pro Schritt für A2 und 0,32239 Sekunden für die fünf
+P-Arme gemeinsam. Daraus ergeben sich 44,28 Minuten Training pro Seed
+und 2 Stunden 13 Minuten für drei Seeds. Das ist eine Hochrechnung für
+die Trainingsschritte. Die Auswertung der Referenzarme und der neuen
+Arme sowie das Speichern der Zwischenstände kommen hinzu. Bei
+`--part both` misst der Lauf Teil 3 erst nach Abschluss von Teil 2.
+
 ```bash
 python -m dauerfeuer.zug_training bench --part punkt --out "$OUT" --steps 20
 python -m dauerfeuer.zug_training bench --part zug --out "$OUT" --steps 20
@@ -172,10 +181,12 @@ Eingaben einen neuen Ausgabeordner wählen.
 Die Sicherung aus [Nachtrag, Hauptraster](nachtrag.md) enthält 5 549 234 109
 Bytes. Ihre SHA-256 lautet
 `acb25b863165f2982083722e42975b860015f1a9a8f803fa1c68430bcff0fa34`.
-Sie lag bei der Entwicklung nicht vor. Die 70 **Einzelprüfsummen** entstehen
-am Original durch [zug_archive.py](../dauerfeuer/zug_archive.py) in
-`$OUT/explorativ/zug/hauptdateien.sha256`. In der Liste steht jeder Name
-einzeln, relativ zu `BACKUP`. Ein geänderter Eintrag bricht die Wiederaufnahme ab.
+Am 2. Januar 2027 hat [zug_archive.py](../dauerfeuer/zug_archive.py) das
+Original in Colab geprüft. Die [70 Einzelprüfsummen](../checks/zug/hauptdateien.sha256)
+aus `$OUT/explorativ/zug/hauptdateien.sha256` stehen jeweils neben dem Pfad
+relativ zu `BACKUP`. Alle 27 Dateien, die auch der Temperaturversuch gelesen
+hat, stimmen mit dessen Eingangsprotokoll überein. Ein geänderter Eintrag
+bricht die Wiederaufnahme ab.
 Die archivierten Auswertungsdateien werden über ihre Sidecars zusätzlich an
 die Gewichte, die Konfiguration und die Originaldokumente gebunden.
 
@@ -238,9 +249,10 @@ Beide Header enthalten `settings_sha256`
 `0d9ca044acef690b5ea55a14cf01af6e7bc32c3dcc6723af5c6d4474b847c735`.
 Der Nachbau nach `train.resolve_settings` mit den Werten aus „Pilot mit
 Rezept C“ ergibt denselben Hash für die 16 Arme. Für A2 sind das Faktor 3
-und Koeffizient 1. Die separate Prüfung der sechs Originaldateien
-`meta.json` für alle Seeds ist vor dem Training weiterhin erforderlich.
-Sie und die Zeitmessung stehen bis zum Colab-Lauf mit der Sicherung aus.
+und Koeffizient 1. In Colab hat `prepare-data` die sechs Originaldateien
+`meta.json` für alle drei Seeds sowie die Zuordnung der A2-Budgets zu A1
+erfolgreich geprüft. Das neu erzeugte Poolmanifest stimmt bis auf die
+Provenienz mit dem Original überein.
 
 ## Teil 1 wiederholen
 

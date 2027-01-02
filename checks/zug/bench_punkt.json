@@ -1,0 +1,47 @@
+{
+ "config_sha256": "bebb90acd73c637bd08b246a306a76a127ac40cbfc4ed3f635cbec603cfa3537",
+ "device": "NVIDIA A100-SXM4-80GB",
+ "experiment": "pythia410m_punkt",
+ "groups": [
+  {
+   "arms": [
+    "A2"
+   ],
+   "seconds_per_step": 0.1129094006500054
+  },
+  {
+   "arms": [
+    "P0",
+    "P1",
+    "P2",
+    "P4",
+    "P8"
+   ],
+   "seconds_per_step": 0.3223948835999977
+  }
+ ],
+ "hours_per_seed": 0.7379616796604913,
+ "hours_total": 2.213885038981474,
+ "peak_memory_bytes": 13479810560,
+ "pool_fingerprint": "d4f834627d3214bf764cf26789084bdf3c34b4c9b2083b758388bdc79eedf526",
+ "pool_sha256": {
+  "eval_docs": "6c1c26adc6fdfa0eb3db66bde4a8de5c449291df2acdc569bba8b7632c9469d9",
+  "stream_val": "0f22c2e4a28e03fa8f21c1973ef53de910cb00439d8ee9408a2dde2b29c4ed58",
+  "train": "42ca7d667ea9e262734869bf8475f1681d997a2c991080a36f979a988960638d"
+ },
+ "provenance": {
+  "cuda": true,
+  "git": "09708c6c1244de5f5968cf07dfe3a5bf9b7b7d64",
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "prereg_sha256": "40c27b23f00860d900d0162f1b00ab36d4bfd1b6512d1d2bfbf5245acd242cb6",
+  "python": "3.13.18",
+  "time_utc": "2027-01-02T02:16:18Z",
+  "torch": "2.14.1+cu130",
+  "transformers": "4.57.6"
+ },
+ "seconds_per_step": 0.4353042842500031,
+ "seed": 0,
+ "steps_full": 6103,
+ "steps_timed": 20,
+ "steps_warmup": 3
+}
