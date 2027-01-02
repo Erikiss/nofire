@@ -29,6 +29,7 @@ def test_thresholds():
     r = _inputs()
     data = cpu.aggregate(r, 200)
     assert data["predictions"] == {"V38": "trifft zu", "V39": "trifft zu"}
+    data["target_audit"] = dict(unseen_by_seed=[1] * 5, by_arm={})
     assert "V39" in cpu.markdown(data)
     assert data["trajectory"][0]["cosine"]["full3"]["input"] is None
     for seed in cpu.SEEDS:
@@ -47,3 +48,15 @@ def test_resampling_unit_is_the_seed():
     np.testing.assert_allclose(v["mean"], [2., 4.])
     np.testing.assert_allclose(v["lo"], np.quantile(w @ x, .025) * np.array([1, 2]))
     assert cpu.series([None, 1., 1., 1., 1.], w) is None
+
+
+def test_target_audit_counts_actual_labels():
+    records = _inputs()
+    for seed in cpu.SEEDS:
+        corpus = zug_braille.data(seed)
+        labels = [[chr(ord("a") + i), d + 1] for i, d in corpus.heldout.tolist()]
+        for arm, beta in zug_braille.ARMS:
+            records[f"{arm}_{beta:g}"][seed].update(heldout=labels, pair_hits=[.5] * 18)
+    result = cpu.target_audit(records, bootstrap_weights(5, 100, 0))
+    np.testing.assert_array_equal(result["unseen_by_seed"], [3, 2, 1, 3, 1])
+    assert result["by_arm"]["soft_0"]["unseen"]["mean"] == .5

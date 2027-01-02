@@ -70,16 +70,48 @@ def decisions(braille, pc):
     v39 = ratios["balanced"] >= .9 and max(ratios["full12"], ratios["small12"]) <= 2 / 3
     labels = {"V38": "trifft zu" if v38 else "verfehlt", "V39": "trifft zu" if v39 else "verfehlt"}
 
-    def betas(seq):
-        return " / ".join(f"{b:g}".replace(".", ",") for b in seq) or "keine"
+    def best(kind):
+        candidates = {b: braille[f"{a}_{b:g}"]["kaleidoscope"]["mean"]
+                      for a, b in zug_braille.ARMS if a == kind and 0 < b <= 10}
+        strength = max(candidates, key=candidates.get)
+        return f"{_num(100 * candidates[strength], 2)} % bei β = {str(strength).replace('.', ',')}"
 
-    text = [f"V38. Beim echten Code erreichen folgende β-Stufen bis 10 die Schwelle von 50 % bei höchstens "
-            f"einem Prozentpunkt Verlust je Modus gegenüber β = 0 — {betas(beta)}. "
-            f"Beim Scheincode qualifizieren sich {betas(sham)}.",
+    soft = "mindestens eine" if beta else "keine"
+    control = "mindestens eine" if sham else "keine"
+    text = [f"V38. Die höchste Trefferquote bis β = 10 beträgt mit weichem Zug {best('soft')}, "
+            f"beim Scheincode {best('sham')}. Beim echten Code erfüllt {soft} Stufe beide Bedingungen "
+            f"(50 % Treffer und höchstens ein Prozentpunkt Verlust je Modus), beim Scheincode {control}.",
             f"V39. Die Lookup-Korrelation relativ zu Backprop beträgt bei Variante b "
-            f"{_num(ratios['balanced'], 6)}, bei a mit K = 12 beträgt sie {_num(ratios['full12'], 6)} "
-            f"(volle Vorgabe) und {_num(ratios['small12'], 6)} (kleiner Stups)."]
+            f"{_num(ratios['balanced'], 6)}. Bei a mit K = 12 beträgt sie {_num(ratios['full12'], 6)} "
+            f"(volle Vorgabe) und {_num(ratios['small12'], 6)} (kleiner Stups). "
+            "Gefordert waren mindestens 0,9 für b und höchstens zwei Drittel für a."]
     return labels, text
+
+
+def target_audit(records, weights):
+    """Post hoc only. A novel letter-dot pair can lead to a familiar cell."""
+    masks = []
+    for seed in SEEDS:
+        corpus = zug_braille.data(seed)
+        labels = [[chr(ord("a") + i), d + 1] for i, d in corpus.heldout.tolist()]
+        for arm, beta in zug_braille.ARMS:
+            if labels != records[f"{arm}_{beta:g}"][seed]["heldout"]:
+                raise ValueError("The recorded letter-dot split cannot be reproduced")
+        targets = corpus.probe_y.view(18, -1)[:, 0].numpy()
+        masks.append(np.isin(targets, np.unique(corpus.y.numpy())))
+    seen = np.stack(masks)
+    out = {}
+    for arm, beta in zug_braille.ARMS:
+        key = f"{arm}_{beta:g}"
+        hits = np.array([r["pair_hits"] for r in records[key]])
+        out[key] = {}
+        for k, mask in (("seen", seen), ("unseen", ~seen)):
+            numerator = (mask * hits).sum(1)
+            n = mask.sum(1)
+            boot = stats.boot_ratio(numerator, n, weights)
+            lo, hi = np.quantile(boot, [.025, .975]) if np.isfinite(boot).all() else (None, None)
+            out[key][k] = dict(mean=float(numerator.sum() / n.sum()), lo=lo, hi=hi)
+    return dict(by_arm=out, unseen_by_seed=(~seen).sum(1), seen=seen)
 
 
 def aggregate(records, reps=REPS):
@@ -148,8 +180,14 @@ def _table(rows, keys, names, places=4):
 def markdown(data):
     a, b = data["braille"], data["pc"]
     hard = [a[f"hard_{i}"]["kaleidoscope"]["mean"] for i in (0, 10)]
+    counts = data["target_audit"]["unseen_by_seed"]
     start = data["trajectory"][0]["cosine"]["balanced"]["all"]
     end = data["trajectory"][-1]["cosine"]
+    def epoch(row):
+        cells = [_num(row["cosine"][a]["all"]["mean"], 6) for a in ("full12", "small12", "balanced")]
+        cells.append(_num(row["gains"]["mean"][3], 3))
+        return f"| {row['epoch']} | " + " | ".join(cells) + " |"
+
     lines = ["# Punkt und Zug im Braille-Modell", "", "Explorativ. Das Studienurteil bleibt „nicht entscheidbar“.", ""]
     for v, explanation in zip(("V38", "V39"), data["decisions"]):
         lines += [f"**{v} – {data['predictions'][v]}.** {explanation[5:]}", ""]
@@ -160,12 +198,25 @@ def markdown(data):
               "Die Intervalle beschreiben die Streuung dieser Seeds. Die Wörter und Positionen bilden keine "
               "zusätzlichen unabhängigen Wiederholungen.", "",
               "## Zurückgehaltene Paare", "",
-              "Δ gibt den Unterschied zur weichen Variante bei β = 0 an. R umfasst alle sechs Punkte.",
+              f"Das R² der Zellzentroide beträgt bei β = 0 {_num(a['soft_0']['r2']['mean'], 3)} "
+              f"und bei β = 10 {_num(a['soft_10']['r2']['mean'], 3)}. "
+              f"Auf unbekannten Paaren entfallen bei β = 10 {_num(100 * a['soft_10']['noncell']['mean'], 2)} % "
+              "der Ausgaben auf Symbole außerhalb der 64 Zellen. Diese zählen als Fehltreffer, "
+              "bei der Punktdistanz als leere Zelle. Die Distanz hängt daher auch von der Ausgabetreue ab.",
+              "", "Δ ist die gepaarte Differenz zum weichen Arm bei β = 0. R umfasst alle sechs Punkte. "
+              "Alle Genauigkeiten in den Tabellen sind Anteile.",
               "", *_table(a, ("kaleidoscope", "gain", "wrong_dots", "noncell"),
                            ("Treffer", "Δ Treffer", "Falsche Punkte", "Keine Zelle")), "",
               *_table(a, ("B", "K", "R", "r2", "lookup"), ("B", "K", "R", "R²", "Lookup")), "",
               "### Genauigkeit je hinzugefügtem Punkt", "",
               *_table(a, MODES[3:], MODES[3:]), "",
+              "### Bekannte und neue Zielzellen", "",
+              f"Nachträglich aufgeteilt. Bei {int(np.sum(counts))} der 90 Paare über die fünf Seeds war "
+              f"die Zielzelle im gesamten Training unbekannt (je Seed {' / '.join(map(str, counts))}). "
+              "Bei den übrigen Paaren kam das Ziel in anderen Aufgaben oder Paaren vor. Die Trefferquoten "
+              "gewichten die Paare gleich. Die Intervalle ziehen weiterhin ganze Seeds. "
+              "Diese Aufteilung geht nicht in V38 ein.", "",
+              *_table(data["target_audit"]["by_arm"], ("seen", "unseen"), ("Bekannte Zelle", "Neue Zelle")), "",
               "## Predictive Coding", "",
               f"Separater B/K-Versuch mit {data['sequences']} Folgen und {data['epochs']} Epochen je Arm. "
               "Für diese kürzere Trainingsdauer beschreibt der Vergleich nur den frühen Lernverlauf. "
@@ -173,7 +224,11 @@ def markdown(data):
               "", *_table(b, ("B", "K", "r2", "lookup", "lookup_delta"),
                            ("B", "K", "R²", "Lookup", "Δ Lookup zu Backprop"), 6),
               "", "### Gradienten auf dem Backprop-Pfad", "",
-              "Mittlere Kosinuswerte bei der letzten Messung. Bei einem Nullgradienten bleibt der Kosinus "
+              "Die ersten drei Spalten nach der Epoche zeigen den mittleren Kosinus zum Backprop-Gradienten "
+              "über alle drei Parametergruppen. Die letzte Spalte zeigt die Verstärkung der zweiten Attention.",
+              "", "| Epoche | a voll, K = 12 | a Stups, K = 12 | b | Verstärkung |",
+              "|---:|---:|---:|---:|---:|", *(epoch(row) for row in data["trajectory"]), "",
+              "Es folgen die mittleren Kosinuswerte bei der letzten Messung. Bei einem Nullgradienten bleibt der Kosinus "
               "undefiniert. Alle Epochen, sechs Verstärkungen, Kosinuswerte und Intervalle stehen in "
               "[teil1.json](teil1.json).", "",
               *_table(end, GROUPS, ("Eingang", "Block 1", "Block 2", "Gesamt"), 6), "",
@@ -196,6 +251,7 @@ def main():
     dest = args.out / "explorativ" / "zug"
     raw = read_json(args.seeds_file) if args.seeds_file else load_trials(dest)
     result = aggregate(raw)
+    result["target_audit"] = target_audit(raw, stats.bootstrap_weights(len(SEEDS), REPS, seed=0))
     write_json(dest / "teil1_seeds.json", raw)
     result["seeds_sha256"] = sha256_file(dest / "teil1_seeds.json")
     write_json(dest / "teil1.json", result)
